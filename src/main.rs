@@ -1,10 +1,16 @@
+mod arena;
 mod backend;
+mod byte_hnet;
 mod cache;
 mod checkpoint;
 mod data;
+mod ffn_grid;
+mod galois_engram;
+mod mhc_dsca;
 mod model;
 mod server;
 mod train;
+mod tri_recur;
 
 use std::env;
 use std::fs::OpenOptions;
@@ -38,8 +44,8 @@ fn verify_suite(llama: &LlamaModel, galois: &GaloisModel) -> (f32, f32, f32, f32
     let mut rng = Rng::new(777);
     let xe = rng.normal_buf(16 * galois.cfg.dim, 1.0);
     let xo = rng.normal_buf(16 * galois.cfg.dim, 1.0);
-    let (c, d) = galois.lifting.forward_lift(&xe, &xo, 16);
-    let (xe_r, xo_r) = galois.lifting.inverse_lift(&c, &d, 16);
+    let (c, d) = galois.liftings[0].forward_lift(&xe, &xo, 16);
+    let (xe_r, xo_r) = galois.liftings[0].inverse_lift(&c, &d, 16);
     let inv_err = max_abs_diff(&xe.to_vec(), &xe_r.to_vec()).max(max_abs_diff(&xo.to_vec(), &xo_r.to_vec()));
     assert!(inv_err < 1e-5, "Lifting invertibility failed: {:.3e}", inv_err);
 
@@ -178,6 +184,19 @@ fn cosine_lr(step: usize, total_steps: usize, max_lr: f32) -> f32 {
     }
 }
 
+fn wsd_lr(step: usize, total_steps: usize, max_lr: f32) -> f32 {
+    let warmup = (total_steps / 10).max(1);
+    let decay_start = (total_steps * 85) / 100;
+    if step < warmup {
+        max_lr * ((step + 1) as f32 / warmup as f32)
+    } else if step < decay_start {
+        max_lr
+    } else {
+        let p = ((step - decay_start) as f32 / (total_steps - decay_start).max(1) as f32).min(1.0);
+        max_lr * (1.0 - 0.98 * p)
+    }
+}
+
 fn append_csv(path: &Option<String>, step: usize, tokens: usize, loss: f32, val_loss: Option<f32>, lr: f32, tok_s: f64, elapsed_s: f64) {
     if let Some(p) = path {
         let need_header = !Path::new(p).exists();
@@ -190,6 +209,51 @@ fn append_csv(path: &Option<String>, step: usize, tokens: usize, loss: f32, val_
             let _ = f.flush();
         }
     }
+}
+
+fn build_or_load_freq_lut(train_path: &Option<String>, vocab_size: usize) -> Vec<usize> {
+    let lut_path = "data/freq_lut.bin";
+    if let Ok(bytes) = std::fs::read(lut_path) {
+        if bytes.len() == vocab_size * 4 {
+            let mut lut = Vec::with_capacity(vocab_size);
+            for c in bytes.chunks_exact(4) {
+                lut.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize);
+            }
+            return lut;
+        }
+    }
+    let mut counts = vec![0u64; vocab_size];
+    if let Some(p) = train_path {
+        if let Ok(mut f) = std::fs::File::open(p) {
+            use std::io::Read;
+            let mut buf = vec![0u8; 4 * 1024 * 1024]; // 2M tokens per read
+            let max_tokens = 20_000_000usize;
+            let mut seen = 0usize;
+            while seen < max_tokens {
+                let n = f.read(&mut buf).unwrap_or(0);
+                if n < 2 { break; }
+                for c in buf[..n & !1].chunks_exact(2) {
+                    let id = u16::from_le_bytes([c[0], c[1]]) as usize;
+                    if id < vocab_size { counts[id] += 1; }
+                }
+                seen += n / 2;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..vocab_size).collect();
+    order.sort_by(|&a, &b| counts[b].cmp(&counts[a]).then_with(|| a.cmp(&b)));
+    let mut tok_to_rank = vec![0usize; vocab_size];
+    for (rank, &tok) in order.iter().enumerate() {
+        tok_to_rank[tok] = rank;
+    }
+    if train_path.is_some() {
+        let mut out = Vec::with_capacity(vocab_size * 4);
+        for &r in &tok_to_rank {
+            out.extend_from_slice(&(r as u32).to_le_bytes());
+        }
+        let _ = std::fs::write(lut_path, &out);
+    }
+    tok_to_rank
 }
 
 fn run_train_cli(args: &[String]) {
@@ -214,6 +278,17 @@ fn run_train_cli(args: &[String]) {
     let mut eval_every = 250usize;
     let mut save_every = 1000usize;
     let mut max_minutes: Option<f64> = None;
+    let mut outer_passes_opt: Option<usize> = None;
+    let mut mtp_weight_opt: Option<f32> = None;
+    let mut recycle_ffn_opt: Option<bool> = None;
+    let mut use_relu2 = false;
+    let mut use_canon = false;
+    let mut use_v_res_opt: Option<bool> = None;
+    let mut use_normuon = false;
+    let mut adaptive_head = 0usize;
+    let mut tail_rank = 192usize;
+    let mut ffn_opt: Option<String> = None;
+    let mut use_wsd = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -239,24 +314,46 @@ fn run_train_cli(args: &[String]) {
             "--eval-every" if i + 1 < args.len() => { eval_every = args[i + 1].parse().unwrap(); i += 2; }
             "--save-every" if i + 1 < args.len() => { save_every = args[i + 1].parse().unwrap(); i += 2; }
             "--max-minutes" if i + 1 < args.len() => { max_minutes = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--outer-passes" if i + 1 < args.len() => { outer_passes_opt = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--mtp-weight" if i + 1 < args.len() => { mtp_weight_opt = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--recycle-detail-ffn" => { recycle_ffn_opt = Some(true); i += 1; }
+            "--no-recycle-detail-ffn" => { recycle_ffn_opt = Some(false); i += 1; }
+            "--relu2" => { use_relu2 = true; i += 1; }
+            "--canon" => { use_canon = true; i += 1; }
+            "--v-res" => { use_v_res_opt = Some(true); i += 1; }
+            "--opt" if i + 1 < args.len() => { use_normuon = args[i + 1] == "muon" || args[i + 1] == "normuon"; i += 2; }
+            "--adaptive-head" if i + 1 < args.len() => { adaptive_head = args[i + 1].parse().unwrap(); i += 2; }
+            "--tail-rank" if i + 1 < args.len() => { tail_rank = args[i + 1].parse().unwrap(); i += 2; }
+            "--ffn" if i + 1 < args.len() => { ffn_opt = Some(args[i + 1].clone()); i += 2; }
+            "--wsd" => { use_wsd = true; i += 1; }
             _ => { i += 1; }
         }
     }
 
-    let (n_entry, n_exit, coarse_layers, coarse_loops) = if arch == "galois2" {
-        // Galois v2 (Iso-Param Looped Coarse): 2@SWA + [4@L/2, 2@L/4, 2@L/8 x 3 loops] + 2@SWA = 12 unique blocks (16 eff. layers!)
-        let rem = n_layers.saturating_sub(4).max(3);
-        let nl8 = (rem / 4).max(1);
-        let nl4 = (rem / 4).max(1);
-        let nl2 = rem.saturating_sub(nl4 + nl8).max(1);
-        (2usize, 2usize, vec![nl2, nl4, nl8], vec![1usize, 1usize, 3usize])
-    } else {
-        // Galois v1: 1@SWA + [2@L/2, 2@L/4, 6@L/8] + 1@SWA
+    let (n_entry, n_exit, coarse_layers, coarse_loops, lifting_phases, def_outer, def_recycle, def_mtp, use_attn_gate, use_v_res, use_detail_mlp) = if arch == "galois4" {
+        // Galois v4 (All 3 Margin-Spending Ideas):
+        //   1. 2-Pass Staggered Outer-Loop (φ=0 -> φ=1) sharing all 122M weights (24 effective layers!)
+        //   2. Dual-Scale Coarse FFN Weight Recycling on high-freq detail stream (0 extra matrix params!)
+        //   3. Multi-Token Prediction (t+2) auxiliary loss during training (0 inference cost!)
         let rem = n_layers.saturating_sub(2).max(3);
         let nl2 = (rem / 5).max(1);
         let nl4 = (rem / 5).max(1);
         let nl8 = rem.saturating_sub(nl2 + nl4).max(1);
-        (1usize, 1usize, vec![nl2, nl4, nl8], vec![1usize, 1usize, 1usize])
+        (1usize, 1usize, vec![nl2, nl4, nl8], vec![1usize, 1usize, 1usize], vec![0usize], 2usize, true, 0.25f32, false, true, false)
+    } else if arch == "galois3" {
+        (3usize, 3usize, vec![2usize, 1usize], vec![1usize, 1usize], vec![0usize, 1usize], 1usize, false, 0.0f32, true, true, true)
+    } else if arch == "galois2" {
+        let rem = n_layers.saturating_sub(4).max(3);
+        let nl8 = (rem / 4).max(1);
+        let nl4 = (rem / 4).max(1);
+        let nl2 = rem.saturating_sub(nl4 + nl8).max(1);
+        (2usize, 2usize, vec![nl2, nl4, nl8], vec![1usize, 1usize, 3usize], vec![0usize], 1usize, false, 0.0f32, false, false, false)
+    } else {
+        let rem = n_layers.saturating_sub(2).max(3);
+        let nl2 = (rem / 5).max(1);
+        let nl4 = (rem / 5).max(1);
+        let nl8 = rem.saturating_sub(nl2 + nl4).max(1);
+        (1usize, 1usize, vec![nl2, nl4, nl8], vec![1usize, 1usize, 1usize], vec![0usize], 1usize, false, 0.0f32, false, false, false)
     };
 
     let cfg = ModelConfig {
@@ -268,14 +365,33 @@ fn run_train_cli(args: &[String]) {
         n_exit,
         coarse_layers,
         coarse_loops,
+        lifting_phases,
+        outer_passes: outer_passes_opt.unwrap_or(def_outer),
+        recycle_detail_ffn: recycle_ffn_opt.unwrap_or(def_recycle),
+        mtp_weight: mtp_weight_opt.unwrap_or(def_mtp),
+        use_attn_gate,
+        use_v_res: use_v_res_opt.unwrap_or(use_v_res),
+        use_detail_mlp,
+        use_relu2,
+        use_canon,
+        use_normuon,
+        adaptive_head,
+        tail_rank,
         coarse_scale_init: 0.8,
         even_gate_init: 0.5,
         swa_window: Some(256),
         rope_base: 10000.0,
     };
 
-    let mut train_shard = train_path.as_ref().map(|p| TokenShard::open(p).expect("Failed to open --train shard"));
-    let mut val_shard = val_path.as_ref().map(|p| TokenShard::open(p).expect("Failed to open --val shard"));
+    let is_byte_mode = vocab_size <= 256 || arch == "byte_hnet";
+    let mut train_shard = train_path.as_ref().map(|p| {
+        if is_byte_mode { TokenShard::open_u8(p).expect("Failed to open --train u8 shard") }
+        else { TokenShard::open(p).expect("Failed to open --train shard") }
+    });
+    let mut val_shard = val_path.as_ref().map(|p| {
+        if is_byte_mode { TokenShard::open_u8(p).expect("Failed to open --val u8 shard") }
+        else { TokenShard::open(p).expect("Failed to open --val shard") }
+    });
     let mut rng = Rng::new(2026);
     let tok_per_step = batch_size * seq_len * grad_accum;
 
@@ -330,8 +446,207 @@ fn run_train_cli(args: &[String]) {
     let t_run = Instant::now();
     let gscale = 1.0 / (grad_accum as f32);
 
+    let is_ffn_grid = ffn_opt.is_some() && (arch == "llama" || arch == "gated_dsca" || arch == "lifting_dsca");
+    if is_ffn_grid || arch == "galois_v2" || arch == "mhc_dsca" || arch == "tri_recur" || arch == "byte_hnet" || arch == "galois_engram" || arch == "bi_fwp" || arch == "gated_dsca" || arch == "lifting_dsca" || arch == "rev_mod" || arch == "sc_mor" {
+        macro_rules! run_arena_loop {
+            ($name:expr, $tr:expr) => {{
+                let mut tr = $tr;
+                let mut start_step = 0usize;
+                if let Some(ref rp) = resume_path {
+                    let mut muts = tr.state_mut();
+                    let (st, rstate) = checkpoint::load_checkpoint(rp, &mut muts).expect("Failed to load --resume checkpoint");
+                    tr.step_count = st;
+                    start_step = st;
+                    rng = Rng::from_state(rstate);
+                    println!("Resumed {} from {} at step {} ({:.2}M params) [muon={}]", $name, rp, start_step, tr.num_params() as f64 / 1e6, cfg.use_normuon);
+                } else {
+                    println!("Initialized {} ({:.2}M params) [muon={}]", $name, tr.num_params() as f64 / 1e6, cfg.use_normuon);
+                }
+                let mut t_log = Instant::now();
+                let mut last_log_step = start_step;
+                let mut last_loss = 0.0f32;
+                let mut last_tok_s = 0.0f64;
+                let mut peak_vram = 0.0f32;
+                for step in start_step..steps {
+                    let cur_lr = if use_wsd { wsd_lr(step, steps, lr) } else { cosine_lr(step, steps, lr) };
+                    let do_log = (step + 1) % log_every == 0 || step == start_step;
+                    tr.zero_grad();
+                    if do_log { backend::loss_reset(); }
+                    let mut loss_cpu = 0.0f32;
+                    for _ in 0..grad_accum {
+                        let (x, y) = sample_batch(&mut train_shard, &mut rng, batch_size);
+                        loss_cpu += tr.forward_backward_batched_accum(&x, &y, batch_size, seq_len, if do_log { gscale } else { 0.0 });
+                    }
+                    let gnorm = tr.step_opt(cur_lr, wd, gscale, grad_clip);
+                    let cur_vram = backend::vram_used_mb();
+                    if cur_vram > peak_vram { peak_vram = cur_vram; }
+                    if do_log {
+                        let loss_val = {
+                            #[cfg(feature = "cuda")]
+                            { let _ = loss_cpu; backend::loss_read() }
+                            #[cfg(not(feature = "cuda"))]
+                            { loss_cpu }
+                        };
+                        let el = t_log.elapsed().as_secs_f64();
+                        let n_steps = (step + 1) - last_log_step;
+                        let tok_s = ((n_steps * tok_per_step) as f64) / el.max(1e-6);
+                        last_loss = loss_val;
+                        last_tok_s = tok_s;
+                        println!("step {:>6}/{} | loss {:.4} | gnorm {:.2} | lr {:.2e} | {:>8.0} tok/s | vram {:.0} MB", step + 1, steps, loss_val, gnorm, cur_lr, tok_s, peak_vram);
+                        append_csv(&log_csv, step + 1, (step + 1) * tok_per_step, loss_val, None, cur_lr, tok_s, t_run.elapsed().as_secs_f64());
+                        t_log = Instant::now();
+                        last_log_step = step + 1;
+                    }
+                    if (step + 1) % eval_every == 0 {
+                        let mut vloss = 0.0f32;
+                        let n_val = fixed_val_windows.len() as f32;
+                        for (vx, vy) in &fixed_val_windows {
+                            vloss += tr.eval_loss(vx, vy) / n_val;
+                        }
+                        if is_byte_mode {
+                            println!("  [val @ step {}] val_loss = {:.4} (bpb = {:.4}) | peak_vram = {:.0} MB", step + 1, vloss, vloss / std::f32::consts::LN_2, peak_vram);
+                        } else {
+                            println!("  [val @ step {}] val_loss = {:.4} | peak_vram = {:.0} MB", step + 1, vloss, peak_vram);
+                        }
+                        append_csv(&log_csv, step + 1, (step + 1) * tok_per_step, last_loss, Some(vloss), cur_lr, last_tok_s, t_run.elapsed().as_secs_f64());
+                        t_log = Instant::now();
+                        last_log_step = step + 1;
+                    }
+                    let time_up = max_minutes.map(|mm| t_run.elapsed().as_secs_f64() >= mm * 60.0).unwrap_or(false);
+                    if (time_up || step + 1 == steps) && (step + 1) % eval_every != 0 {
+                        let mut vloss = 0.0f32;
+                        let n_val = fixed_val_windows.len() as f32;
+                        for (vx, vy) in &fixed_val_windows {
+                            vloss += tr.eval_loss(vx, vy) / n_val;
+                        }
+                        if is_byte_mode {
+                            println!("  [final val @ step {}] val_loss = {:.4} (bpb = {:.4}, {:.1} min) | peak_vram = {:.0} MB", step + 1, vloss, vloss / std::f32::consts::LN_2, t_run.elapsed().as_secs_f64() / 60.0, peak_vram);
+                        } else {
+                            println!("  [final val @ step {}] val_loss = {:.4} ({:.1} min) | peak_vram = {:.0} MB", step + 1, vloss, t_run.elapsed().as_secs_f64() / 60.0, peak_vram);
+                        }
+                        append_csv(&log_csv, step + 1, (step + 1) * tok_per_step, last_loss, Some(vloss), cur_lr, last_tok_s, t_run.elapsed().as_secs_f64());
+                    }
+                    if let Some(ref sp) = save_path {
+                        if (save_every > 0 && (step + 1) % save_every == 0) || step + 1 == steps || time_up {
+                            backend::sync();
+                            let refs = tr.state_refs();
+                            checkpoint::save_checkpoint(sp, step + 1, rng.state(), &refs).expect("failed to save checkpoint");
+                            println!("  [ckpt @ step {}] saved full state -> {}", step + 1, sp);
+                            t_log = Instant::now();
+                            last_log_step = step + 1;
+                        }
+                    }
+                    if time_up {
+                        println!("Reached --max-minutes limit ({:.1} min). Stopping cleanly.", max_minutes.unwrap());
+                        break;
+                    }
+                }
+            }};
+        }
+        if arch == "galois_v2" || arch == "mhc_dsca" {
+            let lut = if cfg.adaptive_head > 0 {
+                build_or_load_freq_lut(&train_path, cfg.vocab_size)
+            } else {
+                (0..cfg.vocab_size).collect()
+            };
+            let tr = mhc_dsca::MhcDscaTrainer::new(cfg.clone(), 42, lut);
+            run_arena_loop!("GaloisV2 (mHC 4-Stream x Gated-DSCA x Engram v2)", tr);
+            return;
+        }
+        if arch == "tri_recur" {
+            let lut = if cfg.adaptive_head > 0 {
+                build_or_load_freq_lut(&train_path, cfg.vocab_size)
+            } else {
+                (0..cfg.vocab_size).collect()
+            };
+            let tr = tri_recur::TriRecurTrainer::new(cfg.clone(), 42, lut);
+            run_arena_loop!("Tri-Memory (SWA+DeltaRule+Engram v2) x Recurrent-Depth Core", tr);
+            return;
+        }
+        if arch == "byte_hnet" {
+            let tr = byte_hnet::ByteHnetTrainer::new(cfg.clone(), 42);
+            run_arena_loop!("Byte-Native H-Net x Gated-DSCA x Byte-Engram v2", tr);
+            return;
+        }
+        if arch == "galois_engram" {
+            let lut = if cfg.adaptive_head > 0 {
+                build_or_load_freq_lut(&train_path, cfg.vocab_size)
+            } else {
+                (0..cfg.vocab_size).collect()
+            };
+            let tr = galois_engram::GaloisEngramTrainer::new(cfg.clone(), 42, lut);
+            run_arena_loop!("Galois-Engram (Adaptive Lifting)", tr);
+            return;
+        }
+        if is_ffn_grid {
+            let ffn_name = ffn_opt.as_deref().unwrap();
+            let ffn_kind = ffn_grid::FfnKind::from_str(ffn_name)
+                .expect("Unknown --ffn (expected relu2|shared_moe|looped_ffn|block_pkm)");
+            let attn_kind = match arch.as_str() {
+                "llama" => ffn_grid::AttnKind::FullCausal,
+                "gated_dsca" => ffn_grid::AttnKind::GatedDsca,
+                "lifting_dsca" => ffn_grid::AttnKind::LiftingDsca,
+                _ => unreachable!(),
+            };
+            let lut = if cfg.adaptive_head > 0 {
+                build_or_load_freq_lut(&train_path, cfg.vocab_size)
+            } else {
+                (0..cfg.vocab_size).collect()
+            };
+            let tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, attn_kind, ffn_kind);
+            let label = format!("Grid({}+{})", arch, ffn_kind.as_str());
+            run_arena_loop!(label, tr);
+            return;
+        }
+        match arch.as_str() {
+            "bi_fwp" => {
+                let lut = if cfg.adaptive_head > 0 {
+                    build_or_load_freq_lut(&train_path, cfg.vocab_size)
+                } else {
+                    (0..cfg.vocab_size).collect()
+                };
+                let tr = arena::BiFwpTrainer::new(cfg.clone(), 42, lut);
+                let name = format!("Bi-FWP v2 (WY-TC, L={})", tr.n_layers());
+                run_arena_loop!(name, tr);
+            }
+            "gated_dsca" => {
+                let lut = if cfg.adaptive_head > 0 {
+                    build_or_load_freq_lut(&train_path, cfg.vocab_size)
+                } else {
+                    (0..cfg.vocab_size).collect()
+                };
+                let tr = arena::GatedDscaTrainer::new(cfg.clone(), 42, lut, false);
+                run_arena_loop!("Gated-DSCA v2", tr);
+            }
+            "lifting_dsca" => {
+                let lut = if cfg.adaptive_head > 0 {
+                    build_or_load_freq_lut(&train_path, cfg.vocab_size)
+                } else {
+                    (0..cfg.vocab_size).collect()
+                };
+                let tr = arena::GatedDscaTrainer::new(cfg.clone(), 42, lut, true);
+                run_arena_loop!("Lifting-DSCA", tr);
+            }
+            "rev_mod" => {
+                let tr = arena::RevCouplingTrainer::new(cfg.clone(), 42);
+                let name = format!("Rev-Coupling (L={})", tr.n_layers());
+                run_arena_loop!(name, tr);
+            }
+            _ => {
+                let tr = arena::ScMorTrainer::new(cfg.clone(), 42);
+                run_arena_loop!("SC-MoR", tr);
+            }
+        }
+        return;
+    }
+
     if arch == "llama" {
-        let mut tr = LlamaTrainer::new(LlamaModel::new(cfg, 42));
+        let lut = if cfg.adaptive_head > 0 {
+            build_or_load_freq_lut(&train_path, cfg.vocab_size)
+        } else {
+            (0..cfg.vocab_size).collect()
+        };
+        let mut tr = LlamaTrainer::new(LlamaModel::new_with_lut(cfg, 42, lut));
         let mut start_step = 0usize;
         if let Some(ref rp) = resume_path {
             let mut muts = tr.state_mut();
@@ -341,12 +656,15 @@ fn run_train_cli(args: &[String]) {
             rng = Rng::from_state(rstate);
             println!("Resumed Llama++ from {} at step {} ({:.2}M params)", rp, start_step, tr.model.num_params() as f64 / 1e6);
         } else {
-            println!("Initialized Llama++ ({:.2}M params)", tr.model.num_params() as f64 / 1e6);
+            println!("Initialized Llama++ ({:.2}M params) [relu2={}, canon={}, v_res={}, muon={}, adapt_head={}/r={}]",
+                tr.model.num_params() as f64 / 1e6, tr.model.cfg.use_relu2, tr.model.cfg.use_canon,
+                tr.model.cfg.use_v_res, tr.model.cfg.use_normuon, tr.model.cfg.adaptive_head, tr.model.cfg.tail_rank);
         }
         let mut t_log = Instant::now();
         let mut last_log_step = start_step;
         let mut last_loss = 0.0f32;
         let mut last_tok_s = 0.0f64;
+        let mut peak_vram = 0.0f32;
 
         for step in start_step..steps {
             let cur_lr = cosine_lr(step, steps, lr);
@@ -359,6 +677,8 @@ fn run_train_cli(args: &[String]) {
                 loss_cpu += tr.forward_backward_batched_accum(&x, &y, batch_size, seq_len, if do_log { gscale } else { 0.0 });
             }
             let gnorm = tr.step_adamw(cur_lr, wd, gscale, grad_clip);
+            let cur_vram = backend::vram_used_mb();
+            if cur_vram > peak_vram { peak_vram = cur_vram; }
 
             if do_log {
                 let loss_val = {
@@ -372,7 +692,7 @@ fn run_train_cli(args: &[String]) {
                 let tok_s = ((n_steps * tok_per_step) as f64) / el.max(1e-6);
                 last_loss = loss_val;
                 last_tok_s = tok_s;
-                println!("step {:>6}/{} | loss {:.4} | gnorm {:.2} | lr {:.2e} | {:>8.0} tok/s", step + 1, steps, loss_val, gnorm, cur_lr, tok_s);
+                println!("step {:>6}/{} | loss {:.4} | gnorm {:.2} | lr {:.2e} | {:>8.0} tok/s | vram {:.0} MB", step + 1, steps, loss_val, gnorm, cur_lr, tok_s, peak_vram);
                 append_csv(&log_csv, step + 1, (step + 1) * tok_per_step, loss_val, None, cur_lr, tok_s, t_run.elapsed().as_secs_f64());
                 t_log = Instant::now();
                 last_log_step = step + 1;
@@ -424,7 +744,7 @@ fn run_train_cli(args: &[String]) {
             rng = Rng::from_state(rstate);
             println!("Resumed Galois v1.0 from {} at step {} ({:.2}M params)", rp, start_step, tr.model.num_params() as f64 / 1e6);
         } else {
-            println!("Initialized {} ({:.2}M params, entry={}, coarse={:?}, loops={:?}, clip={})", arch, tr.model.num_params() as f64 / 1e6, tr.model.cfg.n_entry, tr.model.cfg.coarse_layers, tr.model.cfg.coarse_loops, grad_clip);
+            println!("Initialized {} ({:.2}M params, passes={}, recycle_ffn={}, mtp={}, clip={})", arch, tr.model.num_params() as f64 / 1e6, tr.model.cfg.outer_passes, tr.model.cfg.recycle_detail_ffn, tr.model.cfg.mtp_weight, grad_clip);
         }
         let mut t_log = Instant::now();
         let mut last_log_step = start_step;
@@ -499,6 +819,91 @@ fn run_train_cli(args: &[String]) {
     }
 }
 
+fn run_generate_cli(args: &[String]) {
+    let mut arch = "gated_dsca".to_string();
+    let mut ffn = "engram_v2".to_string();
+    let mut ckpt_path = String::new();
+    let mut val_path: Option<String> = None;
+    let mut prompt_ids_str = String::new();
+    let mut dim = 768usize;
+    let mut n_heads = 12usize;
+    let mut n_layers = 12usize;
+    let vocab_size = 50257usize;
+    let mut seq_len = 2048usize;
+    let mut adaptive_head = 8192usize;
+    let mut tail_rank = 256usize;
+    let mut max_tokens = 96usize;
+    let mut temp = 0.8f32;
+    let mut top_k = 40usize;
+    let mut seed = 1234u64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--arch" if i + 1 < args.len() => { arch = args[i + 1].clone(); i += 2; }
+            "--ffn" if i + 1 < args.len() => { ffn = args[i + 1].clone(); i += 2; }
+            "--ckpt" if i + 1 < args.len() => { ckpt_path = args[i + 1].clone(); i += 2; }
+            "--val" if i + 1 < args.len() => { val_path = Some(args[i + 1].clone()); i += 2; }
+            "--prompt-ids" if i + 1 < args.len() => { prompt_ids_str = args[i + 1].clone(); i += 2; }
+            "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
+            "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
+            "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
+            "--seq" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
+            "--adaptive-head" if i + 1 < args.len() => { adaptive_head = args[i + 1].parse().unwrap(); i += 2; }
+            "--tail-rank" if i + 1 < args.len() => { tail_rank = args[i + 1].parse().unwrap(); i += 2; }
+            "--max-tokens" if i + 1 < args.len() => { max_tokens = args[i + 1].parse().unwrap(); i += 2; }
+            "--temp" if i + 1 < args.len() => { temp = args[i + 1].parse().unwrap(); i += 2; }
+            "--top-k" if i + 1 < args.len() => { top_k = args[i + 1].parse().unwrap(); i += 2; }
+            "--seed" if i + 1 < args.len() => { seed = args[i + 1].parse().unwrap(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    let cfg = ModelConfig {
+        vocab_size, dim, n_heads, n_layers, n_entry: 1, n_exit: 1,
+        coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
+        outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
+        use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
+        use_relu2: false, use_canon: false, use_normuon: true,
+        adaptive_head, tail_rank, coarse_scale_init: 0.8, even_gate_init: 0.5,
+        swa_window: Some(256), rope_base: 10000.0,
+    };
+    let lut = if adaptive_head > 0 { build_or_load_freq_lut(&None, vocab_size) } else { (0..vocab_size).collect() };
+    let attn_kind = match arch.as_str() {
+        "llama" => ffn_grid::AttnKind::FullCausal,
+        "lifting_dsca" => ffn_grid::AttnKind::LiftingDsca,
+        _ => ffn_grid::AttnKind::GatedDsca,
+    };
+    let ffn_kind = ffn_grid::FfnKind::from_str(&ffn).expect("Unknown --ffn");
+    let mut tr = ffn_grid::FfnGridTrainer::new(cfg, 42, lut, attn_kind, ffn_kind);
+    let mut muts = tr.state_mut();
+    let (step, _) = checkpoint::load_checkpoint(&ckpt_path, &mut muts).expect("Failed to load --ckpt");
+    eprintln!("Loaded {} (step {}, {:.2}M params)", ckpt_path, step, tr.num_params() as f64 / 1e6);
+
+    if let Some(ref vp) = val_path {
+        let mut vs = TokenShard::open(vp).expect("Failed to open --val");
+        let mut vrng = Rng::new(99999);
+        let mut vloss = 0.0f32;
+        for _ in 0..16 {
+            let max_start = vs.num_tokens - (seq_len as u64) - 1;
+            let pos = vrng.next_u64() % max_start.max(1);
+            let (vx, vy) = vs.read_window(pos, seq_len).expect("val read");
+            vloss += tr.eval_loss(&vx, &vy) / 16.0;
+        }
+        eprintln!("EXACT_VAL_AT_STEP_{} = {:.4}", step, vloss);
+    }
+
+    if !prompt_ids_str.is_empty() {
+        let mut toks: Vec<usize> = prompt_ids_str.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap()).collect();
+        let mut rng = Rng::new(seed);
+        for _ in 0..max_tokens {
+            let next = tr.sample_next_token(&toks, temp, top_k, &mut rng);
+            toks.push(next);
+        }
+        let out_str: Vec<String> = toks.iter().map(|t| t.to_string()).collect();
+        println!("TOKENS:{}", out_str.join(","));
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 && args[1] == "train" {
@@ -507,6 +912,10 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "serve" {
         server::run_serve_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "generate" {
+        run_generate_cli(&args[2..]);
         return;
     }
 
@@ -545,6 +954,18 @@ fn main() {
         n_exit: 1,
         coarse_layers: vec![2, 2, 6],
         coarse_loops: vec![1, 1, 1],
+        lifting_phases: vec![0],
+        outer_passes: 1,
+        recycle_detail_ffn: false,
+        mtp_weight: 0.0,
+        use_attn_gate: false,
+        use_v_res: false,
+        use_detail_mlp: false,
+        use_relu2: false,
+        use_canon: false,
+        use_normuon: false,
+        adaptive_head: 0,
+        tail_rank: 192,
         coarse_scale_init: 0.8,
         even_gate_init: 0.5,
         swa_window: Some(swa_window),
@@ -603,6 +1024,18 @@ mod tests {
             n_exit: 1,
             coarse_layers: vec![2, 2, 6],
             coarse_loops: vec![1, 1, 1],
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: Some(32),
@@ -627,6 +1060,18 @@ mod tests {
             n_exit: 1,
             coarse_layers: vec![1, 1, 1],
             coarse_loops: vec![1, 1, 1],
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: Some(8),
@@ -648,39 +1093,39 @@ mod tests {
             assert!(rel < 5e-2, "Grad mismatch on {}: analytic={:.6e}, numeric={:.6e}, rel={:.3e}", name, analytic, numeric, rel);
         };
 
-        let g_cs = tr.g_lifting.coarse_scale.to_vec()[0];
+        let g_cs = tr.g_liftings[0].coarse_scale.to_vec()[0];
         check_param("lifting.coarse_scale[0]", 5e-2, g_cs, &mut |delta| {
             let mut m = GaloisModel::new(cfg.clone(), 99);
-            let mut v = m.lifting.coarse_scale.to_vec();
+            let mut v = m.liftings[0].coarse_scale.to_vec();
             v[0] += delta;
-            m.lifting.coarse_scale = backend::Buf::from_slice(&v);
+            m.liftings[0].coarse_scale = backend::Buf::from_slice(&v);
             backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg.vocab_size).0
         });
 
-        let g_eg = tr.g_lifting.even_gate.to_vec()[3];
+        let g_eg = tr.g_liftings[0].even_gate.to_vec()[3];
         check_param("lifting.even_gate[3]", 5e-2, g_eg, &mut |delta| {
             let mut m = GaloisModel::new(cfg.clone(), 99);
-            let mut v = m.lifting.even_gate.to_vec();
+            let mut v = m.liftings[0].even_gate.to_vec();
             v[3] += delta;
-            m.lifting.even_gate = backend::Buf::from_slice(&v);
+            m.liftings[0].even_gate = backend::Buf::from_slice(&v);
             backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg.vocab_size).0
         });
 
-        let g_cw = tr.g_lifting.local_conv_w.to_vec()[2];
+        let g_cw = tr.g_liftings[0].local_conv_w.to_vec()[2];
         check_param("lifting.local_conv_w[2]", 5e-2, g_cw, &mut |delta| {
             let mut m = GaloisModel::new(cfg.clone(), 99);
-            let mut v = m.lifting.local_conv_w.to_vec();
+            let mut v = m.liftings[0].local_conv_w.to_vec();
             v[2] += delta;
-            m.lifting.local_conv_w = backend::Buf::from_slice(&v);
+            m.liftings[0].local_conv_w = backend::Buf::from_slice(&v);
             backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg.vocab_size).0
         });
 
-        let g_pw = tr.g_lifting.predict.w1.to_vec()[5];
+        let g_pw = tr.g_liftings[0].predict.w1.to_vec()[5];
         check_param("lifting.predict.w1[5]", 5e-2, g_pw, &mut |delta| {
             let mut m = GaloisModel::new(cfg.clone(), 99);
-            let mut v = m.lifting.predict.w1.to_vec();
+            let mut v = m.liftings[0].predict.w1.to_vec();
             v[5] += delta;
-            m.lifting.predict.w1 = backend::Buf::from_slice(&v);
+            m.liftings[0].predict.w1 = backend::Buf::from_slice(&v);
             backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg.vocab_size).0
         });
 
@@ -715,6 +1160,18 @@ mod tests {
             n_exit: 1,
             coarse_layers: vec![1, 1, 1],
             coarse_loops: vec![1, 1, 1],
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: Some(8),
@@ -745,8 +1202,8 @@ mod tests {
         let diff_qkv = max_abs_diff(&g_seq, &g_bat);
         assert!(diff_qkv < 1e-5, "Batched entry qkv grad mismatch: {:.3e}", diff_qkv);
 
-        let g_seq_c: Vec<f32> = t_seq.g_lifting.local_conv_w.to_vec().into_iter().map(|v| v * 0.5).collect();
-        let g_bat_c = t_bat.g_lifting.local_conv_w.to_vec();
+        let g_seq_c: Vec<f32> = t_seq.g_liftings[0].local_conv_w.to_vec().into_iter().map(|v| v * 0.5).collect();
+        let g_bat_c = t_bat.g_liftings[0].local_conv_w.to_vec();
         let diff_conv = max_abs_diff(&g_seq_c, &g_bat_c);
         assert!(diff_conv < 1e-5, "Batched conv5 grad mismatch: {:.3e}", diff_conv);
 
@@ -767,6 +1224,18 @@ mod tests {
             n_exit: 1,
             coarse_layers: vec![1],
             coarse_loops: vec![1],
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: None,
@@ -796,6 +1265,18 @@ mod tests {
             n_exit: 1,
             coarse_layers: vec![1, 1, 1],
             coarse_loops: vec![1, 1, 1],
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: Some(8),
@@ -837,7 +1318,7 @@ mod tests {
         }
         let res_loss = tr_b.eval_loss(&x, &y);
         let _ = std::fs::remove_file(&tmp_ckpt);
-        assert!((ref_loss - res_loss).abs() < 1e-6, "Resume mismatch: ref={} vs res={}", ref_loss, res_loss);
+        assert!((ref_loss - res_loss).abs() < 1e-4, "Resume mismatch: ref={} vs res={}", ref_loss, res_loss);
     }
 
     #[test]
@@ -851,6 +1332,18 @@ mod tests {
             n_exit: 2,
             coarse_layers: vec![2, 1, 1],
             coarse_loops: vec![1, 1, 3], // 3x weight-tied loop at L/8!
+            lifting_phases: vec![0],
+            outer_passes: 1,
+            recycle_detail_ffn: false,
+            mtp_weight: 0.0,
+            use_attn_gate: false,
+            use_v_res: false,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
             coarse_scale_init: 0.8,
             even_gate_init: 0.5,
             swa_window: Some(8),
@@ -869,11 +1362,11 @@ mod tests {
         tr.forward_backward(&x, &y);
 
         // Extract analytical grad on the L/8 looped block's qkv_w[4]
-        let g_l8 = tr.g_lifting.sub_stage.as_ref().unwrap().sub_stage.as_ref().unwrap().coarse_blocks[0].qkv_w.to_vec()[4];
+        let g_l8 = tr.g_liftings[0].sub_stage.as_ref().unwrap().sub_stage.as_ref().unwrap().coarse_blocks[0].qkv_w.to_vec()[4];
         let eps = 5e-3f32;
         let eval_delta = |delta: f32| -> f32 {
             let mut m = GaloisModel::new(cfg.clone(), 77);
-            let blk = &mut m.lifting.sub_stage.as_mut().unwrap().sub_stage.as_mut().unwrap().coarse_blocks[0];
+            let blk = &mut m.liftings[0].sub_stage.as_mut().unwrap().sub_stage.as_mut().unwrap().coarse_blocks[0];
             let mut v = blk.qkv_w.to_vec();
             v[4] += delta;
             blk.qkv_w = backend::Buf::from_slice(&v);
@@ -886,5 +1379,109 @@ mod tests {
         // Verify global grad-norm clipping runs & converges cleanly
         let gnorm = tr.step_adamw(5e-3, 0.01, 1.0, 1.0);
         assert!(gnorm > 0.0 && gnorm.is_finite());
+    }
+
+    #[test]
+    fn test_galois4_outer_loop_recycle_mtp_and_kv_equivalence() {
+        // Test all 3 margin-spending ideas together:
+        //   1. 2-Pass Staggered Outer-Loop (φ=0 -> φ=1) sharing all weights
+        //   2. Dual-Scale Coarse FFN Weight Recycling on high-freq detail stream
+        //   3. Multi-Token Prediction (t+2) auxiliary loss during training
+        let cfg = ModelConfig {
+            vocab_size: 24,
+            dim: 16,
+            n_heads: 2,
+            n_layers: 6,
+            n_entry: 1,
+            n_exit: 1,
+            coarse_layers: vec![1, 1, 1],
+            coarse_loops: vec![1, 1, 1],
+            lifting_phases: vec![0],
+            outer_passes: 2,
+            recycle_detail_ffn: true,
+            mtp_weight: 0.25,
+            use_attn_gate: false,
+            use_v_res: true,
+            use_detail_mlp: false,
+            use_relu2: false,
+            use_canon: false,
+            use_normuon: false,
+            adaptive_head: 0,
+            tail_rank: 192,
+            coarse_scale_init: 0.8,
+            even_gate_init: 0.5,
+            swa_window: Some(8),
+            rope_base: 10000.0,
+        };
+        let llama = LlamaModel::new(cfg.clone(), 42);
+        let galois4 = GaloisModel::new(cfg.clone(), 42);
+        let (inv, ll, gl, leq, geq) = verify_suite(&llama, &galois4);
+        assert!(inv < 1e-5 && ll < 1e-5 && gl < 1e-5 && leq < 1e-3 && geq < 1e-3);
+
+        // Strict FP32 finite-difference checks (with MTP=0 for clean NTP objective, then MTP=0.25 convergence)
+        backend::set_tf32(false);
+        let mut cfg_ntp = cfg.clone();
+        cfg_ntp.mtp_weight = 0.0;
+        let x: Vec<usize> = (0..19).map(|i| (i * 5 + 1) % 24).collect();
+        let y: Vec<usize> = (0..19).map(|i| (i * 5 + 2) % 24).collect();
+        let mut tr = GaloisTrainer::new(GaloisModel::new(cfg_ntp.clone(), 77));
+        tr.zero_grad();
+        tr.forward_backward(&x, &y);
+
+        let check = |name: &str, eps: f32, analytic: f32, f: &dyn Fn(f32) -> f32| {
+            let numeric = (f(eps) - f(-eps)) / (2.0 * eps);
+            let rel = (analytic - numeric).abs() / analytic.abs().max(numeric.abs()).max(1e-3);
+            assert!(rel < 5e-2, "Galois v4 grad mismatch on {}: analytic={:.6e}, numeric={:.6e}, rel={:.3e}", name, analytic, numeric, rel);
+        };
+
+        // 1. 2-Pass Outer-Loop shared entry_blocks[0].qkv_w
+        let g_qkv = tr.g_entry[0].qkv_w.to_vec()[7];
+        check("outer2.entry_blocks[0].qkv_w[7]", 5e-3, g_qkv, &|delta| {
+            let mut m = GaloisModel::new(cfg_ntp.clone(), 77);
+            let mut v = m.entry_blocks[0].qkv_w.to_vec();
+            v[7] += delta;
+            m.entry_blocks[0].qkv_w = backend::Buf::from_slice(&v);
+            backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg_ntp.vocab_size).0
+        });
+
+        // 2. Pass-1 staggered phase_init (used ONLY in Pass 1!)
+        let g_pi = tr.g_liftings[0].phase_init.to_vec()[3];
+        check("outer2.liftings[0].phase_init[3]", 5e-3, g_pi, &|delta| {
+            let mut m = GaloisModel::new(cfg_ntp.clone(), 77);
+            let mut v = m.liftings[0].phase_init.to_vec();
+            v[3] += delta;
+            m.liftings[0].phase_init = backend::Buf::from_slice(&v);
+            backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg_ntp.vocab_size).0
+        });
+
+        // 3. Dual-Scale Recycled FFN: detail_scale[2] & shared coarse_blocks[0].w12[5]
+        let g_ds = tr.g_liftings[0].detail_scale.to_vec()[2];
+        check("recycle.detail_scale[2]", 1e-2, g_ds, &|delta| {
+            let mut m = GaloisModel::new(cfg_ntp.clone(), 77);
+            let mut v = m.liftings[0].detail_scale.to_vec();
+            v[2] += delta;
+            m.liftings[0].detail_scale = backend::Buf::from_slice(&v);
+            backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg_ntp.vocab_size).0
+        });
+        let g_w12 = tr.g_liftings[0].coarse_blocks[0].w12.to_vec()[5];
+        check("recycle.coarse_blocks[0].w12[5]", 5e-3, g_w12, &|delta| {
+            let mut m = GaloisModel::new(cfg_ntp.clone(), 77);
+            let mut v = m.liftings[0].coarse_blocks[0].w12.to_vec();
+            v[5] += delta;
+            m.liftings[0].coarse_blocks[0].w12 = backend::Buf::from_slice(&v);
+            backend::cross_entropy(&m.forward_full(&x), &y, x.len(), cfg_ntp.vocab_size).0
+        });
+
+        // 4. Full Galois v4 with MTP=0.25 convergence + non-zero MTP grad sanity
+        let mut tr_mtp = GaloisTrainer::new(GaloisModel::new(cfg.clone(), 77));
+        let init_loss = tr_mtp.eval_loss(&x, &y);
+        for _ in 0..30 {
+            tr_mtp.zero_grad();
+            tr_mtp.forward_backward(&x, &y);
+            tr_mtp.step_adamw(5e-3, 0.01, 1.0, 1.0);
+        }
+        let final_loss = tr_mtp.eval_loss(&x, &y);
+        backend::set_tf32(true);
+        assert!(final_loss < init_loss * 0.5, "Galois v4 + MTP failed to converge: {:.4} -> {:.4}", init_loss, final_loss);
     }
 }

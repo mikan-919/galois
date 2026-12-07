@@ -1,4 +1,9 @@
 *.ckpt
+*.ckpt.tmp
 *.csv
+*.log
+checkpoints_8h/
 data
+grid_logs
+logs_8h/
 target
