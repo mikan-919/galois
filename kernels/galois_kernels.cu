@@ -9047,10 +9047,10 @@ __global__ void k_mes_update_chunk(
     int lim_cap = (bank_cap <= 1024) ? bank_cap : 1024;
 
     // 1. 8-warp parallel utility update + slot inv-norms
+    float inv_cs = 1.0f / (float)chunk_sz;
     for (int m = warp_id; m < act; m += 8) {
         if (lane == 0) {
-            float u_floor = 0.10f + 0.40f * my_mass[m];
-            my_util[m] = fmaxf(u_floor, 0.98f * my_util[m] + my_ud[m]);
+            my_util[m] = 0.92f * my_util[m] + my_ud[m] * inv_cs;
             my_ud[m] = 0.0f;
         }
         float n2 = 0.0f;
@@ -9315,13 +9315,13 @@ __global__ void k_mes_update_chunk_smem(
     int act = s_act;
 
     // 1. Preload metadata & apply utility decay in parallel
+    float inv_cs = 1.0f / (float)chunk_sz;
     for (int m = tid; m < bank_cap; m += 256) {
         if (m < act) {
             float sm = my_mass[m];
             s_mass[m] = sm;
             s_bp[m] = my_bp[m];
-            float u_floor = 0.10f + 0.40f * sm;
-            s_util[m] = fmaxf(u_floor, 0.98f * my_util[m] + my_ud[m]);
+            s_util[m] = 0.92f * my_util[m] + my_ud[m] * inv_cs;
             my_ud[m] = 0.0f;
         } else {
             s_mass[m] = 0.0f;
@@ -9630,13 +9630,13 @@ __global__ void k_mes_update_chunk_smem64(
     int act = s_act;
 
     // 1. Preload metadata & apply utility decay in parallel
+    float inv_cs = 1.0f / (float)chunk_sz;
     for (int m = tid; m < bank_cap; m += 256) {
         if (m < act) {
             float sm = my_mass[m];
             s_mass[m] = sm;
             s_bp[m] = my_bp[m];
-            float u_floor = 0.10f + 0.40f * sm;
-            s_util[m] = fmaxf(u_floor, 0.98f * my_util[m] + my_ud[m]);
+            s_util[m] = 0.92f * my_util[m] + my_ud[m] * inv_cs;
             my_ud[m] = 0.0f;
         } else {
             s_mass[m] = 0.0f;

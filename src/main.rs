@@ -1221,6 +1221,14 @@ fn main() {
         mes_paper_bench::run_ratio_cli(&args[2..]);
         return;
     }
+    if args.len() > 1 && args[1] == "mes-paper-extrap" {
+        mes_paper_bench::run_extrap_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-merge" {
+        mes_paper_bench::run_merge_stats_cli(&args[2..]);
+        return;
+    }
     if args.len() > 1 && args[1] == "probe-merge" {
         let ckpt = &args[2];
         let val_path = &args[3];

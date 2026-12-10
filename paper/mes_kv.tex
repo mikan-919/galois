@@ -14,7 +14,7 @@
 \maketitle
 
 \begin{abstract}
-Linear recurrent models such as Gated DeltaNet achieve $O(1)$ state memory but struggle on exact multi-query associative recall (MQAR) and fail to exploit single-layer induction primitives. Conversely, Softmax attention excels at exact retrieval but incurs $O(L)$ KV memory and degrades under RoPE length extrapolation. We present \textbf{MES-KV}, a hybrid sliding-window + fixed-capacity NoPE eviction slot bank augmented with \textbf{Shared Query-Aligned Key-Shift} ($k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2}s_t)k_t + \sin(\frac{\pi}{2}s_t)q_{t-1}$). Through a $2\times 4$ factorial confounder study on a 2.15B-byte English corpus and MQAR, we show that Key-Shift yields dramatic gains on Softmax attention ($-0.0852$ LM val at 5M; $-0.1433$ at 38M; $5.7\% \to 100.0\%$ MQAR-64) while yielding zero gain on Gated DeltaNet ($+0.0012$ LM val; $1.3\%$ MQAR-64). At 38M parameters ($\text{seq}=1024$), Hybrid-MES-KV (+KS) recovers $94.8\%$ of the SWA-to-FullCausal gap ($1.2192$ vs.\ $1.2152$, $+0.0040$) and beats Hybrid-GDN (+KS) by $-0.1680$; a $3{:}1$ ($4/12$) hybrid trains at $93.7\%$ of FullCausal speed ($31{,}622$ vs.\ $33{,}763$ tok/s), overtakes FullCausal prefill at $\sim 9\text{K}$ ($2.62\times$ faster at $32\text{K}$: $582.2$ vs.\ $1{,}527.1\text{ ms}$), reduces 128K KV memory by $99.8\%$ ($5.00\text{ MB}$ vs.\ $3{,}072\text{ MB}$), and extrapolates $16\times$ zero-shot ($512 \to 8192$) at $100.0\%$ MQAR accuracy where FullCausal (+KS) collapses to $1.0\%$.
+Linear recurrent models such as Gated DeltaNet achieve $O(1)$ state memory but struggle on exact multi-query associative recall (MQAR) and fail to exploit single-layer induction primitives. Conversely, Softmax attention excels at exact retrieval but incurs $O(L)$ KV memory and degrades under RoPE length extrapolation. We present \textbf{MES-KV}, a hybrid sliding-window + fixed-capacity NoPE eviction slot bank augmented with \textbf{Shared Query-Aligned Key-Shift} ($k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2}s_t)k_t + \sin(\frac{\pi}{2}s_t)q_{t-1}$). Through a $2\times 4$ factorial confounder study on a 2.15B-byte English corpus and MQAR, we show that Key-Shift yields dramatic gains on Softmax attention ($-0.0852$ LM val at 5M; $-0.1433$ at 38M; $5.7\% \to 100.0\%$ MQAR-64) while yielding zero gain on Gated DeltaNet ($+0.0012$ LM val; $1.3\%$ MQAR-64). At 38M parameters ($\text{seq}=1024$), Hybrid-MES-KV (+KS) with normalized utility decay ($u \leftarrow 0.92u + \Delta u / \text{chunk\_sz}$) outperforms FullCausal (+KS) at fixed $C=256$ across $1\times$, $4\times$, and $8\times$ sequence lengths ($1.2128$ vs.\ $1.2174$ at $1\text{K}$, $1.2369$ vs.\ $1.2739$ at $4\text{K}$, and $1.2566$ vs.\ $1.6521$ at $8\text{K}$; $4/12$ $3{:}1$ hybrid: $1.2150 / 1.2376 / 1.2591$) while beating Hybrid-GDN (+KS) by $>0.16$ nats. A $3{:}1$ ($4/12$) hybrid trains at $93.7\%$ of FullCausal speed ($31{,}622$ vs.\ $33{,}763$ tok/s), overtakes FullCausal prefill at $\sim 9\text{K}$ ($2.62\times$ faster at $32\text{K}$: $582.2$ vs.\ $1{,}527.1\text{ ms}$), reduces 128K KV memory by $99.8\%$ ($5.00\text{ MB}$ vs.\ $3{,}072\text{ MB}$), supports zero-shot test-time capacity scaling ($C=256 \to 1024$, reaching $1.2496$ at $8\text{K}$ with $0\%$ drops), and extrapolates $16\times$ zero-shot ($512 \to 8192$) at $100.0\%$ MQAR-32 accuracy where FullCausal (+KS) collapses to $1.0\%$.
 \end{abstract}
 
 \section{Method}
@@ -76,17 +76,42 @@ Hybrid-GDN & 1.3872 & 1.3884 & $+0.0012$ & 1.3\% & 1.0\% \\
 \end{tabular}
 \end{table}
 
-\section{Ablations, Systems \& Orthogonal Extensions}
+\begin{table}[h]
+\centering
+\caption{Real-Corpus 38M Zero-Shot Length Extrapolation, Normalized Utility Eviction \& Test-Time Bank Scaling (trained at $L=1024, C_{\mathrm{train}}=256$, all +KS; $16{,}384$ eval tokens per length).}
+\begin{tabular}{lrrrrr}
+\toprule
+Model & $1\times$ ($1024$) $\downarrow$ & $4\times$ ($4096$) $\downarrow$ & $8\times$ ($8192$) $\downarrow$ & $8\times$ Evict & $8\times$ Drop \\
+\midrule
+FullCausal-38M (+KS)                               & 1.2174 & 1.2739 & 1.6521 & --- & --- \\
+SWA-Only-38M (+KS, $W=128$)                        & 1.2912 & 1.3047 & 1.2952 & --- & --- \\
+\midrule
+Hybrid-MES-KV (10/12, $C=256$, unnorm.\ util)      & 1.2188 & 1.2840 & 1.2786 & 0.4\% & 58.9\% \\
+\textbf{Hybrid-MES-KV (10/12, $C=256$, norm.\ util)} & \textbf{1.2128} & \textbf{1.2369} & 1.2566 & 45.5\% & 11.1\% \\
+\quad $\hookrightarrow$ zero-shot $C=1024$          & \textbf{1.2126} & 1.2394 & \textbf{1.2496} & 26.8\% & 0.0\% \\
+\midrule
+\textbf{Hybrid-MES-KV (4/12, 3:1, $C=256$, norm.)}  & 1.2150 & 1.2376 & 1.2591 & 41.8\% & 15.0\% \\
+\quad $\hookrightarrow$ zero-shot $C=1024$          & 1.2142 & 1.2397 & 1.2529 & 28.6\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Ablations, Layer-Wise Compression \& Systems}
 \begin{itemize}
     \item \textbf{Component Ablations:} Removing Key-Shift collapses MQAR-64 ($99.2\% \to 3.9\%$) and degrades LM ($+0.0706$). Raising $\tau$ from $0.70$ to $0.85$ improves both LM ($1.3489 \to 1.3368$) and MQAR-64 ($99.2\% \to 100.0\%$). Sharing Key-Shift across SWA and MES-KV with independent head-gated addition ($1.2857$ at 6L) outperforms exact LSE-coupled merge ($1.2870$) and independent SWA Key-Shift ($1.2871$).
+    \item \textbf{Utility Normalization \& Bank Freezing:} Unnormalized chunk-summed attention utility ($\sum_{q} p_{q,m}$) plus a static utility floor caused slot utilities to saturate above the incoming ceiling ($0.50$), freezing the bank ($0.4\%$ evictions, $58.9\%$ drops at $8\text{K}$). Normalizing by chunk size ($u \leftarrow 0.92u + \Delta u / \text{chunk\_sz}$) restores active eviction ($45.5\%$), cuts drops to $11.1\%$, and improves $4\times$ val loss by $-0.0471$ ($1.2840 \to 1.2369$) while beating FullCausal (+KS) at $1\times$ even at fixed $C=256$ ($1.2128$ vs.\ $1.2174$).
+    \item \textbf{Inverted Compression Pyramid:} Measuring per-layer merge rates at $C_{\mathrm{eval}}=1024$ reveals an \emph{inverted} pyramid: shallow layers merge heavily (L02: $56.5\%$ merge at $1\text{K}$ / $74.2\%$ at $8\text{K}$ in $10/12$; $62.6\%$ / $80.1\%$ in $4/12$) due to repetitive byte/n-gram structure, whereas deep layers form more orthogonal contextual keys and require more unique slots (L10--L11: $39.2\%$--$39.8\%$ at $1\text{K}$ / $52.4\%$--$53.4\%$ at $8\text{K}$ in $10/12$; $35.8\%$ / $45.7\%$ in $4/12$).
     \item \textbf{Swizzled SMEM64 \& Sync-Free Rewind:} XOR-swizzled unit-normalized BF16x2 SMEM keys with 8-warp deferred Value updates and sync-free slot-partitioned backward rewind cut 38M 10/12 training latency from $185\text{ ms}$ to $148.9\text{ ms}$ ($+24.5\%$) and move the prefill crossover vs.\ FullCausal to $\sim 9\text{K}$ ($4/12$) and $\sim 19\text{K}$ ($10/12$).
     \item \textbf{Orthogonality with MLA:} Multi-Head Latent Attention (MLA) compresses along the channel dimension ($D \to d_c$, still $O(L \cdot d_c)$ memory), whereas MES-KV compresses along sequence length ($L \to C$, $O(1)$ memory). Storing MLA latents inside MES-KV slots increases slot capacity $C$ proportionally within the same memory budget.
 \end{itemize}
 
+\section{Related Work}
+Closest to MES-KV is \textbf{Key-Value Means (KVM)} (Goldstein et al., 2026, arXiv:2605.09877), which likewise pairs block sliding-window attention with a chunk-recurrent compressed KV bank updated via normalized-key cosine similarity and learned merge gates. MES-KV differs in four respects: (1) online thresholded merge-vs-insert ($\tau=0.85$) coupled with utility-based dynamic eviction/drop rather than scheduled overflow expansion with fixed attention sinks; (2) EMA slot interpolation with exact $O(1)$-state snapshot-rewind backpropagation rather than running-sum accumulation with JIT LayerNorm/radius restoration; (3) zero-parameter Shared Query-Aligned Key-Shift with $3{:}1$ sparse hybridization; and (4) zero-shot test-time capacity scaling ($C=256 \to 1024$) of a fixed-$C$-trained model. Other related lines either train post-hoc eviction gates atop frozen backbones (e.g., IndexMem++, Gu et al., 2026, arXiv:2611.07605) or perform training-free inference-time KV merging (KVMerger, EMS, SelKV).
+
 \section{Limitations}
 \begin{enumerate}
-    \item At 38M / $\text{seq}=1024$, FullCausal (+KS) retains a small $0.0040$ validation advantage over Hybrid-MES-KV (10/12, +KS) and $0.0079$ over $4/12$ (+KS).
-    \item Multi-overwrite state tracking (16 keys $\times$ 6 overwrites) remains low across all tested 4L models (MES-KV $9.4\%$–$14.1\%$, GDN $6.0\%$, FullCausal $2.3\%$).
+    \item \textbf{Eviction vs.\ Long-Horizon Needle Trade-off:} Removing the static utility floor with $0.92$ decay dramatically improves real-corpus LM ($4\times$ val $-0.0471$) and preserves $100.0\%$ MQAR-32 $16\times$ extrapolation ($512 \to 8192$), but reduces dense-needle MQAR-64 at $8\times$ ($L=4096$) from $100.0\%$ to $25.0\%$ ($100.0\%$ at $512$, $94.8\%$ at $2048$) because incoming noise tokens with a $0.10$ base utility can evict unqueried needles after 64 chunks.
+    \item Multi-overwrite state tracking (16 keys $\times$ 6 overwrites) remains low across all tested 4L models (MES-KV $9.4\%$--$14.1\%$, GDN $6.0\%$, FullCausal $2.3\%$).
     \item Multi-hop recall requires $\ge 2$ global MES-KV layers ($1/4$ layer collapses to $1.6\%$ on MQAR-64).
     \item Experiments are currently restricted to byte-level models up to 38M parameters.
 \end{enumerate}

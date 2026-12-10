@@ -33,7 +33,24 @@ All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)
 
 At `seq=1024`, `Hybrid-MES-KV (10/12, +KS)` recovers **94.8%** of the `SWA → FullCausal` gap (`+0.0040` from `FullCausal (+KS)`) and beats `Hybrid-GDN (+KS)` by **`-0.1680`**. At `4/12 (3:1)`, it runs at **93.7%** of `FullCausal (+KS)` training speed while recovering **89.7%** of the gap.
 
-### 2. Long-Context Prefill Crossover (`38M, d=512, H=8 [hd=64], 12L, W=128, B=1, RTX 5060 Ti`)
+### 2. Real-Corpus 38M Zero-Shot Extrapolation, Normalized Utility Eviction & Test-Time Bank Scaling (`train L=1024, C_train=256`, all +KS)
+
+Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk_sz`) eliminates bank freezing (`Drop`: `58.9% -> 11.1%` at `8K`), enabling **both `10/12` and `4/12` (3:1) to beat `FullCausal-38M (+KS)` at `1×`, `4×`, and `8×` even at fixed `C=256` (`5.00–8.00 MB`)**. Zero-shot test-time expansion to `C=1024` pushes `8K` down to `1.2496` with `0.0%` drops:
+
+| Model | `1×` (1024) ↓ | `4×` (4096) ↓ | `8×` (8192) ↓ | `8×` Evict | `8×` Drop |
+|---|---:|---:|---:|---:|---:|
+| FullCausal-38M (+ KS) | 1.2174 | 1.2739 | 1.6521 | — | — |
+| SWA-Only-38M (+ KS, `W=128`) | 1.2912 | 1.3047 | 1.2952 | — | — |
+| Hybrid-MES-KV (`10/12`, `C=256`, unnorm. util) | 1.2188 | 1.2840 | 1.2786 | 0.4% | 58.9% |
+| **Hybrid-MES-KV (`10/12`, `C=256`, norm. util)** | **1.2128** | **1.2369** | 1.2566 | 45.5% | 11.1% |
+| &nbsp;&nbsp;↳ zero-shot **`C=1024`** | **1.2126** | 1.2394 | **1.2496** | 26.8% | **0.0%** |
+| **Hybrid-MES-KV (`4/12`, 3:1, `C=256`, norm. util)** | **1.2150** | **1.2376** | 1.2591 | 41.8% | 15.0% |
+| &nbsp;&nbsp;↳ zero-shot **`C=1024`** | **1.2142** | 1.2397 | **1.2529** | 28.6% | **0.0%** |
+
+- **Inverted Compression Pyramid (`mes-paper-merge`)**: At `C=1024`, shallow MES layers merge heavily (`L02`: `56.5%` at `1×` / `74.2%` at `8×` in `10/12`; `62.6%` / `80.1%` in `4/12`), while deep contextual layers produce more orthogonal keys and demand more slots (`L10–L11`: `39.2–39.8%` / `52.4–53.4%` in `10/12`; `35.8%` / `45.7%` in `4/12`).
+- **Eviction vs. Needle Trade-off (`mes-paper-s2 mes-only`)**: Normalized `0.92` decay preserves **100.0% `MQAR-32` 16× extrapolation (`512 -> 8192`)** and **100.0% `MQAR-64 @512` (`94.8% @2048`)**, while reducing `MQAR-64 @4096` to `25.0%` due to decay over 64 chunks against the `0.10` base incoming utility.
+
+### 3. Long-Context Prefill Crossover (`38M, d=512, H=8 [hd=64], 12L, W=128, B=1, RTX 5060 Ti`)
 
 | Seq Len | FullCausal-38M | Hybrid-GDN (10/12) | Hybrid-MES (10/12) | **Hybrid-MES (4/12, 3:1)** | KV Saving (10L / 4L) |
 |---:|---:|---:|---:|---:|---:|
@@ -43,7 +60,7 @@ At `seq=1024`, `Hybrid-MES-KV (10/12, +KS)` recovers **94.8%** of the `SWA → F
 | 16,384 | 431.3 ms | 311.4 ms | 516.3 ms | **289.5 ms (`1.49×` vs Full)** | -97.9% / -98.7% |
 | 32,768 | 1,527.1 ms | 569.2 ms | **1,046.1 ms (`1.46×` vs Full)** | **582.2 ms (`2.62×` vs Full)** | -99.0% / -99.3% |
 
-### 3. Key-Shift Confounder Check & Architecture Ablations (`d=256, H=4, 6L, seq=512, W=64, 1500 steps`)
+### 4. Key-Shift Confounder Check & Architecture Ablations (`d=256, H=4, 6L, seq=512, W=64, 1500 steps`)
 
 | Architecture | LM Val (no KS) | LM Val (+ KS) | KS Delta | MQAR-64 `@512` (+KS) | MQAR-64 `@4096` (+KS, 8×) |
 |---|---:|---:|---:|---:|---:|
@@ -90,4 +107,16 @@ cargo build --release --features cuda
 
 # Flagship 38M showdown (Equal tokens + Wall-Clock @45s / @90s)
 ./target/release/galois-rs mes-paper-38m
+
+# Real-corpus zero-shot length extrapolation + test-time C=256/512/1024 scaling
+./target/release/galois-rs mes-paper-extrap 38m
+
+# Layer-wise KV merge / insert / evict / drop compression analysis
+./target/release/galois-rs mes-paper-merge 38m
 ```
+
+---
+
+## Related Work Note
+
+Closest to MES-KV is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv.org/abs/2605.09877)), which also pairs sliding-window attention with cosine-similarity KV slot merging. MES-KV differs via online $\tau$-thresholded merge/insert with utility-based dynamic eviction (no fixed attention sinks), EMA slot updates with exact $O(1)$-state snapshot-rewind backpropagation, zero-parameter Shared Query-Aligned Key-Shift with `3:1` sparse hybridization, and zero-shot test-time `C` scaling from fixed-`C` training.

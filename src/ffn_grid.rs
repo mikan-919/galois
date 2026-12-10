@@ -821,6 +821,19 @@ pub struct FfnGridTrainer {
     st_act: Vec<Buf>,
 }
 
+#[derive(Clone, Debug)]
+pub struct MesLayerStat {
+    pub layer_idx: usize,
+    pub n_heads: usize,
+    pub bank_cap: usize,
+    pub updated_tokens: usize,
+    pub inserts: usize,
+    pub merges: usize,
+    pub evicts: usize,
+    pub drops: usize,
+    pub active_slots_sum: usize,
+}
+
 impl FfnGridTrainer {
     pub fn new(cfg: ModelConfig, seed: u64, tok_to_rank: Vec<usize>, attn_kind: AttnKind, ffn_kind: FfnKind) -> Self {
         let mut rng = Rng::new(seed);
@@ -2397,6 +2410,128 @@ impl FfnGridTrainer {
             }
             total_loss
         }
+    }
+
+    /// Evaluate loss on a single sequence while collecting per-layer MES-KV merge/evict/drop statistics.
+    pub fn eval_loss_with_mes_stats(&mut self, tokens: &[usize], targets: &[usize]) -> (f32, Vec<MesLayerStat>) {
+        let l = tokens.len();
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+        let mut x = if vh == 0 {
+            backend::embed_lookup(&self.tok_emb, tokens, d)
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let mut out = Buf::zeros(l * d);
+            let mut hp = Vec::new(); let mut hi = Vec::new();
+            let mut tp = Vec::new(); let mut ti = Vec::new();
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let r = self.tok_to_rank[tok];
+                if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+            }
+            if !hi.is_empty() {
+                let he = backend::gather_rows(&self.tok_emb, &hi, d);
+                backend::scatter_rows(&he, &hp, &mut out, d);
+            }
+            if !ti.is_empty() {
+                let te = backend::gather_rows(&self.w_tail, &ti, rt);
+                let tproj = backend::linear(&te, &self.p_tail, ti.len(), rt, d);
+                backend::scatter_rows(&tproj, &tp, &mut out, d);
+            }
+            out
+        };
+        let engram_raw = self.engram.as_ref().map(|eg| {
+            let ids = hash_engram_ids(tokens, 1, l, eg.n_slots, eg.is_v2);
+            gather_engram_raw(eg, &ids, l)
+        });
+        let mut v_first: Option<Buf> = None;
+        let moe_ref = self.moe_bank.as_ref();
+        let mut stats = Vec::new();
+        for (idx, b) in self.blocks.iter_mut().enumerate() {
+            let (nx, tape, vr) = Self::forward_block(
+                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+            );
+            if let Some(ref mt) = tape.mes_tape {
+                let n_heads = b.n_heads;
+                let bank_cap = mt.bank_cap;
+                let chunk_sz = mt.chunk_sz;
+                let n_chunks = (l + chunk_sz - 1) / chunk_sz;
+                let upd_len = if n_chunks > 1 { ((n_chunks - 1) * chunk_sz).min(l) } else { 0 };
+                let raw_f = mt.assign.to_vec();
+                let mut inserts = 0usize;
+                let mut merges = 0usize;
+                let mut evicts = 0usize;
+                let mut drops = 0usize;
+                let mut active_slots_sum = 0usize;
+                let mut seen = vec![false; bank_cap];
+                for h in 0..n_heads {
+                    seen.fill(false);
+                    let base = h * l;
+                    for t in 0..upd_len {
+                        let raw = raw_f[base + t].to_bits() as i32;
+                        if raw == -1_000_000 {
+                            drops += 1;
+                        } else if raw >= 0 {
+                            merges += 1;
+                        } else {
+                            let m = (-raw - 1) as usize;
+                            if m < bank_cap {
+                                if !seen[m] {
+                                    seen[m] = true;
+                                    inserts += 1;
+                                } else {
+                                    evicts += 1;
+                                }
+                            }
+                        }
+                    }
+                    active_slots_sum += seen.iter().filter(|&&v| v).count();
+                }
+                stats.push(MesLayerStat {
+                    layer_idx: idx,
+                    n_heads,
+                    bank_cap,
+                    updated_tokens: upd_len * n_heads,
+                    inserts,
+                    merges,
+                    evicts,
+                    drops,
+                    active_slots_sum,
+                });
+            }
+            x = nx;
+            if idx == 0 { v_first = Some(vr); }
+        }
+        let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
+        let loss = if vh == 0 {
+            let logits = backend::linear(&h_f, &self.tok_emb, l, d, self.cfg.vocab_size);
+            backend::cross_entropy(&logits, targets, l, self.cfg.vocab_size).0
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let vt = self.cfg.vocab_size - vh;
+            let mut head_tgts = Vec::with_capacity(l);
+            let mut tail_pos = Vec::new();
+            let mut tail_tgts = Vec::new();
+            for (pos, &tgt) in targets.iter().enumerate() {
+                let r = self.tok_to_rank[tgt];
+                if r < vh { head_tgts.push(r); }
+                else { head_tgts.push(vh); tail_pos.push(pos as i32); tail_tgts.push(r - vh); }
+            }
+            let logits_h = backend::linear(&h_f, &self.tok_emb, l, d, vh + 1);
+            let mut total_loss = backend::cross_entropy(&logits_h, &head_tgts, l, vh + 1).0;
+            let n_tail = tail_pos.len();
+            if n_tail > 0 {
+                let tail_frac = (n_tail as f32) / (l as f32);
+                let h_tail = backend::gather_rows(&h_f, &tail_pos, d);
+                let z_tail = backend::matmul_nn(&h_tail, &self.p_tail, n_tail, d, rt);
+                let logits_t = backend::linear(&z_tail, &self.w_tail, n_tail, rt, vt);
+                let t_loss = backend::cross_entropy(&logits_t, &tail_tgts, n_tail, vt).0;
+                total_loss += t_loss * tail_frac;
+            }
+            total_loss
+        };
+        (loss, stats)
     }
 
     /// Evaluate exact-match accuracy and cross-entropy loss at specific `query_positions`.

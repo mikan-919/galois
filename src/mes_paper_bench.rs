@@ -19,12 +19,182 @@
 //!   - Measured GPU Prefill throughput & latency across L = 1K, 2K, 4K, 8K, 16K
 //!   - Exact analytical KV/State Memory MB per sequence across L = 1K..128K
 
+use std::io::{self, IsTerminal, Write};
 use std::time::Instant;
 
 use crate::backend;
 use crate::data::TokenShard;
-use crate::ffn_grid::{AttnKind, FfnGridTrainer, FfnKind};
+use crate::ffn_grid::{AttnKind, FfnGridTrainer, FfnKind, MesLayerStat};
 use crate::model::{ModelConfig, Rng};
+
+/// Zero-dependency Python `rich.progress`-style ANSI live progress bar (renders to stderr when TTY).
+struct RichProgress {
+    label: String,
+    total: usize,
+    start: Instant,
+    last_draw: Instant,
+    is_tty: bool,
+    cursor_hidden: bool,
+    ema_loss: Option<f32>,
+    spin: usize,
+}
+
+impl RichProgress {
+    fn new(label: impl Into<String>, total: usize) -> Self {
+        let now = Instant::now();
+        let is_tty = io::stderr().is_terminal();
+        Self {
+            label: label.into(),
+            total: total.max(1),
+            start: now,
+            last_draw: now - std::time::Duration::from_secs(1),
+            is_tty,
+            cursor_hidden: false,
+            ema_loss: None,
+            spin: 0,
+        }
+    }
+
+    fn fmt_mmss(secs: f64) -> String {
+        let s = secs.max(0.0).round() as u64;
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+
+    fn write_frame(&mut self, line: &str) {
+        let mut buf = String::with_capacity(line.len() + 64);
+        buf.push_str("\x1b[?2026h");
+        if !self.cursor_hidden {
+            buf.push_str("\x1b[?25l");
+            self.cursor_hidden = true;
+        }
+        buf.push('\r');
+        buf.push_str(line);
+        buf.push_str("\x1b[K\x1b[?2026l");
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(buf.as_bytes());
+        let _ = err.flush();
+    }
+
+    fn update(&mut self, done: usize, loss: Option<f32>, tok_s: f64) {
+        if let Some(l) = loss {
+            if l.is_finite() {
+                self.ema_loss = Some(match self.ema_loss {
+                    Some(prev) => 0.9 * prev + 0.1 * l,
+                    None => l,
+                });
+            }
+        }
+        if !self.is_tty {
+            return;
+        }
+        if done < self.total && self.last_draw.elapsed().as_millis() < 160 {
+            return;
+        }
+        self.last_draw = Instant::now();
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let frame = FRAMES[self.spin % FRAMES.len()];
+        self.spin = self.spin.wrapping_add(1);
+
+        let frac = (done as f64 / self.total as f64).clamp(0.0, 1.0);
+        let width = 22usize;
+        let filled = ((frac * width as f64).round() as usize).min(width);
+        let bar_color = if done >= self.total { "\x1b[92m" } else { "\x1b[95m" };
+        let mut bar = String::with_capacity(width * 4 + 32);
+        bar.push_str(bar_color);
+        for _ in 0..filled {
+            bar.push('━');
+        }
+        if filled < width {
+            bar.push_str("\x1b[90m");
+            if filled > 0 {
+                bar.push('╸');
+                for _ in (filled + 1)..width {
+                    bar.push('━');
+                }
+            } else {
+                for _ in 0..width {
+                    bar.push('━');
+                }
+            }
+        }
+        bar.push_str("\x1b[0m");
+
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let eta = if done > 0 && done < self.total {
+            elapsed * (self.total - done) as f64 / done as f64
+        } else {
+            0.0
+        };
+        let loss_str = match self.ema_loss {
+            Some(l) => format!(" \x1b[33mloss {:.4}\x1b[0m", l),
+            None => String::new(),
+        };
+        let tps_str = if tok_s > 0.0 {
+            format!(" \x1b[36m{:5.1}k t/s\x1b[0m", tok_s / 1e3)
+        } else {
+            String::new()
+        };
+
+        let line = format!(
+            "\x1b[96m{}\x1b[0m \x1b[1m{:<28.28}\x1b[0m {} {}{:3.0}%\x1b[0m \x1b[2m{:>4}/{:<4}\x1b[0m{}{} \x1b[32m{}\x1b[0m\x1b[2m<\x1b[0m\x1b[36m{}\x1b[0m",
+            frame,
+            self.label,
+            bar,
+            bar_color,
+            frac * 100.0,
+            done,
+            self.total,
+            loss_str,
+            tps_str,
+            Self::fmt_mmss(elapsed),
+            Self::fmt_mmss(eta),
+        );
+        self.write_frame(&line);
+    }
+
+    fn status(&mut self, msg: &str) {
+        if !self.is_tty {
+            return;
+        }
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let frame = FRAMES[self.spin % FRAMES.len()];
+        self.spin = self.spin.wrapping_add(1);
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let line = format!(
+            "\x1b[96m{}\x1b[0m \x1b[1m{:<28.28}\x1b[0m \x1b[94m{}\x1b[0m \x1b[2m({})\x1b[0m",
+            frame,
+            self.label,
+            msg,
+            Self::fmt_mmss(elapsed),
+        );
+        self.write_frame(&line);
+    }
+
+    fn finish(&mut self) {
+        if !self.is_tty {
+            return;
+        }
+        let mut err = io::stderr().lock();
+        if self.cursor_hidden {
+            let _ = err.write_all(b"\x1b[?2026h\r\x1b[2K\x1b[?25h\x1b[?2026l");
+            self.cursor_hidden = false;
+        } else {
+            let _ = err.write_all(b"\r\x1b[2K");
+        }
+        let _ = err.flush();
+    }
+}
+
+impl Drop for RichProgress {
+    fn drop(&mut self) {
+        if self.is_tty && self.cursor_hidden {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(b"\r\x1b[2K\x1b[?25h");
+            let _ = err.flush();
+            self.cursor_hidden = false;
+        }
+    }
+}
 
 struct BenchRng(u64);
 impl BenchRng {
@@ -436,6 +606,14 @@ fn train_synth_model(
     }
     let mut rng = BenchRng::new(1337 + n_kv as u64);
     let n_queries = 12usize.min(n_kv);
+    let tag = format!(
+        "{:?} {} N={}",
+        attn,
+        if is_overwrite { "OW" } else { "MQAR" },
+        n_kv
+    );
+    let mut pb = RichProgress::new(tag, steps);
+    let mut train_secs = 0.0f64;
     for step in 0..steps {
         let mut b_toks = Vec::with_capacity(batch * seq_len);
         let mut b_tgts = Vec::with_capacity(batch * seq_len);
@@ -451,15 +629,45 @@ fn train_synth_model(
             b_tgts.extend_from_slice(&tgts);
             for p in qpos { b_qpos.push(base + p); }
         }
+        let ts = Instant::now();
         tr.zero_grad();
-        let _ = tr.forward_backward_masked(&b_toks, &b_tgts, &b_qpos, batch, seq_len);
+        let loss = tr.forward_backward_masked(&b_toks, &b_tgts, &b_qpos, batch, seq_len);
         let lr = cosine_lr(step, steps, 4e-3, 50);
         tr.step_opt(lr, 0.01, 1.0, 1.0);
+        backend::sync();
+        train_secs += ts.elapsed().as_secs_f64();
+        let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+        pb.update(step + 1, Some(loss), cur_tps);
     }
+    pb.finish();
     tr
 }
 
-pub fn run_stage2_cli(_args: &[String]) {
+pub fn run_stage2_cli(args: &[String]) {
+    if args.iter().any(|a| a == "mes-only") {
+        println!("==========================================================================================");
+        println!("STAGE 2 QUICK CHECK (MES-KV ONLY): MQAR-64 (512..4096) & MQAR-32 16x Extrap (512..8192)");
+        println!("==========================================================================================");
+        let mut tr64 = train_synth_model(AttnKind::MesKv, 256, 0.85, true, None, false, 64, 512, 900, 16);
+        let a512 = eval_mqar(&mut tr64, 512, 64, 12, 32, 9964);
+        let a2k  = eval_mqar(&mut tr64, 2048, 64, 12, 16, 9965);
+        let a4k  = eval_mqar(&mut tr64, 4096, 64, 12, 8,  9966);
+        println!(
+            "  MES-KV MQAR-64     | L=512: {:5.1}% | L=2048: {:5.1}% | L=4096: {:5.1}%",
+            a512, a2k, a4k
+        );
+
+        let mut tr32 = train_synth_model(AttnKind::MesKv, 256, 0.85, true, None, false, 32, 512, 800, 16);
+        let eval_lens = [512usize, 1024, 2048, 4096, 8192];
+        let mut res_s = String::new();
+        for &l in &eval_lens {
+            let n_seqs = if l >= 4096 { 8 } else { 24 };
+            let acc = eval_mqar(&mut tr32, l, 32, 12, n_seqs, 7700 + l as u64);
+            res_s.push_str(&format!(" | L={:<4}: {:5.1}%", l, acc));
+        }
+        println!("  MES-KV MQAR-32 16x {}", res_s);
+        return;
+    }
     println!("==========================================================================================");
     println!("STAGE 2A: MQAR Memory Capacity Ceiling (d=256, H=4 [hd=64], 4L [1 SWA + 3 Global], W=64)");
     println!("  Random chance = 1.56% (64 values). All queries strictly outside SWA=64.");
@@ -945,7 +1153,8 @@ pub fn run_flagship_38m_cli(_args: &[String]) {
     ];
 
     let mut summary = Vec::new();
-    for &(name, attn, swa_p, stride_opt, use_ks, tau) in &specs {
+    let n_specs = specs.len();
+    for (spec_i, &(name, attn, swa_p, stride_opt, use_ks, tau)) in specs.iter().enumerate() {
         let cfg = make_cfg(256, 512, 8, 12, 128);
         let lut: Vec<usize> = (0..256).collect();
         let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
@@ -973,6 +1182,7 @@ pub fn run_flagship_38m_cli(_args: &[String]) {
         let mut val_mid = 0.0f32;
         let mut wc45: Option<(usize, f32)> = None;
         let mut wc90: Option<(usize, f32)> = None;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
 
         for step in 0..steps {
             let mut b_x = Vec::with_capacity(batch * seq_len);
@@ -985,23 +1195,30 @@ pub fn run_flagship_38m_cli(_args: &[String]) {
             }
             let ts = Instant::now();
             tr.zero_grad();
-            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
             let cur_lr = cosine_lr(step, steps, lr, 50);
             tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
             backend::sync();
             train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
 
             if step + 1 == 500 {
+                pb.status("eval @mid (step 500)...");
                 val_mid = eval_windows(&mut tr, &val_wins);
             }
             if wc45.is_none() && train_secs >= 45.0 {
+                pb.status("eval @WC45s...");
                 wc45 = Some((step + 1, eval_windows(&mut tr, &val_wins)));
             }
             if wc90.is_none() && train_secs >= 90.0 {
+                pb.status("eval @WC90s...");
                 wc90 = Some((step + 1, eval_windows(&mut tr, &val_wins)));
             }
         }
+        pb.status("eval @final...");
         let val_final = eval_windows(&mut tr, &val_wins);
+        pb.finish();
         let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
         let s45 = wc45.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", val_final));
         let s90 = wc90.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", val_final));
@@ -1143,7 +1360,8 @@ pub fn run_ratio_cli(args: &[String]) {
             ("MES-KV (2/6, 3:1, +KS)",      AttnKind::MesKv,      0, Some(3), false, false),
         ]
     };
-    for &(name, attn, swa_p, stride_opt, indep_ks, use_lse) in &specs_v29 {
+    let n_v29 = specs_v29.len();
+    for (spec_i, &(name, attn, swa_p, stride_opt, indep_ks, use_lse)) in specs_v29.iter().enumerate() {
         let cfg = make_cfg(256, 256, 4, 6, 64);
         let lut: Vec<usize> = (0..256).collect();
         let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
@@ -1168,6 +1386,7 @@ pub fn run_ratio_cli(args: &[String]) {
         let t0 = Instant::now();
         let mut train_secs = 0.0f64;
         let mut val_mid = 0.0f32;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_v29, name), steps);
 
         for step in 0..steps {
             let mut b_x = Vec::with_capacity(batch * seq_len);
@@ -1180,16 +1399,21 @@ pub fn run_ratio_cli(args: &[String]) {
             }
             let ts = Instant::now();
             tr.zero_grad();
-            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
             let cur_lr = cosine_lr(step, steps, lr, 50);
             tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
             backend::sync();
             train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
             if step + 1 == 750 {
+                pb.status("eval @mid (step 750)...");
                 val_mid = eval_windows(&mut tr, &val_wins);
             }
         }
+        pb.status("eval @final...");
         let val_final = eval_windows(&mut tr, &val_wins);
+        pb.finish();
         let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
         println!(
             "  {:<28} | {:5.2}M | {:7.0} t/s | mid={:.4} | final={:.4} ({:.1}s)",
@@ -1242,5 +1466,317 @@ pub fn run_ratio_cli(args: &[String]) {
             "  {:<28} | L=512: {:5.1}% | L=2048: {:5.1}% | L=4096: {:5.1}%",
             name, a512, a2k, a4k
         );
+    }
+}
+
+/// Real-corpus zero-shot length extrapolation LM benchmark.
+/// Default (6L): train at L=512 (d=256, H=4, W=64, B=8, 1500 steps), eval at 512 / 1024 / 2048 / 4096.
+/// `38m` mode (12L): train at L=1024 (d=512, H=8, W=128, B=4, 1000 steps), eval at 1024 / 2048 / 4096 / 8192.
+pub fn run_extrap_cli(args: &[String]) {
+    let is_38m = args.iter().any(|a| a == "38m");
+    let mes_only = args.iter().any(|a| a == "mes-only");
+    let (dim, heads, layers, swa_w, train_len, batch, steps, lr) = if is_38m {
+        (512usize, 8usize, 12usize, 128usize, 1024usize, 4usize, 1000usize, 2e-3f32)
+    } else {
+        (256usize, 4usize, 6usize, 64usize, 512usize, 8usize, 1500usize, 3e-3f32)
+    };
+    let eval_lens: [usize; 4] = [train_len, train_len * 2, train_len * 4, train_len * 8];
+    let eval_tokens = 16384usize;
+
+    println!("==========================================================================================");
+    if is_38m {
+        println!(
+            "REAL-CORPUS ZERO-SHOT LENGTH EXTRAPOLATION (38M: d={}, H={}, {}L, W={}, train L={}, B={}, {} steps)",
+            dim, heads, layers, swa_w, train_len, batch, steps
+        );
+    } else {
+        println!(
+            "REAL-CORPUS ZERO-SHOT LENGTH EXTRAPOLATION (6L: d={}, H={}, {}L, W={}, train L={}, B={}, {} steps)",
+            dim, heads, layers, swa_w, train_len, batch, steps
+        );
+    }
+    println!(
+        "  Corpus: /home/nixos/.hyph/data/{{train,val}}.bin | All +KS | Eval: {} (1x), {} (2x), {} (4x), {} (8x) | Zero-shot C_eval: 256/512/1024",
+        eval_lens[0], eval_lens[1], eval_lens[2], eval_lens[3]
+    );
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let eval_sets: Vec<(usize, Vec<(Vec<usize>, Vec<usize>)>)> = eval_lens
+        .iter()
+        .map(|&el| {
+            let n_wins = (eval_tokens / el).max(2);
+            (el, load_fixed_windows(&mut val_shard, n_wins, el))
+        })
+        .collect();
+
+    let mut specs: Vec<(&str, AttnKind, usize, Option<usize>)> = if is_38m {
+        vec![
+            ("FullCausal-38M (+KS)",        AttnKind::FullCausal, 0,  None),
+            ("SWA-Only-38M (+KS)",          AttnKind::MesKv,      12, None),
+            ("Hybrid-MES-KV (10/12, +KS)",  AttnKind::MesKv,      2,  None),
+            ("Hybrid-MES-KV (4/12, +KS)",   AttnKind::MesKv,      0,  Some(3)),
+        ]
+    } else {
+        vec![
+            ("FullCausal (+KS)",            AttnKind::FullCausal, 0,  None),
+            ("SWA-Only (+KS)",              AttnKind::MesKv,      6,  None),
+            ("MES-KV (4/6, prefix=2, +KS)", AttnKind::MesKv,      2,  None),
+            ("MES-KV (2/6, 3:1, +KS)",      AttnKind::MesKv,      0,  Some(3)),
+        ]
+    };
+    if mes_only {
+        specs.retain(|&(_, attn, swa_p, stride_opt)| attn == AttnKind::MesKv && (swa_p < layers || stride_opt.is_some()));
+    }
+
+    let mut summary: Vec<(String, f64, f64, [f32; 4])> = Vec::new();
+    let n_specs = specs.len();
+    for (spec_i, &(name, attn, swa_p, stride_opt)) in specs.iter().enumerate() {
+        let is_mes = attn == AttnKind::MesKv && (swa_p < layers || stride_opt.is_some());
+        let cfg = make_cfg(256, dim, heads, layers, swa_w);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        if is_mes {
+            tr.set_mes_ablation(256, 0.85, true, None);
+        }
+        tr.set_global_key_shift(true, 99);
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((train_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * train_len);
+            let mut b_y = Vec::with_capacity(batch * train_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, train_len).expect("extrap read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, train_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * train_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
+        }
+        let tok_s = (steps * batch * train_len) as f64 / train_secs.max(1e-6);
+
+        let caps: &[usize] = if is_mes { &[256, 512, 1024] } else { &[256] };
+        let mut cap_rows: Vec<(String, [f32; 4])> = Vec::with_capacity(caps.len());
+        for &c_eval in caps {
+            if is_mes {
+                tr.set_mes_ablation(c_eval, 0.85, true, None);
+            }
+            let mut losses = [0.0f32; 4];
+            for (i, &(el, ref wins)) in eval_sets.iter().enumerate() {
+                if is_mes {
+                    pb.status(&format!("eval C={} {}x (L={}) [{}/4]...", c_eval, 1usize << i, el, i + 1));
+                } else {
+                    pb.status(&format!("eval {}x (L={}) [{}/4]...", 1usize << i, el, i + 1));
+                }
+                losses[i] = eval_windows(&mut tr, wins);
+            }
+            let row_name = if is_mes && c_eval != 256 {
+                format!("  -> zero-shot C={}", c_eval)
+            } else {
+                name.to_string()
+            };
+            cap_rows.push((row_name, losses));
+        }
+        pb.finish();
+        for (idx, (row_name, losses)) in cap_rows.into_iter().enumerate() {
+            let suffix = if idx == 0 {
+                format!(" ({:.1}s)", t0.elapsed().as_secs_f64())
+            } else {
+                String::new()
+            };
+            println!(
+                "  {:<28} | {:5.2}M | {:7.0} t/s | 1x({}): {:.4} | 2x({}): {:.4} | 4x({}): {:.4} | 8x({}): {:.4}{}",
+                row_name, params_m, tok_s,
+                eval_lens[0], losses[0],
+                eval_lens[1], losses[1],
+                eval_lens[2], losses[2],
+                eval_lens[3], losses[3],
+                suffix
+            );
+            summary.push((row_name, params_m, tok_s, losses));
+        }
+    }
+
+    if let Some((base_name, _, _, base)) = summary.first().cloned() {
+        println!(
+            "\n--- Extrapolation Summary (Delta vs {} at 1x={}, 2x={}, 4x={}, 8x={}) ---",
+            base_name, eval_lens[0], eval_lens[1], eval_lens[2], eval_lens[3]
+        );
+        for (name, params_m, tok_s, l) in &summary {
+            println!(
+                "  {:<28} | {:5.2}M | {:7.0} t/s | 1x: {:.4} ({:+.4}) | 2x: {:.4} ({:+.4}) | 4x: {:.4} ({:+.4}) | 8x: {:.4} ({:+.4})",
+                name, params_m, tok_s,
+                l[0], l[0] - base[0],
+                l[1], l[1] - base[1],
+                l[2], l[2] - base[2],
+                l[3], l[3] - base[3],
+            );
+        }
+    }
+}
+
+/// Measure per-layer and aggregate MES-KV bank compression / merge / evict / drop statistics.
+/// Default (6L, ~1.5 min): d=256, H=4, W=64, train L=512, 1500 steps -> eval L={512, 2048, 4096} x C={256, 1024}.
+/// `38m` mode (12L, ~4.5 min): d=512, H=8, W=128, train L=1024, 1000 steps -> eval L={1024, 4096, 8192} x C={256, 1024}.
+pub fn run_merge_stats_cli(args: &[String]) {
+    let is_38m = args.iter().any(|a| a == "38m");
+    let (dim, heads, layers, swa_w, train_len, batch, steps, lr) = if is_38m {
+        (512usize, 8usize, 12usize, 128usize, 1024usize, 4usize, 1000usize, 2e-3f32)
+    } else {
+        (256usize, 4usize, 6usize, 64usize, 512usize, 8usize, 1500usize, 3e-3f32)
+    };
+    let eval_lens: [usize; 3] = [train_len, train_len * 4, train_len * 8];
+    let eval_tokens = 16384usize;
+
+    println!("==========================================================================================");
+    println!(
+        "MES-KV LAYER-WISE MERGE & COMPRESSION ANALYSIS ({}: d={}, H={}, {}L, W={}, train L={}, {} steps)",
+        if is_38m { "38M" } else { "6L" }, dim, heads, layers, swa_w, train_len, steps
+    );
+    println!("  Corpus: /home/nixos/.hyph/data/{{train,val}}.bin | C_train=256, tau=0.85 | Eval C={{256, 1024}}");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let eval_sets: Vec<(usize, Vec<(Vec<usize>, Vec<usize>)>)> = eval_lens
+        .iter()
+        .map(|&el| {
+            let n_wins = (eval_tokens / el).max(2);
+            (el, load_fixed_windows(&mut val_shard, n_wins, el))
+        })
+        .collect();
+
+    let specs: Vec<(&str, usize, Option<usize>)> = if is_38m {
+        vec![
+            ("Hybrid-MES-KV (10/12, +KS)", 2, None),
+            ("Hybrid-MES-KV (4/12, +KS)",  0, Some(3)),
+        ]
+    } else {
+        vec![
+            ("MES-KV (4/6, prefix=2, +KS)", 2, None),
+            ("MES-KV (2/6, 3:1, +KS)",      0, Some(3)),
+        ]
+    };
+
+    let n_specs = specs.len();
+    for (spec_i, &(name, swa_p, stride_opt)) in specs.iter().enumerate() {
+        let cfg = make_cfg(256, dim, heads, layers, swa_w);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, AttnKind::MesKv, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        tr.set_mes_ablation(256, 0.85, true, None);
+        tr.set_global_key_shift(true, 99);
+
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((train_len + 1) as u64);
+        let mut train_secs = 0.0f64;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * train_len);
+            let mut b_y = Vec::with_capacity(batch * train_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, train_len).expect("merge read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, train_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * train_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
+        }
+        pb.finish();
+
+        println!("\n=== {} ===", name);
+        for &c_eval in &[256usize, 1024usize] {
+            tr.set_mes_ablation(c_eval, 0.85, true, None);
+            for &(el, ref wins) in &eval_sets {
+                let mut agg: Vec<MesLayerStat> = Vec::new();
+                let mut loss_sum = 0.0f64;
+                for (x, y) in wins {
+                    let (l, st) = tr.eval_loss_with_mes_stats(x, y);
+                    loss_sum += l as f64;
+                    if agg.is_empty() {
+                        agg = st;
+                    } else {
+                        for (a, s) in agg.iter_mut().zip(st.iter()) {
+                            a.updated_tokens += s.updated_tokens;
+                            a.inserts += s.inserts;
+                            a.merges += s.merges;
+                            a.evicts += s.evicts;
+                            a.drops += s.drops;
+                            a.active_slots_sum += s.active_slots_sum;
+                        }
+                    }
+                }
+                let n_w = wins.len().max(1);
+                let mean_loss = loss_sum / n_w as f64;
+                let tot_tok: usize = agg.iter().map(|s| s.updated_tokens).sum();
+                let tot_ins: usize = agg.iter().map(|s| s.inserts).sum();
+                let tot_mrg: usize = agg.iter().map(|s| s.merges).sum();
+                let tot_evc: usize = agg.iter().map(|s| s.evicts).sum();
+                let tot_drp: usize = agg.iter().map(|s| s.drops).sum();
+                let tot_act: usize = agg.iter().map(|s| s.active_slots_sum).sum();
+                let tot_h: usize = agg.iter().map(|s| s.n_heads).sum::<usize>() * n_w;
+                let avg_act = tot_act as f64 / tot_h.max(1) as f64;
+                let tok_per_head = tot_tok as f64 / tot_h.max(1) as f64;
+                let comp_ratio = tok_per_head / avg_act.max(1e-6);
+                let tf = tot_tok.max(1) as f64;
+                println!(
+                    "  [C={:<4} L={:<4}] val={:.4} | avg_slots={:6.1}/{} ({:5.1}x comp) | Merge={:5.1}% Insert={:5.1}% Evict={:5.1}% Drop={:5.1}%",
+                    c_eval, el, mean_loss, avg_act, c_eval, comp_ratio,
+                    100.0 * tot_mrg as f64 / tf,
+                    100.0 * tot_ins as f64 / tf,
+                    100.0 * tot_evc as f64 / tf,
+                    100.0 * tot_drp as f64 / tf,
+                );
+                if (el == train_len || el == train_len * 8) && c_eval == 1024 {
+                    for s in &agg {
+                        let stf = s.updated_tokens.max(1) as f64;
+                        let sh = (s.n_heads * n_w).max(1) as f64;
+                        let s_act = s.active_slots_sum as f64 / sh;
+                        let s_tph = s.updated_tokens as f64 / sh;
+                        println!(
+                            "    L{:02}: slots={:6.1}/{} ({:5.1}x) | Merge={:5.1}% | Insert={:5.1}% | Evict={:5.1}% | Drop={:5.1}%",
+                            s.layer_idx, s_act, s.bank_cap, s_tph / s_act.max(1e-6),
+                            100.0 * s.merges as f64 / stf,
+                            100.0 * s.inserts as f64 / stf,
+                            100.0 * s.evicts as f64 / stf,
+                            100.0 * s.drops as f64 / stf,
+                        );
+                    }
+                }
+            }
+        }
     }
 }

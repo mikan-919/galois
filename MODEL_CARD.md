@@ -62,7 +62,16 @@ library_name: galois-rs
 | **Hybrid-MES-KV-38M (10/12, +KS)** | 38.15M | **27,430** | **1.2192** | **+0.0040** | 1.4634 | 1.3240 | **8.00 MB (-99.7%)** |
 | **Hybrid-MES-KV-38M (4/12, 3:1, +KS)** | 38.15M | **31,622** | **1.2231** | **+0.0079** | **1.4150** | **1.2879** | **5.00 MB (-99.8%)** |
 
-### 3.2 Associative Recall & Zero-Shot Extrapolation (`d=256, 4L, H=4, W=64`, random `1.56%`)
+### 3.2 Real-Corpus 38M Zero-Shot Extrapolation & Normalized Utility Eviction (`train L=1024, C_train=256`, all +KS)
+
+| Model | `1×` (1024) ↓ | `4×` (4096) ↓ | `8×` (8192) ↓ | `8×` Evict / Drop |
+|---|---:|---:|---:|---:|
+| FullCausal-38M (+ KS) | 1.2174 | 1.2739 | 1.6521 | — |
+| SWA-Only-38M (+ KS) | 1.2912 | 1.3047 | 1.2952 | — |
+| **Hybrid-MES-KV (`10/12`, `C=256` → `C=1024`)** | **1.2128** → **1.2126** | **1.2369** → 1.2394 | 1.2566 → **1.2496** | `45.5%/11.1%` → `26.8%/0.0%` |
+| **Hybrid-MES-KV (`4/12`, `C=256` → `C=1024`)** | **1.2150** → **1.2142** | **1.2376** → 1.2397 | 1.2591 → **1.2529** | `41.8%/15.0%` → `28.6%/0.0%` |
+
+### 3.3 Associative Recall & Zero-Shot Extrapolation (`d=256, 4L, H=4, W=64`, random `1.56%`)
 
 | Benchmark | FullCausal (+KS) | GDN (+KS) | **MES-KV v28 (+KS)** |
 |---|---:|---:|---:|
@@ -73,7 +82,7 @@ library_name: galois-rs
 | **Zero-Shot MQAR-128** (`L=1024`, trained `C=256`) | — | — | **100.0%** (`C=256/512/1024`) |
 | **Multi-Overwrite** (`16 keys × 6 writes @512 / @2048`) | 2.3% / 2.6% | 6.0% / 6.2% | 9.4% / 14.1% |
 
-### 3.3 Systems Footprint & Long-Context Crossover (RTX 5060 Ti, `B=1`, Swizzled `SMEM64`)
+### 3.4 Systems Footprint & Long-Context Crossover (RTX 5060 Ti, `B=1`, Swizzled `SMEM64`)
 
 | Seq Len | FullCausal-38M | Hybrid-GDN (10/12) | Hybrid-MES (10/12) | **Hybrid-MES (4/12, 3:1)** | KV Saving (10L / 4L) |
 |---:|---:|---:|---:|---:|---:|
