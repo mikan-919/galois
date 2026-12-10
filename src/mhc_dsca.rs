@@ -770,6 +770,84 @@ impl MhcDscaTrainer {
         }
     }
 
+    pub fn sample_next_token(&self, prompt: &[usize], temperature: f32, top_k: usize, rng: &mut Rng) -> usize {
+        let l = prompt.len();
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+        let x_emb = if vh == 0 {
+            backend::embed_lookup(&self.tok_emb, prompt, d)
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let mut out = Buf::zeros(l * d);
+            let mut hp = Vec::new(); let mut hi = Vec::new();
+            let mut tp = Vec::new(); let mut ti = Vec::new();
+            for (pos, &tok) in prompt.iter().enumerate() {
+                let r = self.tok_to_rank[tok];
+                if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+            }
+            if !hi.is_empty() { let he = backend::gather_rows(&self.tok_emb, &hi, d); backend::scatter_rows(&he, &hp, &mut out, d); }
+            if !ti.is_empty() { let te = backend::gather_rows(&self.w_tail, &ti, rt); let tpj = backend::linear(&te, &self.p_tail, ti.len(), rt, d); backend::scatter_rows(&tpj, &tp, &mut out, d); }
+            out
+        };
+        let eg_ids = hash_engram_v2(prompt, 1, l, self.engram_n_slots);
+        let eraw = gather_engram(&self.engram_tables, &eg_ids, l, self.engram_hd);
+        let zeros_4_bf16 = Buf::zeros((l * 4 * d + 1) / 2);
+        let bcast_hp = [0.0f32,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 1.0,1.0,1.0,1.0];
+        let mut x_stream_bf16 = backend::mhc_post_fwd_bf16(&zeros_4_bf16, &x_emb, &bcast_hp, l, d);
+        let mut v_first: Option<Buf> = None;
+        for (i, b) in self.blocks.iter().enumerate() {
+            let (nx, _, vr) = Self::fwd_block(b, &eraw, &x_stream_bf16, 1, l, if i > 0 { v_first.as_ref() } else { None });
+            x_stream_bf16 = nx;
+            if i == 0 { v_first = Some(vr); }
+        }
+        let x_out = backend::mhc_pre_fwd_bf16(&x_stream_bf16, &[0.25; 4], l, d);
+        let h_f = backend::rmsnorm(&x_out, &self.norm_f, l, d, 1e-6);
+        let mut h_last = Buf::uninit(d);
+        h_last.copy_range_from(0, &h_f, (l - 1) * d, d);
+
+        let log_probs = if vh == 0 {
+            let lv = backend::linear(&h_last, &self.tok_emb, 1, d, self.cfg.vocab_size).to_vec();
+            let mx = lv.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let lse = mx + lv.iter().map(|&v| (v - mx).exp()).sum::<f32>().ln();
+            lv.into_iter().map(|v| v - lse).collect::<Vec<f32>>()
+        } else {
+            let mut rank_to_tok = vec![0usize; self.cfg.vocab_size];
+            for (tok, &r) in self.tok_to_rank.iter().enumerate() { if r < self.cfg.vocab_size { rank_to_tok[r] = tok; } }
+            let rt = self.cfg.tail_rank.max(64);
+            let vt = self.cfg.vocab_size - vh;
+            let lh = backend::linear(&h_last, &self.tok_emb, 1, d, vh + 1).to_vec();
+            let mxh = lh.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let lseh = mxh + lh.iter().map(|&v| (v - mxh).exp()).sum::<f32>().ln();
+            let log_p_tail_gate = lh[vh] - lseh;
+            let zt = backend::matmul_nn(&h_last, &self.p_tail, 1, d, rt);
+            let lt = backend::linear(&zt, &self.w_tail, 1, rt, vt).to_vec();
+            let mxt = lt.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let lset = mxt + lt.iter().map(|&v| (v - mxt).exp()).sum::<f32>().ln();
+            let mut lp = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
+            for r in 0..vh { lp[rank_to_tok[r]] = lh[r] - lseh; }
+            for r in 0..vt { lp[rank_to_tok[vh + r]] = log_p_tail_gate + (lt[r] - lset); }
+            lp
+        };
+
+        if temperature <= 1e-4 {
+            return log_probs.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap_or(0);
+        }
+        let mut indexed: Vec<(usize, f32)> = log_probs.into_iter().enumerate().collect();
+        let k = top_k.max(1).min(indexed.len());
+        indexed.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        indexed.truncate(k);
+        let mx = indexed.iter().map(|&(_, v)| v / temperature).fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = indexed.iter().map(|&(_, v)| (v / temperature - mx).exp()).collect();
+        let sum: f32 = weights.iter().sum();
+        let mut r = (((rng.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)) * sum;
+        for (&(tok, _), &w) in indexed.iter().zip(weights.iter()) {
+            r -= w;
+            if r <= 0.0 { return tok; }
+        }
+        indexed[0].0
+    }
+
     pub fn state_refs(&self) -> Vec<&Buf> {
         let mut r: Vec<&Buf> = vec![&self.tok_emb, &self.w_tail, &self.p_tail, &self.norm_f];
         self.opt_emb.push_refs(&mut r); self.opt_w_tail.push_refs(&mut r);

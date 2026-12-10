@@ -204,6 +204,107 @@ mod ffi {
         pub fn galois_cuda_mhc_post_fwd_bf16(x: *const f32, y: *const f32, h_and_hp_host: *const f32, x_new: *mut f32, rows: i32, dim: i32);
         pub fn galois_cuda_mhc_pre_bwd_bf16(x: *const f32, dx_in: *const f32, h_pre_host: *const f32, dx: *mut f32, dh_pre_dev: *mut f32, rows: i32, dim: i32);
         pub fn galois_cuda_mhc_post_bwd_bf16(x: *const f32, y: *const f32, dx_new: *const f32, h_and_hp_host: *const f32, dx: *mut f32, dy: *mut f32, dh_and_dhp_dev: *mut f32, rows: i32, dim: i32);
+        pub fn galois_cuda_kvmerge_attn_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            bank_k_bf16_out: *mut f32, bank_v_bf16_out: *mut f32,
+            bank_s_out: *mut f32, bank_pos_out: *mut f32, assign_out: *mut f32,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, tau: f32,
+        );
+        pub fn galois_cuda_kvmerge_attn_bwd_f32(
+            q: *const f32, bank_k_bf16: *const f32, bank_v_bf16: *const f32,
+            bank_s: *const f32, bank_pos: *const f32, assign: *const f32,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32,
+        );
+        pub fn galois_cuda_kvmerge_unb_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            assign_out: *mut f32, hist_active_out: *mut f32, hist_bp_out: *mut f32,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, tau: f32,
+        );
+        pub fn galois_cuda_kvmerge_unb_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            assign: *const f32, hist_active: *const f32, hist_bp: *const f32,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32,
+        );
+        pub fn galois_cuda_probe_1m_step_f32(
+            k_in: *const f32,
+            bank_sum: *mut f32, bank_unit_bf16: *mut f32, bank_s: *mut f32,
+            cur_active_dev: *mut f32, overflow_dev: *mut f32,
+            seq_len: i32, n_heads: i32, head_dim: i32, max_cap: i32, tau: f32,
+            cur_active_host_out: *mut i32,
+        );
+        pub fn galois_cuda_ffn_reuse_route_f32(
+            h2: *const f32, parent_host_out: *mut i32,
+            batch: i32, seq_len: i32, dim: i32, tau: f32,
+        );
+        pub fn galois_cuda_kvmerge_stateful_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            bk: *mut f32, bv: *mut f32, bs: *mut f32, bp: *mut f32, cur_active_dev: *mut f32,
+            out: *mut f32,
+            seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, t_base: i32, max_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_kvmerge_unb_stateful_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            st_bk: *mut f32, st_bv: *mut f32, st_bs: *mut f32, st_bp: *mut i32, st_cur_active: *mut i32,
+            reset_lanes: *const i32,
+            assign_out: *mut i32, hist_active_out: *mut i32, hist_bp_out: *mut i32,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_kvmerge_unb_stateful_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32,
+            final_bk: *const f32, final_bv: *const f32, final_bs: *const f32,
+            assign: *const i32, hist_active: *const i32, hist_bp: *const i32,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32,
+        );
+        pub fn galois_cuda_mes_kv_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, beta_logit: *const f32,
+            assign_out: *mut i32, k_old_out: *mut u16, v_old_out: *mut u16, mass_old_out: *mut f32,
+            hist_mass_out: *mut f32, hist_bp_out: *mut u16, hist_act_out: *mut i32,
+            final_bk_out: *mut f32, final_bv_out: *mut f32,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_mes_kv_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, beta_logit: *const f32,
+            assign: *const i32, k_old_in: *const u16, v_old_in: *const u16, mass_old_in: *const f32,
+            hist_mass: *const f32, hist_bp: *const u16, hist_act: *const i32,
+            final_bk: *const f32, final_bv: *const f32,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32, dbeta_logit_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_mes_beta_l1_f32(
+            beta_logit: *const f32, dbeta_logit: *mut f32, n: i32, lambda: f32,
+        );
+        pub fn galois_cuda_mes_key_shift_fwd_f32(
+            k_in: *const f32, shift_logit: *const f32, k_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
+        pub fn galois_cuda_mes_key_shift_bwd_f32(
+            k_in: *const f32, shift_logit: *const f32, dk_out: *const f32,
+            dk_in_acc: *mut f32, dshift_logit_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
+        pub fn galois_cuda_mes_lse_merge_fwd_f32(
+            o_swa: *const f32, lse_swa: *const f32, o_lm: *const f32, lse_lm: *const f32,
+            gloc: *const f32, gglb: *const f32, out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
+        pub fn galois_cuda_mes_lse_merge_bwd_f32(
+            o_swa: *const f32, lse_swa: *const f32, o_lm: *const f32, lse_lm: *const f32,
+            gloc: *const f32, gglb: *const f32, dout: *const f32,
+            o_union_out: *mut f32, do_swa_out: *mut f32, do_lm_out: *mut f32,
+            dgloc_out: *mut f32, dgglb_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
     }
 }
 
@@ -2510,4 +2611,665 @@ pub fn mhc_post_bwd_bf16(x_bf16: &Buf, y: &Buf, dx_new_bf16: &Buf, h_and_hp: &[f
     #[cfg(not(feature = "cuda"))]
     { let _ = (x_bf16, y, dx_new_bf16, h_and_hp, &mut dx_bf16, &mut dy, grad_buf, offset); }
     (dx_bf16, dy)
+}
+
+pub fn kvmerge_attn_fwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize, tau: f32,
+) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
+    let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+    let total_chunks = batch * n_heads * n_chunks;
+    let m_slots = 64usize;
+    let bank_bf16_f32s = (total_chunks * m_slots * head_dim + 1) / 2;
+    let mut bank_k = Buf::uninit(bank_bf16_f32s);
+    let mut bank_v = Buf::uninit(bank_bf16_f32s);
+    let mut bank_s = Buf::uninit(total_chunks * m_slots);
+    let mut bank_pos = Buf::uninit(total_chunks * m_slots);
+    let mut assign = Buf::uninit(batch * n_heads * seq_len);
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(batch * n_heads * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_attn_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            bank_k.as_mut_ptr(), bank_v.as_mut_ptr(),
+            bank_s.as_mut_ptr(), bank_pos.as_mut_ptr(), assign.as_mut_ptr(),
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, chunk_sz as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, tau); }
+    (bank_k, bank_v, bank_s, bank_pos, assign, out, lse)
+}
+
+pub fn kvmerge_attn_bwd(
+    q: &Buf, bank_k: &Buf, bank_v: &Buf, bank_s: &Buf, bank_pos: &Buf, assign: &Buf,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    dk_acc: &mut Buf, dv_acc: &mut Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize,
+) -> Buf {
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_attn_bwd_f32(
+            q.as_ptr(), bank_k.as_ptr(), bank_v.as_ptr(), bank_s.as_ptr(), bank_pos.as_ptr(), assign.as_ptr(),
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(), dk_acc.as_mut_ptr(), dv_acc.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, chunk_sz as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, bank_k, bank_v, bank_s, bank_pos, assign, out, dout, lse, dk_acc, dv_acc, chunk_sz); }
+    dq
+}
+
+pub fn kvmerge_unb_fwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize, tau: f32,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+    let bh = batch * n_heads;
+    let mut assign = Buf::uninit(bh * seq_len);
+    let mut hist_active = Buf::uninit(bh * n_chunks);
+    let mut hist_bp = Buf::uninit((bh * n_chunks * seq_len + 1) / 2);
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(bh * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_unb_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            assign.as_mut_ptr(), hist_active.as_mut_ptr(), hist_bp.as_mut_ptr(),
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, chunk_sz as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, tau); }
+    (assign, hist_active, hist_bp, out, lse)
+}
+
+pub fn kvmerge_unb_bwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    assign: &Buf, hist_active: &Buf, hist_bp: &Buf,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    dk_acc: &mut Buf, dv_acc: &mut Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize,
+) -> Buf {
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_unb_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            assign.as_ptr(), hist_active.as_ptr(), hist_bp.as_ptr(),
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(), dk_acc.as_mut_ptr(), dv_acc.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, chunk_sz as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, assign, hist_active, hist_bp, out, dout, lse, dk_acc, dv_acc, chunk_sz); }
+    dq
+}
+
+pub fn probe_1m_step(
+    k_in: &Buf, bank_sum: &mut Buf, bank_unit_bf16: &mut Buf, bank_s: &mut Buf,
+    cur_active_dev: &mut Buf, overflow_dev: &mut Buf,
+    seq_len: usize, n_heads: usize, head_dim: usize, max_cap: usize, tau: f32,
+) -> Vec<i32> {
+    let mut h_act = vec![0i32; n_heads];
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_probe_1m_step_f32(
+            k_in.as_ptr(),
+            bank_sum.as_mut_ptr(), bank_unit_bf16.as_mut_ptr(), bank_s.as_mut_ptr(),
+            cur_active_dev.as_mut_ptr(), overflow_dev.as_mut_ptr(),
+            seq_len as i32, n_heads as i32, head_dim as i32, max_cap as i32, tau,
+            h_act.as_mut_ptr(),
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (k_in, bank_sum, bank_unit_bf16, bank_s, cur_active_dev, overflow_dev, seq_len, head_dim, max_cap, tau); }
+    h_act
+}
+
+/// Strictly causal non-adjacent FFN reuse router.
+/// Returns (active_idx, row_to_act) where active_idx lists unique computed rows
+/// and row_to_act[row] maps each row (0..B*L) to its compact index in 0..active_idx.len().
+pub fn ffn_reuse_route(h2: &Buf, batch: usize, seq_len: usize, dim: usize, tau: f32) -> (Vec<i32>, Vec<i32>) {
+    let rows = batch * seq_len;
+    let mut parent = vec![0i32; rows];
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_ffn_reuse_route_f32(
+            h2.as_ptr(), parent.as_mut_ptr(),
+            batch as i32, seq_len as i32, dim as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (h2, dim, tau);
+        for b in 0..batch {
+            for t in 0..seq_len { parent[b * seq_len + t] = t as i32; }
+        }
+    }
+    let mut active_idx = Vec::with_capacity(rows);
+    let mut row_to_act = vec![0i32; rows];
+    let mut rep_to_compact = vec![-1i32; rows];
+    for b in 0..batch {
+        let base = b * seq_len;
+        for t in 0..seq_len {
+            let mut p = parent[base + t] as usize;
+            while p != parent[base + p] as usize {
+                p = parent[base + p] as usize;
+            }
+            parent[base + t] = p as i32;
+            let rep_row = base + p;
+            let cid = if rep_to_compact[rep_row] >= 0 {
+                rep_to_compact[rep_row]
+            } else {
+                let id = active_idx.len() as i32;
+                active_idx.push(rep_row as i32);
+                rep_to_compact[rep_row] = id;
+                id
+            };
+            row_to_act[base + t] = cid;
+        }
+    }
+    (active_idx, row_to_act)
+}
+
+pub fn kvmerge_stateful_fwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    bk: &mut Buf, bv: &mut Buf, bs: &mut Buf, bp: &mut Buf, cur_active_dev: &mut Buf,
+    seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize, t_base: usize, max_cap: usize, tau: f32,
+) -> Buf {
+    let mut out = Buf::uninit(seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_stateful_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            bk.as_mut_ptr(), bv.as_mut_ptr(), bs.as_mut_ptr(), bp.as_mut_ptr(), cur_active_dev.as_mut_ptr(),
+            out.as_mut_ptr(),
+            seq_len as i32, n_heads as i32, head_dim as i32, chunk_sz as i32, t_base as i32, max_cap as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, bk, bv, bs, bp, cur_active_dev, chunk_sz, t_base, max_cap, tau); }
+    out
+}
+
+pub fn kvmerge_unb_stateful_fwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    st_bk: &mut Buf, st_bv: &mut Buf, st_bs: &mut Buf, st_bp: &mut Buf, st_cur_active: &mut Buf,
+    reset_lanes: &[i32],
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize, bank_cap: usize, tau: f32,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+    let bh = batch * n_heads;
+    let mut assign = Buf::uninit(bh * seq_len);
+    let mut hist_active = Buf::uninit(bh * n_chunks);
+    let mut hist_bp = Buf::uninit(bh * n_chunks * bank_cap);
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(bh * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_unb_stateful_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            st_bk.as_mut_ptr(), st_bv.as_mut_ptr(), st_bs.as_mut_ptr(),
+            st_bp.as_mut_ptr() as *mut i32, st_cur_active.as_mut_ptr() as *mut i32,
+            reset_lanes.as_ptr(),
+            assign.as_mut_ptr() as *mut i32,
+            hist_active.as_mut_ptr() as *mut i32,
+            hist_bp.as_mut_ptr() as *mut i32,
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            chunk_sz as i32, bank_cap as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, st_bk, st_bv, st_bs, st_bp, st_cur_active, reset_lanes, chunk_sz, bank_cap, tau); }
+    (assign, hist_active, hist_bp, out, lse)
+}
+
+pub fn kvmerge_unb_stateful_bwd(
+    q: &Buf, k: &Buf, v: &Buf,
+    final_bk: &Buf, final_bv: &Buf, final_bs: &Buf,
+    assign: &Buf, hist_active: &Buf, hist_bp: &Buf,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    dk_acc: &mut Buf, dv_acc: &mut Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, chunk_sz: usize, bank_cap: usize,
+) -> Buf {
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kvmerge_unb_stateful_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(),
+            final_bk.as_ptr(), final_bv.as_ptr(), final_bs.as_ptr(),
+            assign.as_ptr() as *const i32,
+            hist_active.as_ptr() as *const i32,
+            hist_bp.as_ptr() as *const i32,
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(), dk_acc.as_mut_ptr(), dv_acc.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            chunk_sz as i32, bank_cap as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, final_bk, final_bv, final_bs, assign, hist_active, hist_bp, out, dout, lse, dk_acc, dv_acc, chunk_sz, bank_cap); }
+    dq
+}
+
+/// Tape buffers returned by `mes_kv_fwd` and consumed by `mes_kv_bwd`.
+pub struct MesKvTape {
+    pub assign: Buf,
+    pub k_old: Buf,
+    pub v_old: Buf,
+    pub mass_old: Buf,
+    pub hist_mass: Buf,
+    pub hist_bp: Buf,
+    pub hist_act: Buf,
+    pub final_bk: Buf,
+    pub final_bv: Buf,
+    pub chunk_sz: usize,
+    pub bank_cap: usize,
+    pub tau: f32,
+}
+
+pub fn mes_kv_fwd(
+    q: &Buf, k: &Buf, v: &Buf, beta_logit: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    chunk_sz: usize, bank_cap: usize, tau: f32,
+) -> (MesKvTape, Buf, Buf) {
+    let bh = batch * n_heads;
+    let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+    let assign = Buf::zeros(bh * seq_len);
+    let k_old = Buf::zeros((bh * seq_len * head_dim + 1) / 2);
+    let v_old = Buf::zeros((bh * seq_len * head_dim + 1) / 2);
+    let mass_old = Buf::zeros(bh * seq_len);
+    let hist_mass = Buf::zeros(bh * n_chunks * bank_cap);
+    let hist_bp = Buf::zeros((bh * n_chunks * bank_cap + 1) / 2);
+    let hist_act = Buf::zeros(bh * n_chunks);
+    let final_bk = Buf::zeros(bh * bank_cap * head_dim);
+    let final_bv = Buf::zeros(bh * bank_cap * head_dim);
+    let mut out = Buf::zeros(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::zeros(bh * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_kv_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), beta_logit.as_ptr(),
+            assign.as_ptr() as *mut i32,
+            k_old.as_ptr() as *mut u16,
+            v_old.as_ptr() as *mut u16,
+            mass_old.as_ptr() as *mut f32,
+            hist_mass.as_ptr() as *mut f32,
+            hist_bp.as_ptr() as *mut u16,
+            hist_act.as_ptr() as *mut i32,
+            final_bk.as_ptr() as *mut f32,
+            final_bv.as_ptr() as *mut f32,
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            chunk_sz as i32, bank_cap as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, beta_logit, tau); }
+    let tape = MesKvTape {
+        assign, k_old, v_old, mass_old, hist_mass, hist_bp, hist_act, final_bk, final_bv,
+        chunk_sz, bank_cap, tau,
+    };
+    (tape, out, lse)
+}
+
+pub fn mes_kv_bwd(
+    q: &Buf, k: &Buf, v: &Buf, beta_logit: &Buf,
+    tape: &MesKvTape,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    dk_acc: &mut Buf, dv_acc: &mut Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+) -> (Buf, Buf) {
+    let mut dq = Buf::zeros(batch * seq_len * n_heads * head_dim);
+    let mut dbeta_logit = Buf::zeros(batch * seq_len * n_heads);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_kv_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), beta_logit.as_ptr(),
+            tape.assign.as_ptr() as *const i32,
+            tape.k_old.as_ptr() as *const u16,
+            tape.v_old.as_ptr() as *const u16,
+            tape.mass_old.as_ptr(),
+            tape.hist_mass.as_ptr(),
+            tape.hist_bp.as_ptr() as *const u16,
+            tape.hist_act.as_ptr() as *const i32,
+            tape.final_bk.as_ptr(),
+            tape.final_bv.as_ptr(),
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(), dk_acc.as_mut_ptr(), dv_acc.as_mut_ptr(),
+            dbeta_logit.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            tape.chunk_sz as i32, tape.bank_cap as i32, tape.tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, beta_logit, tape, out, dout, lse, dk_acc, dv_acc); }
+    (dq, dbeta_logit)
+}
+
+pub fn mes_beta_l1(beta_logit: &Buf, dbeta_logit: &mut Buf, lambda: f32) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_beta_l1_f32(beta_logit.as_ptr(), dbeta_logit.as_mut_ptr(), beta_logit.len() as i32, lambda);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (beta_logit, dbeta_logit, lambda); }
+}
+
+pub fn mes_key_shift_fwd(
+    k_in: &Buf,
+    shift_logit: &Buf,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Buf {
+    let mut k_out = Buf::uninit(k_in.len());
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_key_shift_fwd_f32(
+            k_in.as_ptr(), shift_logit.as_ptr(), k_out.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (shift_logit, batch, seq_len, n_heads, head_dim);
+        k_out.copy_range_from(0, k_in, 0, k_in.len());
+    }
+    k_out
+}
+
+pub fn mes_key_shift_bwd(
+    k_in: &Buf,
+    shift_logit: &Buf,
+    dk_out: &Buf,
+    dk_in_acc: &mut Buf,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Buf {
+    let mut dshift_logit = Buf::zeros(batch * seq_len * n_heads);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_key_shift_bwd_f32(
+            k_in.as_ptr(), shift_logit.as_ptr(), dk_out.as_ptr(),
+            dk_in_acc.as_mut_ptr(), dshift_logit.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (k_in, shift_logit, dk_out, dk_in_acc, batch, seq_len, n_heads, head_dim); }
+    dshift_logit
+}
+
+pub fn mes_lse_merge_fwd(
+    o_swa: &Buf,
+    lse_swa: &Buf,
+    o_lm: &Buf,
+    lse_lm: &Buf,
+    gloc: &Buf,
+    gglb: &Buf,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Buf {
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_lse_merge_fwd_f32(
+            o_swa.as_ptr(), lse_swa.as_ptr(), o_lm.as_ptr(), lse_lm.as_ptr(),
+            gloc.as_ptr(), gglb.as_ptr(), out.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (lse_swa, o_lm, lse_lm, gloc, gglb, batch, seq_len, n_heads, head_dim);
+        out.copy_range_from(0, o_swa, 0, o_swa.len());
+    }
+    out
+}
+
+pub fn mes_lse_merge_bwd(
+    o_swa: &Buf,
+    lse_swa: &Buf,
+    o_lm: &Buf,
+    lse_lm: &Buf,
+    gloc: &Buf,
+    gglb: &Buf,
+    dout: &Buf,
+    batch: usize,
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let n_elem = batch * seq_len * n_heads * head_dim;
+    let n_gate = batch * seq_len * n_heads;
+    let mut o_union = Buf::uninit(n_elem);
+    let mut do_swa = Buf::uninit(n_elem);
+    let mut do_lm = Buf::uninit(n_elem);
+    let mut dgloc = Buf::uninit(n_gate);
+    let mut dgglb = Buf::uninit(n_gate);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_lse_merge_bwd_f32(
+            o_swa.as_ptr(), lse_swa.as_ptr(), o_lm.as_ptr(), lse_lm.as_ptr(),
+            gloc.as_ptr(), gglb.as_ptr(), dout.as_ptr(),
+            o_union.as_mut_ptr(), do_swa.as_mut_ptr(), do_lm.as_mut_ptr(),
+            dgloc.as_mut_ptr(), dgglb.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (o_swa, lse_swa, o_lm, lse_lm, gloc, gglb, dout, batch, seq_len, n_heads, head_dim);
+    }
+    (o_union, do_swa, do_lm, dgloc, dgglb)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod mes_kv_tests {
+    use super::*;
+
+    #[test]
+    fn test_mes_kv_grad_check() {
+        // Small exact finite-difference check on (q, k, v, beta_logit) with repeated keys to trigger Delta-Update
+        // Use multiples of 16 for Tensor Core BF16 GEMM alignment (chunk_sz=16, bank_cap=16).
+        let (batch, seq_len, n_heads, head_dim) = (1, 64, 2, 32);
+        let (chunk_sz, bank_cap, tau) = (16, 16, 0.50);
+        let n_qkv = batch * seq_len * n_heads * head_dim;
+        let n_beta = batch * seq_len * n_heads;
+
+        let mut q_h = vec![0.0f32; n_qkv];
+        let mut k_h = vec![0.0f32; n_qkv];
+        let mut v_h = vec![0.0f32; n_qkv];
+        let mut beta_h = vec![0.0f32; n_beta];
+        let mut dout_h = vec![0.0f32; n_qkv];
+
+        let mut seed: u64 = 1234567;
+        let mut randf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 32) as f32) / (u32::MAX as f32 / 2.0)) - 1.0
+        };
+        for x in &mut q_h { *x = randf() * 1.5; }
+        for x in &mut v_h { *x = randf() * 1.5; }
+        for x in &mut beta_h { *x = randf() * 0.8; }
+        for x in &mut dout_h { *x = randf() * 1.5; }
+
+        // Create 3 base keys and repeat them across chunks so Delta-Update triggers heavily
+        let mut base_k = vec![vec![0.0f32; head_dim]; 3];
+        for b in 0..3 {
+            for d in 0..head_dim { base_k[b][d] = randf(); }
+        }
+        for t in 0..seq_len {
+            for h in 0..n_heads {
+                let bk = &base_k[(t + h) % 3];
+                for d in 0..head_dim {
+                    let idx = (t * n_heads + h) * head_dim + d;
+                    k_h[idx] = bk[d] + randf() * 0.05;
+                }
+            }
+        }
+
+        let q = Buf::from_slice(&q_h);
+        let k = Buf::from_slice(&k_h);
+        let v = Buf::from_slice(&v_h);
+        let beta = Buf::from_slice(&beta_h);
+        let dout = Buf::from_slice(&dout_h);
+
+        let (tape, out, lse) = mes_kv_fwd(&q, &k, &v, &beta, batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau);
+        let mut dk = Buf::zeros(n_qkv);
+        let mut dv = Buf::zeros(n_qkv);
+        let (dq, dbeta) = mes_kv_bwd(&q, &k, &v, &beta, &tape, &out, &dout, &lse, &mut dk, &mut dv, batch, seq_len, n_heads, head_dim);
+
+        let dk_h = dk.to_vec();
+        let dv_h = dv.to_vec();
+        let dbeta_h = dbeta.to_vec();
+        let dq_h = dq.to_vec();
+
+        // Finite difference check on (dbeta_logit, dv, dq) via cosine similarity & relative error.
+        // Inner Tensor Core GEMMs run in BF16 (ULP ~ 4e-3), so eps=0.08 keeps finite-diff SNR high.
+        let eps = 0.08f32;
+        let eval_loss = |q_v: &[f32], k_v: &[f32], v_v: &[f32], b_v: &[f32]| -> f32 {
+            let (_, o, _) = mes_kv_fwd(
+                &Buf::from_slice(q_v), &Buf::from_slice(k_v), &Buf::from_slice(v_v), &Buf::from_slice(b_v),
+                batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau,
+            );
+            let o_h = o.to_vec();
+            o_h.iter().zip(dout_h.iter()).map(|(a, b)| a * b).sum::<f32>()
+        };
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            (dot / (na * nb + 1e-12)) as f32
+        };
+
+        // 1. Check dbeta_logit on both new and merged tokens (t=0..48)
+        let mut num_b = Vec::new();
+        let mut ana_b = Vec::new();
+        for idx in (0..(48 * n_heads)).step_by(3) {
+            let mut bp = beta_h.clone(); bp[idx] += eps;
+            let mut bm = beta_h.clone(); bm[idx] -= eps;
+            let num = (eval_loss(&q_h, &k_h, &v_h, &bp) - eval_loss(&q_h, &k_h, &v_h, &bm)) / (2.0 * eps);
+            num_b.push(num);
+            ana_b.push(dbeta_h[idx]);
+        }
+        let cos_b = cos_sim(&num_b, &ana_b);
+
+        // 2. Check dv on early tokens (t=0..32)
+        let mut num_v = Vec::new();
+        let mut ana_v = Vec::new();
+        for idx in (0..(32 * n_heads * head_dim)).step_by(79) {
+            let mut vp = v_h.clone(); vp[idx] += eps;
+            let mut vm = v_h.clone(); vm[idx] -= eps;
+            let num = (eval_loss(&q_h, &k_h, &vp, &beta_h) - eval_loss(&q_h, &k_h, &vm, &beta_h)) / (2.0 * eps);
+            num_v.push(num);
+            ana_v.push(dv_h[idx]);
+        }
+        let cos_v = cos_sim(&num_v, &ana_v);
+
+        // 3. Check dk on chunk 2 tokens (t=32..48, directly read by chunk 3)
+        // Use eps_k=0.25 so signal exceeds BF16 bk16 quantization step (1/128) on small dk entries
+        let eps_k = 0.25f32;
+        let mut num_k = Vec::new();
+        let mut ana_k = Vec::new();
+        for idx in ((32 * n_heads * head_dim)..(48 * n_heads * head_dim)).step_by(43) {
+            let mut kp = k_h.clone(); kp[idx] += eps_k;
+            let mut km = k_h.clone(); km[idx] -= eps_k;
+            let num = (eval_loss(&q_h, &kp, &v_h, &beta_h) - eval_loss(&q_h, &km, &v_h, &beta_h)) / (2.0 * eps_k);
+            num_k.push(num);
+            ana_k.push(dk_h[idx]);
+        }
+        let cos_k = cos_sim(&num_k, &ana_k);
+
+        // 4. Check dq on late tokens (t=32..64)
+        let eps_q = 0.08f32;
+        let mut num_q = Vec::new();
+        let mut ana_q = Vec::new();
+        for idx in ((32 * n_heads * head_dim)..(64 * n_heads * head_dim)).step_by(79) {
+            let mut qp = q_h.clone(); qp[idx] += eps_q;
+            let mut qm = q_h.clone(); qm[idx] -= eps_q;
+            let num = (eval_loss(&qp, &k_h, &v_h, &beta_h) - eval_loss(&qm, &k_h, &v_h, &beta_h)) / (2.0 * eps_q);
+            num_q.push(num);
+            ana_q.push(dq_h[idx]);
+        }
+        let cos_q = cos_sim(&num_q, &ana_q);
+
+        println!("MES-KV grad check cosine sim: dbeta={:.4}, dv={:.4}, dk={:.4}, dq={:.4}", cos_b, cos_v, cos_k, cos_q);
+        println!("  hist_act={:?}", tape.hist_act.to_vec().iter().map(|x| x.to_bits() as i32).collect::<Vec<_>>());
+        println!("  dk num[..6]={:?} ana[..6]={:?}", &num_k[..6.min(num_k.len())], &ana_k[..6.min(ana_k.len())]);
+        println!("  dq num[..4]={:?} ana[..4]={:?}", &num_q[..4], &ana_q[..4]);
+        assert!(cos_b > 0.95, "dbeta_logit cosine sim too low: {:.4}", cos_b);
+        assert!(cos_v > 0.98, "dv cosine sim too low: {:.4}", cos_v);
+        assert!(cos_k > 0.90, "dk cosine sim too low: {:.4}", cos_k);
+        assert!(cos_q > 0.95, "dq cosine sim too low: {:.4}", cos_q);
+    }
+
+    #[test]
+    fn test_mes_key_shift_grad_check() {
+        let (batch, seq_len, n_heads, head_dim) = (2usize, 16usize, 4usize, 32usize);
+        let kv_n = batch * seq_len * n_heads * head_dim;
+        let bl_n = batch * seq_len * n_heads;
+        let mut seed = 13579u64;
+        let mut randf = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
+        };
+        let k_h: Vec<f32> = (0..kv_n).map(|_| randf()).collect();
+        let s_h: Vec<f32> = (0..bl_n).map(|_| randf() * 2.0).collect();
+        let dout_h: Vec<f32> = (0..kv_n).map(|_| randf()).collect();
+
+        let k_d = Buf::from_slice(&k_h);
+        let s_d = Buf::from_slice(&s_h);
+        let dout_d = Buf::from_slice(&dout_h);
+        let mut dk_d = Buf::zeros(kv_n);
+        let ds_d = mes_key_shift_bwd(&k_d, &s_d, &dout_d, &mut dk_d, batch, seq_len, n_heads, head_dim);
+        let dk_h = dk_d.to_vec();
+        let ds_h = ds_d.to_vec();
+
+        let eval_loss = |kh: &[f32], sh: &[f32]| -> f64 {
+            let ko = mes_key_shift_fwd(&Buf::from_slice(kh), &Buf::from_slice(sh), batch, seq_len, n_heads, head_dim).to_vec();
+            ko.iter().zip(dout_h.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            (dot / (na * nb + 1e-12)) as f32
+        };
+
+        let eps = 1e-3f32;
+        let (mut num_k, mut ana_k) = (Vec::new(), Vec::new());
+        for idx in (0..kv_n).step_by(37) {
+            let mut kp = k_h.clone(); kp[idx] += eps;
+            let mut km = k_h.clone(); km[idx] -= eps;
+            num_k.push(((eval_loss(&kp, &s_h) - eval_loss(&km, &s_h)) / (2.0 * eps as f64)) as f32);
+            ana_k.push(dk_h[idx]);
+        }
+        let (mut num_s, mut ana_s) = (Vec::new(), Vec::new());
+        for idx in (0..bl_n).step_by(3) {
+            let mut sp = s_h.clone(); sp[idx] += eps;
+            let mut sm = s_h.clone(); sm[idx] -= eps;
+            num_s.push(((eval_loss(&k_h, &sp) - eval_loss(&k_h, &sm)) / (2.0 * eps as f64)) as f32);
+            ana_s.push(ds_h[idx]);
+        }
+        let cos_k = cos_sim(&num_k, &ana_k);
+        let cos_s = cos_sim(&num_s, &ana_s);
+        println!("MES-KV key_shift grad check cosine sim: dk={:.6}, dshift={:.6}", cos_k, cos_s);
+        assert!(cos_k > 0.999, "key_shift dk cosine sim too low: {:.6}", cos_k);
+        assert!(cos_s > 0.999, "key_shift dshift cosine sim too low: {:.6}", cos_s);
+    }
 }

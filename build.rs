@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/galois_kernels.cu");
+    println!("cargo:rerun-if-changed=kernels/infer_kernels.cu");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
 
@@ -13,6 +14,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("galois_kernels.o");
+    let infer_obj_path = out_dir.join("infer_kernels.o");
     let lib_path = out_dir.join("libgalois_cuda.a");
 
     let cuda_arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "native".to_string());
@@ -38,8 +40,24 @@ fn main() {
         .expect("Failed to invoke nvcc. Ensure CUDA toolkit is installed or set CUDA_PATH.");
     assert!(status.success(), "nvcc failed to compile kernels/galois_kernels.cu");
 
+    let infer_status = Command::new(&nvcc)
+        .args([
+            "-O3",
+            "--use_fast_math",
+            &arch_flag,
+            "-Xcompiler",
+            "-fPIC",
+            "-c",
+            "kernels/infer_kernels.cu",
+            "-o",
+            infer_obj_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("Failed to invoke nvcc for infer_kernels.cu");
+    assert!(infer_status.success(), "nvcc failed to compile kernels/infer_kernels.cu");
+
     let ar_status = Command::new("ar")
-        .args(["rcs", lib_path.to_str().unwrap(), obj_path.to_str().unwrap()])
+        .args(["rcs", lib_path.to_str().unwrap(), obj_path.to_str().unwrap(), infer_obj_path.to_str().unwrap()])
         .status()
         .expect("Failed to invoke ar");
     assert!(ar_status.success(), "ar failed to archive libgalois_cuda.a");

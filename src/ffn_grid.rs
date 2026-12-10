@@ -20,6 +20,9 @@ pub enum AttnKind {
     FullCausal,
     GatedDsca,
     LiftingDsca,
+    KvMergeDsca,
+    KvMergeUnb,
+    MesKv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +42,14 @@ pub enum FfnKind {
     Bit2Wide,
     Bit2Wide12,
     EngramBit2,
+    Relu2Reuse,
 }
 
 impl FfnKind {
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "relu2" => Some(Self::Relu2),
+            "relu2_reuse" => Some(Self::Relu2Reuse),
             "shared_moe" | "moe" => Some(Self::SharedMoe),
             "looped_ffn" | "looped" => Some(Self::LoopedFfn),
             "block_pkm" | "pkm" => Some(Self::BlockPkm),
@@ -79,6 +84,7 @@ impl FfnKind {
             Self::Bit2Wide => "bit2_wide",
             Self::Bit2Wide12 => "bit2_12d",
             Self::EngramBit2 => "engram_bit2",
+            Self::Relu2Reuse => "relu2_reuse",
         }
     }
 }
@@ -101,6 +107,7 @@ fn engram_shape(dim: usize, is_v2: bool) -> (usize, usize, usize) {
 struct FfnSpec {
     dense_w: usize,   // 0, d, 2*d, 4*d, or 8*d
     dense_bit2: bool, // 2-bit STE quantization on dense_w
+    dense_reuse_tau: f32, // >0: causal non-adjacent FFN reuse threshold
     looped_w: usize,  // 0, d, or 2*d
     moe_d_e: usize,   // 0 or multiple of 64 (shared bank across all L layers)
     pkm_rank: usize,  // 0, 2, 3, 4, ...
@@ -119,11 +126,12 @@ impl FfnSpec {
             ((d2_units * dim) / (PKM_M * PKM_M)).max(2)
         };
         let mut s = Self {
-            dense_w: 0, dense_bit2: false, looped_w: 0, moe_d_e: 0,
+            dense_w: 0, dense_bit2: false, dense_reuse_tau: 0.0, looped_w: 0, moe_d_e: 0,
             pkm_rank: 0, clifford_w: 0, use_engram: false, engram_v2: false,
         };
         match kind {
             FfnKind::Relu2 => s.dense_w = 4 * dim,
+            FfnKind::Relu2Reuse => { s.dense_w = 4 * dim; s.dense_reuse_tau = 0.80; }
             FfnKind::LoopedFfn => s.looped_w = 2 * dim,
             FfnKind::SharedMoe => s.moe_d_e = moe_de_for_d2(8),
             FfnKind::BlockPkm => s.pkm_rank = pkm_r_for_d2(8),
@@ -256,6 +264,7 @@ struct GridBlock {
     swa_window: usize,
     blk_sz: usize,
     attn_kind: AttnKind,
+    swa_only: bool,
     spec: FfnSpec,
 
     // Attention
@@ -269,6 +278,8 @@ struct GridBlock {
     lift_gamma: Buf,
     gate_loc_w: Buf,
     gate_glb_w: Buf,
+    beta_w: Buf,
+    shift_w: Buf,
     out_proj_w: Buf,
 
     // Channel Mixer (composable!)
@@ -342,6 +353,11 @@ impl GridBlock {
         } else {
             (Buf::zeros(1), Buf::zeros(1))
         };
+        let (beta_w, shift_w) = if attn_kind == AttnKind::MesKv {
+            (rng.normal_buf(n_heads * dim, 0.02), rng.normal_buf(n_heads * dim, 0.02))
+        } else {
+            (Buf::zeros(1), Buf::zeros(1))
+        };
         let (lift_w, lift_pos, lift_gamma) = if attn_kind == AttnKind::LiftingDsca {
             (Buf::zeros(n_heads * head_dim), Buf::zeros(n_heads * blk_sz), Buf::zeros(n_heads * head_dim))
         } else {
@@ -356,13 +372,13 @@ impl GridBlock {
         };
 
         Self {
-            dim, n_heads, head_dim, swa_window, blk_sz, attn_kind, spec,
+            dim, n_heads, head_dim, swa_window, blk_sz, attn_kind, swa_only: false, spec,
             norm1: Buf::from_slice(&vec![1.0; dim]),
             qkv_w: rng.normal_buf(3 * dim * dim, 0.02),
             q_norm: Buf::from_slice(&vec![1.0; head_dim]),
             k_norm: Buf::from_slice(&vec![1.0; head_dim]),
             v_res_alpha: Buf::from_slice(&vec![0.1; dim]),
-            lift_w, lift_pos, lift_gamma, gate_loc_w, gate_glb_w,
+            lift_w, lift_pos, lift_gamma, gate_loc_w, gate_glb_w, beta_w, shift_w,
             out_proj_w: rng.normal_buf(dim * dim, 0.02),
             norm2: Buf::from_slice(&vec![1.0; dim]),
             w1, w2, film_g0, film_b0, gate0, film_g1, film_b1, gate1,
@@ -376,6 +392,9 @@ impl GridBlock {
             + self.v_res_alpha.len() + self.out_proj_w.len() + self.norm2.len();
         if self.attn_kind != AttnKind::FullCausal {
             p += self.gate_loc_w.len() + self.gate_glb_w.len();
+        }
+        if self.attn_kind == AttnKind::MesKv {
+            p += self.beta_w.len() + self.shift_w.len();
         }
         if self.attn_kind == AttnKind::LiftingDsca {
             p += self.lift_w.len() + self.lift_pos.len() + self.lift_gamma.len();
@@ -402,7 +421,7 @@ impl GridBlock {
 
 struct GridGrads {
     norm1: Buf, qkv_w: Buf, q_norm: Buf, k_norm: Buf, v_res_alpha: Buf,
-    lift_w: Buf, lift_pos: Buf, lift_gamma: Buf, gate_loc_w: Buf, gate_glb_w: Buf, out_proj_w: Buf,
+    lift_w: Buf, lift_pos: Buf, lift_gamma: Buf, gate_loc_w: Buf, gate_glb_w: Buf, beta_w: Buf, shift_w: Buf, out_proj_w: Buf,
     norm2: Buf, w1: Buf, w2: Buf,
     film_g0: Buf, film_b0: Buf, gate0: Buf, film_g1: Buf, film_b1: Buf, gate1: Buf,
     router_w: Buf, moe_scale: Buf,
@@ -419,6 +438,7 @@ impl GridGrads {
             lift_w: Buf::zeros(b.lift_w.len()), lift_pos: Buf::zeros(b.lift_pos.len()),
             lift_gamma: Buf::zeros(b.lift_gamma.len()),
             gate_loc_w: Buf::zeros(b.gate_loc_w.len()), gate_glb_w: Buf::zeros(b.gate_glb_w.len()),
+            beta_w: Buf::zeros(b.beta_w.len()), shift_w: Buf::zeros(b.shift_w.len()),
             out_proj_w: Buf::zeros(b.out_proj_w.len()),
             norm2: Buf::zeros(b.norm2.len()), w1: Buf::zeros(b.w1.len()), w2: Buf::zeros(b.w2.len()),
             film_g0: Buf::zeros(b.film_g0.len()), film_b0: Buf::zeros(b.film_b0.len()), gate0: Buf::zeros(b.gate0.len()),
@@ -432,7 +452,7 @@ impl GridGrads {
     fn zero_fill(&mut self) {
         self.norm1.zero_fill(); self.qkv_w.zero_fill(); self.q_norm.zero_fill(); self.k_norm.zero_fill();
         self.v_res_alpha.zero_fill(); self.lift_w.zero_fill(); self.lift_pos.zero_fill(); self.lift_gamma.zero_fill();
-        self.gate_loc_w.zero_fill(); self.gate_glb_w.zero_fill(); self.out_proj_w.zero_fill();
+        self.gate_loc_w.zero_fill(); self.gate_glb_w.zero_fill(); self.beta_w.zero_fill(); self.shift_w.zero_fill(); self.out_proj_w.zero_fill();
         self.norm2.zero_fill(); self.w1.zero_fill(); self.w2.zero_fill();
         self.film_g0.zero_fill(); self.film_b0.zero_fill(); self.gate0.zero_fill();
         self.film_g1.zero_fill(); self.film_b1.zero_fill(); self.gate1.zero_fill();
@@ -444,7 +464,7 @@ impl GridGrads {
 
 struct GridOpt {
     norm1: Opt1D, qkv_w: Opt2D, q_norm: Opt1D, k_norm: Opt1D, v_res_alpha: Opt1D,
-    lift_w: Opt1D, lift_pos: Opt1D, lift_gamma: Opt1D, gate_loc_w: Opt1D, gate_glb_w: Opt1D, out_proj_w: Opt2D,
+    lift_w: Opt1D, lift_pos: Opt1D, lift_gamma: Opt1D, gate_loc_w: Opt1D, gate_glb_w: Opt1D, beta_w: Opt1D, shift_w: Opt1D, out_proj_w: Opt2D,
     norm2: Opt1D, w1: Opt2D, w2: Opt2D,
     film_g0: Opt1D, film_b0: Opt1D, gate0: Opt1D, film_g1: Opt1D, film_b1: Opt1D, gate1: Opt1D,
     router_w: Opt1D, moe_scale: Opt1D,
@@ -472,6 +492,7 @@ impl GridOpt {
             lift_w: Opt1D::new(b.lift_w.len()), lift_pos: Opt1D::new(b.lift_pos.len()),
             lift_gamma: Opt1D::new(b.lift_gamma.len()),
             gate_loc_w: Opt1D::new(b.gate_loc_w.len()), gate_glb_w: Opt1D::new(b.gate_glb_w.len()),
+            beta_w: Opt1D::new(b.beta_w.len()), shift_w: Opt1D::new(b.shift_w.len()),
             out_proj_w: Opt2D::new(d, d, use_normuon),
             norm2: Opt1D::new(b.norm2.len()),
             w1: Opt2D::new(w1_r, w1_c, use_w), w2: Opt2D::new(w2_r, w2_c, use_w),
@@ -492,6 +513,10 @@ impl GridOpt {
         if b.attn_kind != AttnKind::FullCausal {
             self.gate_loc_w.step(&mut b.gate_loc_w, &g.gate_loc_w, lr, wd, s, eff);
             self.gate_glb_w.step(&mut b.gate_glb_w, &g.gate_glb_w, lr, wd, s, eff);
+        }
+        if b.attn_kind == AttnKind::MesKv && !b.swa_only {
+            self.beta_w.step(&mut b.beta_w, &g.beta_w, lr, wd, s, eff);
+            self.shift_w.step(&mut b.shift_w, &g.shift_w, lr, wd, s, eff);
         }
         if b.attn_kind == AttnKind::LiftingDsca {
             self.lift_w.step(&mut b.lift_w, &g.lift_w, lr, 0.0, s, eff);
@@ -563,19 +588,28 @@ struct GridTape {
     v_eff: Buf,
     q_rot: Buf,
     k_rot: Buf,
+    q_nope: Option<(Buf, usize)>,
+    k_nope: Option<(Buf, usize)>,
     o_swa: Buf,
     lse_swa: Buf,
     kb: Option<Buf>,
     vb: Option<Buf>,
+    kv_bank_s: Option<Buf>,
+    kv_bank_pos: Option<Buf>,
+    kv_assign: Option<Buf>,
     pi_lift: Option<Buf>,
     o_lm: Option<Buf>,
     lse_lm: Option<Buf>,
     gloc: Option<Buf>,
     gglb: Option<Buf>,
+    mes_beta_logit: Option<Buf>,
+    mes_shift_logit: Option<Buf>,
+    mes_tape: Option<backend::MesKvTape>,
     attn_out: Buf,
     x1: Buf,
     h2: Buf,
     dense_u: Option<Buf>,
+    dense_reuse_map: Option<(Vec<i32>, Vec<i32>)>,
     looped: Option<LoopedBranchTape>,
     moe: Option<MoeBranchTape>,
     pkm: Option<PkmBranchTape>,
@@ -699,6 +733,16 @@ pub struct FfnGridTrainer {
     opt_engram: Option<EngramOpt>,
     opt_norm_f: Opt1D,
     pub step_count: usize,
+    pub grad_ckpt: bool,
+    pub local_blocks: bool,
+    pub stateful_kv: bool,
+    pub bank_cap: usize,
+    pub reset_lanes: Vec<i32>,
+    st_bk: Vec<Buf>,
+    st_bv: Vec<Buf>,
+    st_bs: Vec<Buf>,
+    st_bp: Vec<Buf>,
+    st_act: Vec<Buf>,
 }
 
 impl FfnGridTrainer {
@@ -763,6 +807,42 @@ impl FfnGridTrainer {
             g_emb, g_w_tail, g_p_tail, g_blocks, g_moe_bank, g_engram, g_norm_f,
             opt_emb, opt_w_tail, opt_p_tail, opt_blocks, opt_moe_bank, opt_engram, opt_norm_f,
             step_count: 0,
+            grad_ckpt: false,
+            local_blocks: false,
+            stateful_kv: false,
+            bank_cap: 0,
+            reset_lanes: Vec::new(),
+            st_bk: Vec::new(),
+            st_bv: Vec::new(),
+            st_bs: Vec::new(),
+            st_bp: Vec::new(),
+            st_act: Vec::new(),
+        }
+    }
+
+    pub fn enable_stateful_kv(&mut self, batch: usize, bank_cap: usize) {
+        let n_layers = self.blocks.len();
+        let nh = self.blocks[0].n_heads;
+        let hd = self.blocks[0].head_dim;
+        let bh = batch * nh;
+        let neg_inf_bp = f32::from_bits((-1000000i32) as u32);
+        self.stateful_kv = true;
+        self.bank_cap = bank_cap;
+        self.reset_lanes = vec![0; batch];
+        self.st_bk = (0..n_layers).map(|_| Buf::zeros(bh * bank_cap * hd)).collect();
+        self.st_bv = (0..n_layers).map(|_| Buf::zeros(bh * bank_cap * hd)).collect();
+        self.st_bs = (0..n_layers).map(|_| Buf::zeros(bh * bank_cap)).collect();
+        self.st_bp = (0..n_layers).map(|_| Buf::from_slice(&vec![neg_inf_bp; bh * bank_cap])).collect();
+        self.st_act = (0..n_layers).map(|_| Buf::zeros(bh)).collect();
+    }
+
+    pub fn set_reset_lanes(&mut self, lanes: &[i32]) {
+        self.reset_lanes = lanes.to_vec();
+    }
+
+    pub fn set_swa_prefix(&mut self, n_swa: usize) {
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            b.swa_only = i < n_swa;
         }
     }
 
@@ -788,6 +868,7 @@ impl FfnGridTrainer {
     fn forward_block(
         b: &mut GridBlock, moe_bank: Option<&MoeBank>, engram_raw: Option<&Buf>,
         x: &Buf, batch: usize, seq_len: usize, v_first: Option<&Buf>, update_bias: bool,
+        stateful_bank: Option<(&mut Buf, &mut Buf, &mut Buf, &mut Buf, &mut Buf, &[i32], usize)>,
     ) -> (Buf, GridTape, Buf) {
         let rows = batch * seq_len;
         let d = b.dim;
@@ -808,34 +889,88 @@ impl FfnGridTrainer {
 
         let mut q_rot = backend::rmsnorm(&q_raw, &b.q_norm, rows * b.n_heads, b.head_dim, 1e-6);
         let mut k_rot = backend::rmsnorm(&k_raw, &b.k_norm, rows * b.n_heads, b.head_dim, 1e-6);
+        let (q_nope_opt, k_nope_opt) = if b.attn_kind == AttnKind::KvMergeDsca {
+            let mut qn = Buf::uninit(q_rot.len());
+            qn.copy_range_from(0, &q_rot, 0, q_rot.len());
+            let mut kn = Buf::uninit(k_rot.len());
+            kn.copy_range_from(0, &k_rot, 0, k_rot.len());
+            (Some(qn), Some(kn))
+        } else {
+            (None, None)
+        };
+        let unb_chunk_sz = b.swa_window.clamp(32, 256);
+        let kvmerge_unb_pre = if b.attn_kind == AttnKind::KvMergeUnb && !b.swa_only {
+            if let Some((sbk, sbv, sbs, sbp, sact, rst, bcap)) = stateful_bank {
+                Some(backend::kvmerge_unb_stateful_fwd(
+                    &q_rot, &k_rot, &v_eff,
+                    sbk, sbv, sbs, sbp, sact, rst,
+                    batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, bcap, 0.80,
+                ))
+            } else {
+                Some(backend::kvmerge_unb_fwd(
+                    &q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 0.80,
+                ))
+            }
+        } else {
+            None
+        };
+        let mes_kv_pre = if b.attn_kind == AttnKind::MesKv && !b.swa_only {
+            let beta_logit = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
+            let shift_logit = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
+            let k_mes = backend::mes_key_shift_fwd(&k_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
+            let (mtape, o_mes, lse_mes) = backend::mes_kv_fwd(
+                &q_rot, &k_mes, &v_eff, &beta_logit,
+                batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
+            );
+            Some((beta_logit, shift_logit, mtape, o_mes, lse_mes))
+        } else {
+            None
+        };
         backend::rope_inplace_batched(&mut q_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
         backend::rope_inplace_batched(&mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
 
-        let (o_swa, lse_swa, kb, vb, pi_lift, o_lm, lse_lm, gloc, gglb, attn_out) = match b.attn_kind {
+        let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_tape, attn_out) = match b.attn_kind {
             AttnKind::FullCausal => {
                 let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, None);
                 let mut ao = Buf::uninit(o.len());
                 ao.copy_range_from(0, &o, 0, o.len());
-                (o, lse, None, None, None, None, None, None, None, ao)
+                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
             }
-            AttnKind::GatedDsca | AttnKind::LiftingDsca => {
+            AttnKind::GatedDsca | AttnKind::LiftingDsca | AttnKind::KvMergeDsca | AttnKind::KvMergeUnb | AttnKind::MesKv => {
                 let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, Some(b.swa_window));
-                let (kb, vb, pi, o_lm, lse_lm) = if b.attn_kind == AttnKind::LiftingDsca {
-                    let (kb, vb, pi, o, lse) = backend::lifting_landmark_attn_fwd(
-                        &q_rot, &k_rot, &v_eff, &b.lift_w, &b.lift_pos, &b.lift_gamma,
-                        batch, seq_len, b.n_heads, b.head_dim, b.blk_sz,
-                    );
-                    (kb, vb, Some(pi), o, lse)
+                if b.swa_only {
+                    let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
+                    let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
+                    (o_swa, lse_swa, None, None, None, None, None, None, None, None, Some(gloc), None, None, None, None, g_swa)
                 } else {
-                    let (kb, vb, o, lse) = backend::landmark_attn_fwd(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, b.blk_sz);
-                    (kb, vb, None, o, lse)
-                };
-                let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
-                let gglb = backend::linear(&h1, &b.gate_glb_w, rows, d, b.n_heads);
-                let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
-                let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
-                let attn_out = backend::axpy(&g_swa, &g_lm, 1.0);
-                (o_swa, lse_swa, Some(kb), Some(vb), pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), attn_out)
+                    let (kb, vb, kv_bs, kv_bp, kv_as, pi, o_lm, lse_lm, m_blog, m_slog, m_tape) = if let Some((blog, slog, mtape, o, lse)) = mes_kv_pre {
+                        (None, None, None, None, None, None, o, lse, Some(blog), Some(slog), Some(mtape))
+                    } else if let Some((asg, hact, hbp, o, lse)) = kvmerge_unb_pre {
+                        (Some(hact), Some(hbp), None, None, Some(asg), None, o, lse, None, None, None)
+                    } else if b.attn_kind == AttnKind::KvMergeDsca {
+                        let qn = q_nope_opt.as_ref().unwrap();
+                        let kn = k_nope_opt.as_ref().unwrap();
+                        let (bk, bv, bs, bp, asg, o, lse) = backend::kvmerge_attn_fwd(
+                            qn, kn, &v_eff, batch, seq_len, b.n_heads, b.head_dim, 64, 0.50,
+                        );
+                        (Some(bk), Some(bv), Some(bs), Some(bp), Some(asg), None, o, lse, None, None, None)
+                    } else if b.attn_kind == AttnKind::LiftingDsca {
+                        let (kb, vb, pi, o, lse) = backend::lifting_landmark_attn_fwd(
+                            &q_rot, &k_rot, &v_eff, &b.lift_w, &b.lift_pos, &b.lift_gamma,
+                            batch, seq_len, b.n_heads, b.head_dim, b.blk_sz,
+                        );
+                        (Some(kb), Some(vb), None, None, None, Some(pi), o, lse, None, None, None)
+                    } else {
+                        let (kb, vb, o, lse) = backend::landmark_attn_fwd(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, b.blk_sz);
+                        (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None)
+                    };
+                    let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
+                    let gglb = backend::linear(&h1, &b.gate_glb_w, rows, d, b.n_heads);
+                    let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
+                    let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
+                    let attn_out = backend::axpy(&g_swa, &g_lm, 1.0);
+                    (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_tape, attn_out)
+                }
             }
         };
 
@@ -846,25 +981,37 @@ impl FfnGridTrainer {
         let mut x2 = Buf::uninit(x1.len());
         x2.copy_range_from(0, &x1, 0, x1.len());
 
-        // Branch 1: Dense ReLU^2 (optional 2-bit STE quantization)
-        let dense_u = if b.spec.dense_w > 0 {
-            let u = if b.spec.dense_bit2 {
-                let w1q = backend::quant2_per_row(&b.w1, b.spec.dense_w, d);
-                backend::linear(&h2, &w1q, rows, d, b.spec.dense_w)
+        // Branch 1: Dense ReLU^2 (optional 2-bit STE quantization or causal non-adjacent FFN reuse)
+        let (dense_u, dense_reuse_map) = if b.spec.dense_w > 0 {
+            if b.spec.dense_reuse_tau > 0.0 {
+                let (active_idx, row_to_act) = backend::ffn_reuse_route(&h2, batch, seq_len, d, b.spec.dense_reuse_tau);
+                let n_act = active_idx.len();
+                let h2_act = backend::gather_rows(&h2, &active_idx, d);
+                let u_act = backend::linear(&h2_act, &b.w1, n_act, d, b.spec.dense_w);
+                let act_act = backend::relu2(&u_act);
+                let mlp_act = backend::linear(&act_act, &b.w2, n_act, b.spec.dense_w, d);
+                let mlp = backend::gather_rows(&mlp_act, &row_to_act, d);
+                x2 = backend::axpy(&x2, &mlp, 1.0);
+                (Some(u_act), Some((active_idx, row_to_act)))
             } else {
-                backend::linear(&h2, &b.w1, rows, d, b.spec.dense_w)
-            };
-            let act = backend::relu2(&u);
-            let mlp = if b.spec.dense_bit2 {
-                let w2q = backend::quant2_per_row(&b.w2, d, b.spec.dense_w);
-                backend::linear(&act, &w2q, rows, b.spec.dense_w, d)
-            } else {
-                backend::linear(&act, &b.w2, rows, b.spec.dense_w, d)
-            };
-            x2 = backend::axpy(&x2, &mlp, 1.0);
-            Some(u)
+                let u = if b.spec.dense_bit2 {
+                    let w1q = backend::quant2_per_row(&b.w1, b.spec.dense_w, d);
+                    backend::linear(&h2, &w1q, rows, d, b.spec.dense_w)
+                } else {
+                    backend::linear(&h2, &b.w1, rows, d, b.spec.dense_w)
+                };
+                let act = backend::relu2(&u);
+                let mlp = if b.spec.dense_bit2 {
+                    let w2q = backend::quant2_per_row(&b.w2, d, b.spec.dense_w);
+                    backend::linear(&act, &w2q, rows, b.spec.dense_w, d)
+                } else {
+                    backend::linear(&act, &b.w2, rows, b.spec.dense_w, d)
+                };
+                x2 = backend::axpy(&x2, &mlp, 1.0);
+                (Some(u), None)
+            }
         } else {
-            None
+            (None, None)
         };
 
         // Branch 2: Modulated Looped Narrow-FFN (x2 iterations)
@@ -999,8 +1146,10 @@ impl FfnGridTrainer {
         xc.copy_range_from(0, x, 0, x.len());
         let tape = GridTape {
             batch, seq_len, x: xc, h1, q_raw, k_raw, v_raw, v_eff, q_rot, k_rot,
-            o_swa, lse_swa, kb, vb, pi_lift, o_lm, lse_lm, gloc, gglb, attn_out, x1, h2,
-            dense_u, looped, moe, pkm, cliff_uv, engram_out,
+            q_nope: q_nope_opt.as_ref().map(backend::pack_bf16),
+            k_nope: None,
+            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_tape, attn_out, x1, h2,
+            dense_u, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
         };
         (x2, tape, v_raw_ret)
     }
@@ -1012,6 +1161,7 @@ impl FfnGridTrainer {
         g: &mut GridGrads, mut g_moe_bank: Option<&mut MoeBankGrads>,
         mut d_engram_raw: Option<&mut Buf>,
         v_first: Option<&Buf>, mut dv_first_acc: Option<&mut Buf>, dv_first_in: Option<&Buf>,
+        stateful_final_bank: Option<(&Buf, &Buf, &Buf, usize)>,
     ) -> Buf {
         let rows = tape.batch * tape.seq_len;
         let d = b.dim;
@@ -1024,21 +1174,35 @@ impl FfnGridTrainer {
         };
 
         if let Some(ref u) = tape.dense_u {
-            let act = backend::relu2(u);
-            let dact = if b.spec.dense_bit2 {
-                let w2q = backend::quant2_per_row(&b.w2, d, b.spec.dense_w);
-                backend::linear_backward(dx2, &act, &w2q, &mut g.w2, rows, b.spec.dense_w, d)
+            if let Some((ref active_idx, ref row_to_act)) = tape.dense_reuse_map {
+                let n_act = active_idx.len();
+                let mut d_mlp_act = Buf::zeros(n_act * d);
+                backend::scatter_add_rows(dx2, row_to_act, &mut d_mlp_act, d);
+                let act = backend::relu2(u);
+                let dact = backend::linear_backward(&d_mlp_act, &act, &b.w2, &mut g.w2, n_act, b.spec.dense_w, d);
+                let du = backend::relu2_backward(u, &dact);
+                let h2_act = backend::gather_rows(&tape.h2, active_idx, d);
+                let dh2_act = backend::linear_backward(&du, &h2_act, &b.w1, &mut g.w1, n_act, d, b.spec.dense_w);
+                let mut dh2_full = Buf::zeros(rows * d);
+                backend::scatter_rows(&dh2_act, active_idx, &mut dh2_full, d);
+                accum_dh2(dh2_full);
             } else {
-                backend::linear_backward(dx2, &act, &b.w2, &mut g.w2, rows, b.spec.dense_w, d)
-            };
-            let du = backend::relu2_backward(u, &dact);
-            let dh2_d = if b.spec.dense_bit2 {
-                let w1q = backend::quant2_per_row(&b.w1, b.spec.dense_w, d);
-                backend::linear_backward(&du, &tape.h2, &w1q, &mut g.w1, rows, d, b.spec.dense_w)
-            } else {
-                backend::linear_backward(&du, &tape.h2, &b.w1, &mut g.w1, rows, d, b.spec.dense_w)
-            };
-            accum_dh2(dh2_d);
+                let act = backend::relu2(u);
+                let dact = if b.spec.dense_bit2 {
+                    let w2q = backend::quant2_per_row(&b.w2, d, b.spec.dense_w);
+                    backend::linear_backward(dx2, &act, &w2q, &mut g.w2, rows, b.spec.dense_w, d)
+                } else {
+                    backend::linear_backward(dx2, &act, &b.w2, &mut g.w2, rows, b.spec.dense_w, d)
+                };
+                let du = backend::relu2_backward(u, &dact);
+                let dh2_d = if b.spec.dense_bit2 {
+                    let w1q = backend::quant2_per_row(&b.w1, b.spec.dense_w, d);
+                    backend::linear_backward(&du, &tape.h2, &w1q, &mut g.w1, rows, d, b.spec.dense_w)
+                } else {
+                    backend::linear_backward(&du, &tape.h2, &b.w1, &mut g.w1, rows, d, b.spec.dense_w)
+                };
+                accum_dh2(dh2_d);
+            }
         }
 
         if let Some(ref lp) = tape.looped {
@@ -1141,25 +1305,106 @@ impl FfnGridTrainer {
                 );
                 (dq, dk, dv, None)
             }
-            AttnKind::GatedDsca | AttnKind::LiftingDsca => {
+            AttnKind::GatedDsca | AttnKind::LiftingDsca | AttnKind::KvMergeDsca | AttnKind::KvMergeUnb | AttnKind::MesKv => {
+                if b.swa_only {
+                    let gloc = tape.gloc.as_ref().unwrap();
+                    let (do_swa, dgloc) = backend::head_gate_bwd(&tape.o_swa, gloc, &d_attn_out, rows, b.n_heads, b.head_dim);
+                    let dh1_loc = backend::linear_backward(&dgloc, &tape.h1, &b.gate_loc_w, &mut g.gate_loc_w, rows, d, b.n_heads);
+                    let (mut dq_swa, mut dk_swa, dv_swa) = backend::online_sdpa_backward_batched(
+                        &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
+                        tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
+                    );
+                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    (dq_swa, dk_swa, dv_swa, Some(dh1_loc))
+                } else {
                 let gloc = tape.gloc.as_ref().unwrap();
                 let gglb = tape.gglb.as_ref().unwrap();
                 let o_lm = tape.o_lm.as_ref().unwrap();
                 let lse_lm = tape.lse_lm.as_ref().unwrap();
-                let kb = tape.kb.as_ref().unwrap();
-                let vb = tape.vb.as_ref().unwrap();
 
                 let (do_swa, dgloc) = backend::head_gate_bwd(&tape.o_swa, gloc, &d_attn_out, rows, b.n_heads, b.head_dim);
                 let (do_lm, dgglb) = backend::head_gate_bwd(o_lm, gglb, &d_attn_out, rows, b.n_heads, b.head_dim);
                 let dh1_loc = backend::linear_backward(&dgloc, &tape.h1, &b.gate_loc_w, &mut g.gate_loc_w, rows, d, b.n_heads);
                 let dh1_glb = backend::linear_backward(&dgglb, &tape.h1, &b.gate_glb_w, &mut g.gate_glb_w, rows, d, b.n_heads);
-                let dh1_g = backend::axpy(&dh1_loc, &dh1_glb, 1.0);
+                let mut dh1_g = backend::axpy(&dh1_loc, &dh1_glb, 1.0);
 
-                let (dq_swa, mut dk_swa, mut dv_swa) = backend::online_sdpa_backward_batched(
+                let (mut dq_swa, mut dk_swa, mut dv_swa) = backend::online_sdpa_backward_batched(
                     &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
                     tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
                 );
-                let dq_lm = if b.attn_kind == AttnKind::LiftingDsca {
+                let unb_chunk_sz = b.swa_window.clamp(32, 256);
+                let dq_lm = if b.attn_kind == AttnKind::MesKv {
+                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    let mut qn = Buf::uninit(tape.q_rot.len());
+                    qn.copy_range_from(0, &tape.q_rot, 0, tape.q_rot.len());
+                    let mut kn = Buf::uninit(tape.k_rot.len());
+                    kn.copy_range_from(0, &tape.k_rot, 0, tape.k_rot.len());
+                    backend::rope_backward_inplace_batched(&mut qn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut kn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    let s_logit = tape.mes_shift_logit.as_ref().unwrap();
+                    let k_mes = backend::mes_key_shift_fwd(&kn, s_logit, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
+                    let mut dk_mes = Buf::zeros(kn.len());
+                    let (dq_mes, dbeta_logit) = backend::mes_kv_bwd(
+                        &qn, &k_mes, &tape.v_eff,
+                        tape.mes_beta_logit.as_ref().unwrap(),
+                        tape.mes_tape.as_ref().unwrap(),
+                        o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
+                        tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                    );
+                    let dshift_logit = backend::mes_key_shift_bwd(
+                        &kn, s_logit, &dk_mes, &mut dk_swa,
+                        tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                    );
+                    let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
+                    let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
+                    dh1_g = backend::axpy(&dh1_g, &dh1_beta, 1.0);
+                    dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
+                    dq_mes
+                } else if b.attn_kind == AttnKind::KvMergeUnb {
+                    let kb = tape.kb.as_ref().unwrap();
+                    let vb = tape.vb.as_ref().unwrap();
+                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    let mut qn = Buf::uninit(tape.q_rot.len());
+                    qn.copy_range_from(0, &tape.q_rot, 0, tape.q_rot.len());
+                    let mut kn = Buf::uninit(tape.k_rot.len());
+                    kn.copy_range_from(0, &tape.k_rot, 0, tape.k_rot.len());
+                    backend::rope_backward_inplace_batched(&mut qn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut kn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    if let Some((fbk, fbv, fbs, bcap)) = stateful_final_bank {
+                        backend::kvmerge_unb_stateful_bwd(
+                            &qn, &kn, &tape.v_eff,
+                            fbk, fbv, fbs,
+                            tape.kv_assign.as_ref().unwrap(), kb, vb,
+                            o_lm, &do_lm, lse_lm, &mut dk_swa, &mut dv_swa,
+                            tape.batch, tape.seq_len, b.n_heads, b.head_dim, unb_chunk_sz, bcap,
+                        )
+                    } else {
+                        backend::kvmerge_unb_bwd(
+                            &qn, &kn, &tape.v_eff,
+                            tape.kv_assign.as_ref().unwrap(), kb, vb,
+                            o_lm, &do_lm, lse_lm, &mut dk_swa, &mut dv_swa,
+                            tape.batch, tape.seq_len, b.n_heads, b.head_dim, unb_chunk_sz,
+                        )
+                    }
+                } else if b.attn_kind == AttnKind::KvMergeDsca {
+                    let kb = tape.kb.as_ref().unwrap();
+                    let vb = tape.vb.as_ref().unwrap();
+                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    let qn = backend::unpack_bf16(tape.q_nope.as_ref().unwrap());
+                    backend::kvmerge_attn_bwd(
+                        &qn, kb, vb,
+                        tape.kv_bank_s.as_ref().unwrap(), tape.kv_bank_pos.as_ref().unwrap(),
+                        tape.kv_assign.as_ref().unwrap(),
+                        o_lm, &do_lm, lse_lm, &mut dk_swa, &mut dv_swa,
+                        tape.batch, tape.seq_len, b.n_heads, b.head_dim, 64,
+                    )
+                } else if b.attn_kind == AttnKind::LiftingDsca {
+                    let kb = tape.kb.as_ref().unwrap();
+                    let vb = tape.vb.as_ref().unwrap();
                     backend::lifting_landmark_attn_bwd(
                         &tape.q_rot, &tape.k_rot, &tape.v_eff, kb, vb, tape.pi_lift.as_ref().unwrap(),
                         &b.lift_w, &b.lift_gamma, o_lm, &do_lm, lse_lm,
@@ -1167,6 +1412,8 @@ impl FfnGridTrainer {
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim, b.blk_sz,
                     )
                 } else {
+                    let kb = tape.kb.as_ref().unwrap();
+                    let vb = tape.vb.as_ref().unwrap();
                     backend::landmark_attn_bwd(
                         &tape.q_rot, kb, vb, o_lm, &do_lm, lse_lm,
                         &mut dk_swa, &mut dv_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, b.blk_sz,
@@ -1174,11 +1421,14 @@ impl FfnGridTrainer {
                 };
                 let dq = backend::axpy(&dq_swa, &dq_lm, 1.0);
                 (dq, dk_swa, dv_swa, Some(dh1_g))
+                }
             }
         };
 
-        backend::rope_backward_inplace_batched(&mut dq_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-        backend::rope_backward_inplace_batched(&mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+        if !b.swa_only && b.attn_kind != AttnKind::KvMergeDsca && b.attn_kind != AttnKind::KvMergeUnb && b.attn_kind != AttnKind::MesKv {
+            backend::rope_backward_inplace_batched(&mut dq_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+            backend::rope_backward_inplace_batched(&mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+        }
 
         let dq_raw = backend::rmsnorm_backward(&tape.q_raw, &b.q_norm, &dq_rot, &mut g.q_norm, rows * b.n_heads, b.head_dim, 1e-6);
         let dk_raw = backend::rmsnorm_backward(&tape.k_raw, &b.k_norm, &dk_rot, &mut g.k_norm, rows * b.n_heads, b.head_dim, 1e-6);
@@ -1250,13 +1500,110 @@ impl FfnGridTrainer {
             (None, None)
         };
 
-        let mut tapes = Vec::with_capacity(self.blocks.len());
+        if self.local_blocks && vh == 0 && !self.stateful_kv && self.blocks.len() >= 4 {
+            let n_l = self.blocks.len();
+            let segments: Vec<(usize, usize)> = if n_l >= 6 {
+                // 3-way Staggered Block-Local (max ceil(L/3) layers in VRAM; for L=24: [0..8, 8..16, 16..24] / [0..4, 4..12, 12..20, 20..24])
+                if self.step_count % 2 == 0 {
+                    let c1 = n_l / 3;
+                    let c2 = (2 * n_l) / 3;
+                    vec![(0, c1), (c1, c2), (c2, n_l)]
+                } else {
+                    let s1 = (n_l / 6).max(1);
+                    let s2 = n_l / 2;
+                    let s3 = (n_l - s1).max(s2 + 1);
+                    vec![(0, s1), (s1, s2), (s2, s3), (s3, n_l)]
+                }
+            } else if self.step_count % 2 == 0 {
+                let mid = n_l / 2;
+                vec![(0, mid), (mid, n_l)]
+            } else {
+                let q1 = (n_l / 4).max(1);
+                let q3 = (n_l - q1).max(q1 + 1);
+                vec![(0, q1), (q1, q3), (q3, n_l)]
+            };
+            let mut v_first: Option<Buf> = None;
+            let mut final_loss = 0.0f32;
+            for (seg_start, seg_end) in segments {
+                let mut seg_tapes: Vec<GridTape> = Vec::with_capacity(seg_end - seg_start);
+                for idx in seg_start..seg_end {
+                    let (nx, tape, vr) = Self::forward_block(
+                        &mut self.blocks[idx], self.moe_bank.as_ref(), engram_raw.as_ref(),
+                        &x, batch, seq_len, if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                    );
+                    x = nx;
+                    seg_tapes.push(tape);
+                    if idx == 0 { v_first = Some(vr); }
+                }
+                let h_seg = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
+                let dh_seg = if seg_end < n_l {
+                    let (_aux_l, dh) = backend::lm_head_cross_entropy_backward_weighted(
+                        &h_seg, &self.tok_emb, targets, &mut self.g_emb, rows, d, v, 0.0, 0.5,
+                    );
+                    dh
+                } else {
+                    let (l, dh) = backend::lm_head_cross_entropy_backward_accum(
+                        &h_seg, &self.tok_emb, targets, &mut self.g_emb, rows, d, v, loss_scale,
+                    );
+                    final_loss = l;
+                    dh
+                };
+                let mut dx = backend::rmsnorm_backward(&x, &self.norm_f, &dh_seg, &mut self.g_norm_f, rows, d, 1e-6);
+                let mut dv_first_acc = if seg_start == 0 && v_first.is_some() { Some(Buf::zeros(rows * d)) } else { None };
+                for i in (seg_start..seg_end).rev() {
+                    let tape_ref = &seg_tapes[i - seg_start];
+                    dx = if i > 0 {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), None,
+                            v_first.as_ref(), dv_first_acc.as_mut(), None, None,
+                        )
+                    } else {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), None,
+                            None, None, dv_first_acc.as_ref(), None,
+                        )
+                    };
+                }
+                if seg_start == 0 {
+                    backend::embed_backward(&dx, tokens, &mut self.g_emb, d);
+                }
+                drop(seg_tapes);
+            }
+            return final_loss;
+        }
+
+        let mut tapes: Vec<Option<GridTape>> = Vec::with_capacity(self.blocks.len());
+        let mut ckpt_xs: Vec<Buf> = if self.grad_ckpt { Vec::with_capacity(self.blocks.len()) } else { Vec::new() };
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len, if idx > 0 { v_first.as_ref() } else { None }, true);
+            if self.grad_ckpt {
+                let mut x_save = Buf::uninit(x.len());
+                x_save.copy_range_from(0, &x, 0, x.len());
+                ckpt_xs.push(x_save);
+            }
+            let st_arg = if self.stateful_kv {
+                Some((
+                    &mut self.st_bk[idx],
+                    &mut self.st_bv[idx],
+                    &mut self.st_bs[idx],
+                    &mut self.st_bp[idx],
+                    &mut self.st_act[idx],
+                    self.reset_lanes.as_slice(),
+                    self.bank_cap,
+                ))
+            } else {
+                None
+            };
+            let (nx, tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len, if idx > 0 { v_first.as_ref() } else { None }, true, st_arg);
             x = nx;
-            tapes.push(tape);
+            if self.grad_ckpt {
+                tapes.push(None);
+            } else {
+                tapes.push(Some(tape));
+            }
             if idx == 0 { v_first = Some(vr); }
         }
         let h_f = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
@@ -1298,17 +1645,36 @@ impl FfnGridTrainer {
         let mut dv_first_acc = if v_first.is_some() { Some(Buf::zeros(rows * d)) } else { None };
         let mut d_engram_acc = self.engram.as_ref().map(|eg| Buf::zeros(rows * eg.tables.len() * eg.head_dim));
         for i in (0..self.blocks.len()).rev() {
+            let st_fin = if self.stateful_kv {
+                Some((&self.st_bk[i], &self.st_bv[i], &self.st_bs[i], self.bank_cap))
+            } else {
+                None
+            };
+            let recomputed_tape = if self.grad_ckpt {
+                let (_nx, t_re, _vr) = Self::forward_block(
+                    &mut self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(),
+                    &ckpt_xs[i], batch, seq_len, if i > 0 { v_first.as_ref() } else { None }, false, None,
+                );
+                Some(t_re)
+            } else {
+                None
+            };
+            let tape_ref = if let Some(ref tr) = recomputed_tape {
+                tr
+            } else {
+                tapes[i].as_ref().unwrap()
+            };
             dx = if i > 0 {
                 Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
+                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
                     &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    v_first.as_ref(), dv_first_acc.as_mut(), None,
+                    v_first.as_ref(), dv_first_acc.as_mut(), None, st_fin,
                 )
             } else {
                 Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
+                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
                     &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    None, None, dv_first_acc.as_ref(),
+                    None, None, dv_first_acc.as_ref(), st_fin,
                 )
             };
         }
@@ -1349,6 +1715,7 @@ impl FfnGridTrainer {
             refs.push(&g.norm1); refs.push(&g.qkv_w); refs.push(&g.q_norm); refs.push(&g.k_norm);
             refs.push(&g.v_res_alpha); refs.push(&g.out_proj_w); refs.push(&g.norm2);
             if b.attn_kind != AttnKind::FullCausal { refs.push(&g.gate_loc_w); refs.push(&g.gate_glb_w); }
+            if b.attn_kind == AttnKind::MesKv && !b.swa_only { refs.push(&g.beta_w); refs.push(&g.shift_w); }
             if b.attn_kind == AttnKind::LiftingDsca { refs.push(&g.lift_w); refs.push(&g.lift_pos); refs.push(&g.lift_gamma); }
             if b.spec.dense_w > 0 || b.spec.looped_w > 0 || b.spec.clifford_w > 0 { refs.push(&g.w1); refs.push(&g.w2); }
             if b.spec.looped_w > 0 {
@@ -1417,7 +1784,7 @@ impl FfnGridTrainer {
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false);
+            let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
             x = nx;
             if idx == 0 { v_first = Some(vr); }
         }
@@ -1449,6 +1816,115 @@ impl FfnGridTrainer {
             }
             total_loss
         }
+    }
+
+    /// Evaluate exact-match accuracy and cross-entropy loss at specific `query_positions`.
+    /// Works seamlessly at any evaluation sequence length (e.g., 4x length extrapolation).
+    pub fn eval_positions_acc(&mut self, tokens: &[usize], targets: &[usize], query_positions: &[usize]) -> (f32, usize, usize) {
+        let l = tokens.len();
+        let d = self.cfg.dim;
+        let v = self.cfg.vocab_size;
+        let mut x = backend::embed_lookup(&self.tok_emb, tokens, d);
+        let engram_raw = self.engram.as_ref().map(|eg| {
+            let ids = hash_engram_ids(tokens, 1, l, eg.n_slots, eg.is_v2);
+            gather_engram_raw(eg, &ids, l)
+        });
+        let mut v_first: Option<Buf> = None;
+        let moe_ref = self.moe_bank.as_ref();
+        for (idx, b) in self.blocks.iter_mut().enumerate() {
+            let (nx, _tape, vr) = Self::forward_block(
+                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+            );
+            x = nx;
+            if idx == 0 { v_first = Some(vr); }
+        }
+        let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
+        let q_i32: Vec<i32> = query_positions.iter().map(|&p| p as i32).collect();
+        let h_q = backend::gather_rows(&h_f, &q_i32, d);
+        let logits_q = backend::linear(&h_q, &self.tok_emb, query_positions.len(), d, v);
+        let l_host = logits_q.to_vec();
+        let mut ce_sum = 0.0f64;
+        let mut correct = 0usize;
+        for (qi, &pos) in query_positions.iter().enumerate() {
+            let row = &l_host[qi * v..(qi + 1) * v];
+            let tgt = targets[pos];
+            let mut max_v = f32::NEG_INFINITY;
+            let mut argmax = 0usize;
+            for (i, &val) in row.iter().enumerate() {
+                if val > max_v { max_v = val; argmax = i; }
+            }
+            if argmax == tgt { correct += 1; }
+            let sum_exp: f64 = row.iter().map(|&val| ((val - max_v) as f64).exp()).sum();
+            let log_p = (row[tgt] - max_v) as f64 - sum_exp.ln();
+            ce_sum -= log_p;
+        }
+        let n = query_positions.len().max(1);
+        ((ce_sum / n as f64) as f32, correct, query_positions.len())
+    }
+
+    /// Forward + backward computing Cross-Entropy loss ONLY at `query_positions` (indices in `0..batch*seq_len`).
+    /// Eliminates random noise token gradient dilution on synthetic recall/state-tracking benchmarks.
+    pub fn forward_backward_masked(
+        &mut self,
+        tokens: &[usize],
+        targets: &[usize],
+        query_positions: &[usize],
+        batch: usize,
+        seq_len: usize,
+    ) -> f32 {
+        let rows = batch * seq_len;
+        let d = self.cfg.dim;
+        let v = self.cfg.vocab_size;
+        let mut x = backend::embed_lookup(&self.tok_emb, tokens, d);
+        let engram_raw = self.engram.as_ref().map(|eg| {
+            let ids = hash_engram_ids(tokens, batch, seq_len, eg.n_slots, eg.is_v2);
+            gather_engram_raw(eg, &ids, rows)
+        });
+        let mut tapes = Vec::with_capacity(self.blocks.len());
+        let mut v_first: Option<Buf> = None;
+        let moe_ref = self.moe_bank.as_ref();
+        for (idx, b) in self.blocks.iter_mut().enumerate() {
+            let (nx, tape, vr) = Self::forward_block(
+                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                if idx > 0 { v_first.as_ref() } else { None }, true, None,
+            );
+            x = nx;
+            tapes.push(tape);
+            if idx == 0 { v_first = Some(vr); }
+        }
+        let h_f = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
+
+        let q_pos_i32: Vec<i32> = query_positions.iter().map(|&p| p as i32).collect();
+        let q_tgts: Vec<usize> = query_positions.iter().map(|&p| targets[p]).collect();
+        let n_q = query_positions.len();
+        let h_q = backend::gather_rows(&h_f, &q_pos_i32, d);
+        let (loss, dh_q) = backend::lm_head_cross_entropy_backward_accum(
+            &h_q, &self.tok_emb, &q_tgts, &mut self.g_emb, n_q, d, v, 1.0,
+        );
+        let mut dh_f = Buf::zeros(rows * d);
+        backend::scatter_rows(&dh_q, &q_pos_i32, &mut dh_f, d);
+
+        let mut dx = backend::rmsnorm_backward(&x, &self.norm_f, &dh_f, &mut self.g_norm_f, rows, d, 1e-6);
+        let mut dv_first_acc = if v_first.is_some() { Some(Buf::zeros(rows * d)) } else { None };
+        let mut d_engram_acc = self.engram.as_ref().map(|eg| Buf::zeros(rows * eg.tables.len() * eg.head_dim));
+        for i in (0..self.blocks.len()).rev() {
+            dx = if i > 0 {
+                Self::backward_block(
+                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
+                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                    v_first.as_ref(), dv_first_acc.as_mut(), None, None,
+                )
+            } else {
+                Self::backward_block(
+                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
+                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                    None, None, dv_first_acc.as_ref(), None,
+                )
+            };
+        }
+        backend::embed_backward(&dx, tokens, &mut self.g_emb, d);
+        loss
     }
 
     pub fn sample_next_token(&mut self, tokens: &[usize], temp: f32, top_k: usize, rng: &mut Rng) -> usize {
@@ -1485,7 +1961,7 @@ impl FfnGridTrainer {
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false);
+            let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
             x = nx;
             if idx == 0 { v_first = Some(vr); }
         }
@@ -1572,6 +2048,12 @@ impl FfnGridTrainer {
             o.router_w.push_refs(&mut r); o.moe_scale.push_refs(&mut r);
             o.k1_w.push_refs(&mut r); o.k2_w.push_refs(&mut r); o.u_w.push_refs(&mut r); o.val_bank.push_refs(&mut r);
             o.engram_proj.push_refs(&mut r); o.engram_gate.push_refs(&mut r);
+            if b.attn_kind == AttnKind::MesKv {
+                r.push(&b.beta_w);
+                o.beta_w.push_refs(&mut r);
+                r.push(&b.shift_w);
+                o.shift_w.push_refs(&mut r);
+            }
         }
         r
     }
@@ -1592,6 +2074,7 @@ impl FfnGridTrainer {
             }
         }
         for (b, o) in self.blocks.iter_mut().zip(self.opt_blocks.iter_mut()) {
+            let is_mes = b.attn_kind == AttnKind::MesKv;
             r.push(&mut b.norm1); r.push(&mut b.qkv_w); r.push(&mut b.q_norm); r.push(&mut b.k_norm);
             r.push(&mut b.v_res_alpha); r.push(&mut b.lift_w); r.push(&mut b.lift_pos); r.push(&mut b.lift_gamma);
             r.push(&mut b.gate_loc_w); r.push(&mut b.gate_glb_w); r.push(&mut b.out_proj_w);
@@ -1611,7 +2094,610 @@ impl FfnGridTrainer {
             o.router_w.push_mut(&mut r); o.moe_scale.push_mut(&mut r);
             o.k1_w.push_mut(&mut r); o.k2_w.push_mut(&mut r); o.u_w.push_mut(&mut r); o.val_bank.push_mut(&mut r);
             o.engram_proj.push_mut(&mut r); o.engram_gate.push_mut(&mut r);
+            if is_mes {
+                r.push(&mut b.beta_w);
+                o.beta_w.push_mut(&mut r);
+                r.push(&mut b.shift_w);
+                o.shift_w.push_mut(&mut r);
+            }
         }
         r
+    }
+
+    pub fn probe_unbounded_kvmerge(&mut self, tokens: &[usize]) {
+        let l = tokens.len();
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+        let mut x = if vh == 0 {
+            backend::embed_lookup(&self.tok_emb, tokens, d)
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let mut out = Buf::zeros(l * d);
+            let mut hp = Vec::new(); let mut hi = Vec::new();
+            let mut tp = Vec::new(); let mut ti = Vec::new();
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let r = self.tok_to_rank[tok];
+                if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+            }
+            if !hi.is_empty() {
+                let he = backend::gather_rows(&self.tok_emb, &hi, d);
+                backend::scatter_rows(&he, &hp, &mut out, d);
+            }
+            if !ti.is_empty() {
+                let te = backend::gather_rows(&self.w_tail, &ti, rt);
+                let tproj = backend::linear(&te, &self.p_tail, ti.len(), rt, d);
+                backend::scatter_rows(&tproj, &tp, &mut out, d);
+            }
+            out
+        };
+        let engram_raw = self.engram.as_ref().map(|eg| {
+            let ids = hash_engram_ids(tokens, 1, l, eg.n_slots, eg.is_v2);
+            gather_engram_raw(eg, &ids, l)
+        });
+        let mut v_first: Option<Buf> = None;
+        let moe_ref = self.moe_bank.as_ref();
+
+        let taus: [f32; 8] = [0.40, 0.50, 0.60, 0.70, 0.80, 0.85, 0.90, 0.95];
+        let n_layers = self.blocks.len();
+        let n_heads = self.blocks[0].n_heads;
+        let hd = self.blocks[0].head_dim;
+
+        let mut sum_nodes = vec![0.0f64; taus.len()];
+        let mut min_nodes = vec![l; taus.len()];
+        let mut max_nodes = vec![0usize; taus.len()];
+        let mut sum_merges = vec![0u64; taus.len()];
+        let mut sum_nonadj = vec![0u64; taus.len()];
+        let mut sum_far32 = vec![0u64; taus.len()];
+        let mut layer_nodes_70 = vec![0.0f64; n_layers];
+        let mut layer_nodes_80 = vec![0.0f64; n_layers];
+        let mut layer_x_nodes_70 = vec![0usize; n_layers];
+        let mut layer_x_nodes_80 = vec![0usize; n_layers];
+
+        let run_merge = |vecs: &[f32], stride: usize, off: usize, dim_v: usize, tau: f32| -> (usize, u64, u64, u64) {
+            let mut sums: Vec<Vec<f32>> = Vec::with_capacity(256);
+            let mut inv_norms: Vec<f32> = Vec::with_capacity(256);
+            let mut last_t: Vec<usize> = Vec::with_capacity(256);
+            let mut merges = 0u64;
+            let mut nonadj = 0u64;
+            let mut far32 = 0u64;
+            for t in 0..l {
+                let base = t * stride + off;
+                let v = &vecs[base..base + dim_v];
+                let mut sq = 0.0f32;
+                for &val in v { sq += val * val; }
+                let inv_n = 1.0f32 / (sq + 1e-12f32).sqrt();
+                let mut best_m = 0usize;
+                let mut best_sim = -2.0f32;
+                for (m, svec) in sums.iter().enumerate() {
+                    let mut dot = 0.0f32;
+                    for i in 0..dim_v { dot += v[i] * svec[i]; }
+                    let sc = dot * inv_n * inv_norms[m];
+                    if sc > best_sim { best_sim = sc; best_m = m; }
+                }
+                if sums.is_empty() || best_sim < tau {
+                    sums.push(v.to_vec());
+                    inv_norms.push(inv_n);
+                    last_t.push(t);
+                } else {
+                    let svec = &mut sums[best_m];
+                    let mut nsq = 0.0f32;
+                    for i in 0..dim_v {
+                        svec[i] += v[i];
+                        nsq += svec[i] * svec[i];
+                    }
+                    inv_norms[best_m] = 1.0f32 / (nsq + 1e-12f32).sqrt();
+                    let dist = t - last_t[best_m];
+                    merges += 1;
+                    if dist > 1 { nonadj += 1; }
+                    if dist >= 32 { far32 += 1; }
+                    last_t[best_m] = t;
+                }
+            }
+            (sums.len(), merges, nonadj, far32)
+        };
+
+        for (idx, b) in self.blocks.iter_mut().enumerate() {
+            let (nx, tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
+            let k_nope = backend::rmsnorm(&tape.k_raw, &b.k_norm, l * n_heads, hd, 1e-6);
+            let k_vec = k_nope.to_vec();
+            let x_vec = nx.to_vec();
+
+            layer_x_nodes_70[idx] = run_merge(&x_vec, d, 0, d, 0.70).0;
+            layer_x_nodes_80[idx] = run_merge(&x_vec, d, 0, d, 0.80).0;
+
+            for h in 0..n_heads {
+                for (ti, &tau) in taus.iter().enumerate() {
+                    let (nodes, merges, nonadj, far32) = run_merge(&k_vec, d, h * hd, hd, tau);
+                    sum_nodes[ti] += nodes as f64;
+                    if nodes < min_nodes[ti] { min_nodes[ti] = nodes; }
+                    if nodes > max_nodes[ti] { max_nodes[ti] = nodes; }
+                    sum_merges[ti] += merges;
+                    sum_nonadj[ti] += nonadj;
+                    sum_far32[ti] += far32;
+                    if (tau - 0.70).abs() < 1e-3 { layer_nodes_70[idx] += nodes as f64; }
+                    if (tau - 0.80).abs() < 1e-3 { layer_nodes_80[idx] += nodes as f64; }
+                }
+            }
+            x = nx;
+            if idx == 0 { v_first = Some(vr); }
+        }
+
+        let total_heads = (n_layers * n_heads) as f64;
+        println!("=== Unbounded Causal Non-Adjacent Key Merge Probe (seq={}, L={}, H={}, D={}) ===", l, n_layers, n_heads, hd);
+        println!("{:>5} | {:>10} | {:>8} | {:>11} | {:>9} | {:>9}", "tau", "avg_nodes", "merged%", "min..max", "nonadj%", "dist>=32%");
+        for (ti, &tau) in taus.iter().enumerate() {
+            let avg_n = sum_nodes[ti] / total_heads;
+            let merged_pct = 100.0 * (1.0 - avg_n / (l as f64));
+            let nonadj_pct = if sum_merges[ti] > 0 { 100.0 * (sum_nonadj[ti] as f64) / (sum_merges[ti] as f64) } else { 0.0 };
+            let far_pct = if sum_merges[ti] > 0 { 100.0 * (sum_far32[ti] as f64) / (sum_merges[ti] as f64) } else { 0.0 };
+            println!("{:5.2} | {:10.1} | {:7.1}% | {:4}..{:4} | {:8.1}% | {:8.1}%",
+                tau, avg_n, merged_pct, min_nodes[ti], max_nodes[ti], nonadj_pct, far_pct);
+        }
+        println!("\n=== Per-Layer Breakdown (avg Key nodes vs Hidden-State x nodes, out of {}) ===", l);
+        println!("{:>5} | {:>15} | {:>15} | {:>13} | {:>13}", "layer", "Key@0.70", "Key@0.80", "Hidden@0.70", "Hidden@0.80");
+        for idx in 0..n_layers {
+            println!("{:5} | {:7.1} ({:4.1}%) | {:7.1} ({:4.1}%) | {:5} ({:4.1}%) | {:5} ({:4.1}%)",
+                idx,
+                layer_nodes_70[idx] / (n_heads as f64), 100.0 * (1.0 - layer_nodes_70[idx] / (n_heads as f64 * l as f64)),
+                layer_nodes_80[idx] / (n_heads as f64), 100.0 * (1.0 - layer_nodes_80[idx] / (n_heads as f64 * l as f64)),
+                layer_x_nodes_70[idx], 100.0 * (1.0 - layer_x_nodes_70[idx] as f64 / l as f64),
+                layer_x_nodes_80[idx], 100.0 * (1.0 - layer_x_nodes_80[idx] as f64 / l as f64),
+            );
+        }
+    }
+
+    /// Zero-shot inference evaluation of Unbounded Causal Non-Adjacent KV Merging on a trained model.
+    /// mode: 0 = exact full causal, 1 = SWA-only (window W), 2 = SWA-W + Unbounded Post-RoPE KV Merge,
+    ///       3 = SWA-W + Unbounded Pre-RoPE-sim KV Merge (merges k_rot & v).
+    pub fn eval_unbounded_kvmerge_loss(&mut self, tokens: &[usize], targets: &[usize], mode: usize, window: usize, tau: f32) -> (f32, f64) {
+        let l = tokens.len();
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+        let mut x = if vh == 0 {
+            backend::embed_lookup(&self.tok_emb, tokens, d)
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let mut out = Buf::zeros(l * d);
+            let mut hp = Vec::new(); let mut hi = Vec::new();
+            let mut tp = Vec::new(); let mut ti = Vec::new();
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let r = self.tok_to_rank[tok];
+                if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+            }
+            if !hi.is_empty() {
+                let he = backend::gather_rows(&self.tok_emb, &hi, d);
+                backend::scatter_rows(&he, &hp, &mut out, d);
+            }
+            if !ti.is_empty() {
+                let te = backend::gather_rows(&self.w_tail, &ti, rt);
+                let tproj = backend::linear(&te, &self.p_tail, ti.len(), rt, d);
+                backend::scatter_rows(&tproj, &tp, &mut out, d);
+            }
+            out
+        };
+        let mut v_first: Option<Buf> = None;
+        let n_layers = self.blocks.len();
+        let n_heads = self.blocks[0].n_heads;
+        let hd = self.blocks[0].head_dim;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut total_kept_nodes = 0.0f64;
+
+        for idx in 0..n_layers {
+            let b = &self.blocks[idx];
+            let h1 = backend::rmsnorm(&x, &b.norm1, l, d, 1e-6);
+            let qkv = backend::linear(&h1, &b.qkv_w, l, d, 3 * d);
+            let (q_raw, k_raw, v_raw) = backend::qkv_split(&qkv, l, d);
+            let mut v_raw_ret = Buf::uninit(v_raw.len());
+            v_raw_ret.copy_range_from(0, &v_raw, 0, v_raw.len());
+            let v_eff = if let Some(ref v1) = v_first {
+                let diff = backend::scaled_diff(v1, &v_raw, &b.v_res_alpha, l, d);
+                backend::axpy(&v_raw, &diff, 1.0)
+            } else {
+                let mut vc = Buf::uninit(v_raw.len());
+                vc.copy_range_from(0, &v_raw, 0, v_raw.len());
+                vc
+            };
+            let mut q_rot = backend::rmsnorm(&q_raw, &b.q_norm, l * n_heads, hd, 1e-6);
+            let k_nope = backend::rmsnorm(&k_raw, &b.k_norm, l * n_heads, hd, 1e-6);
+            let mut k_rot = Buf::uninit(k_nope.len());
+            k_rot.copy_range_from(0, &k_nope, 0, k_nope.len());
+            backend::rope_inplace_batched(&mut q_rot, 1, l, n_heads, hd, 0, 10000.0);
+            backend::rope_inplace_batched(&mut k_rot, 1, l, n_heads, hd, 0, 10000.0);
+
+            let attn_out = if mode == 0 {
+                total_kept_nodes += (n_heads * l) as f64;
+                backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, 1, l, n_heads, hd, None).0
+            } else if mode == 1 {
+                total_kept_nodes += (n_heads * window.min(l)) as f64;
+                backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, 1, l, n_heads, hd, Some(window)).0
+            } else {
+                // CPU exact causal SWA-W + Unbounded Non-Adjacent KV Bank
+                let qv = q_rot.to_vec();
+                let kv = k_rot.to_vec();
+                let knv = k_nope.to_vec();
+                let vv = v_eff.to_vec();
+                let mut out_vec = vec![0.0f32; l * d];
+                let use_prerope_sim = mode == 3;
+
+                for h in 0..n_heads {
+                    let hoff = h * hd;
+                    let mut bank_ksum: Vec<f32> = Vec::with_capacity(512 * hd); // merged k_rot sums
+                    let mut bank_vsum: Vec<f32> = Vec::with_capacity(512 * hd); // merged v sums
+                    let mut bank_sim_sum: Vec<f32> = Vec::with_capacity(512 * hd); // key used for cosine matching
+                    let mut bank_inv_n: Vec<f32> = Vec::with_capacity(512);
+                    let mut bank_s: Vec<f32> = Vec::with_capacity(512);
+                    let mut scores: Vec<f32> = Vec::with_capacity(l);
+
+                    for t in 0..l {
+                        // Evict token (t - window) into unbounded causal bank
+                        if t >= window {
+                            let te = t - window;
+                            let base_e = te * d + hoff;
+                            let ke_rot = &kv[base_e..base_e + hd];
+                            let ve = &vv[base_e..base_e + hd];
+                            let ke_sim = if use_prerope_sim { &knv[base_e..base_e + hd] } else { ke_rot };
+                            let mut sq = 0.0f32;
+                            for i in 0..hd { sq += ke_sim[i] * ke_sim[i]; }
+                            let inv_n = 1.0f32 / (sq + 1e-12f32).sqrt();
+                            let n_bank = bank_s.len();
+                            let mut best_m = 0usize;
+                            let mut best_sim = -2.0f32;
+                            for m in 0..n_bank {
+                                let off_m = m * hd;
+                                let mut dot = 0.0f32;
+                                for i in 0..hd { dot += ke_sim[i] * bank_sim_sum[off_m + i]; }
+                                let sc = dot * inv_n * bank_inv_n[m];
+                                if sc > best_sim { best_sim = sc; best_m = m; }
+                            }
+                            if n_bank == 0 || best_sim < tau {
+                                bank_ksum.extend_from_slice(ke_rot);
+                                bank_vsum.extend_from_slice(ve);
+                                bank_sim_sum.extend_from_slice(ke_sim);
+                                bank_inv_n.push(inv_n);
+                                bank_s.push(1.0f32);
+                            } else {
+                                let off_m = best_m * hd;
+                                let mut nsq = 0.0f32;
+                                for i in 0..hd {
+                                    bank_ksum[off_m + i] += ke_rot[i];
+                                    bank_vsum[off_m + i] += ve[i];
+                                    bank_sim_sum[off_m + i] += ke_sim[i];
+                                    let sv = bank_sim_sum[off_m + i];
+                                    nsq += sv * sv;
+                                }
+                                bank_inv_n[best_m] = 1.0f32 / (nsq + 1e-12f32).sqrt();
+                                bank_s[best_m] += 1.0f32;
+                            }
+                        }
+
+                        // Attend query t to: (a) bank[0..n_bank] with +log(s_m), (b) recent window [win_start..=t]
+                        let qt = &qv[t * d + hoff..t * d + hoff + hd];
+                        let n_bank = bank_s.len();
+                        let win_start = if t >= window { t - window + 1 } else { 0 };
+                        let win_len = t + 1 - win_start;
+                        scores.clear();
+                        let mut mx = f32::NEG_INFINITY;
+                        for m in 0..n_bank {
+                            let off_m = m * hd;
+                            let inv_s = 1.0f32 / bank_s[m];
+                            let mut dot = 0.0f32;
+                            for i in 0..hd { dot += qt[i] * bank_ksum[off_m + i]; }
+                            let sc = dot * inv_s * scale + bank_s[m].ln();
+                            if sc > mx { mx = sc; }
+                            scores.push(sc);
+                        }
+                        for tw in win_start..=t {
+                            let base_w = tw * d + hoff;
+                            let mut dot = 0.0f32;
+                            for i in 0..hd { dot += qt[i] * kv[base_w + i]; }
+                            let sc = dot * scale;
+                            if sc > mx { mx = sc; }
+                            scores.push(sc);
+                        }
+                        let mut denom = 0.0f32;
+                        for s in &mut scores {
+                            *s = (*s - mx).exp();
+                            denom += *s;
+                        }
+                        let inv_d = 1.0f32 / (denom + 1e-20f32);
+                        let out_row = &mut out_vec[t * d + hoff..t * d + hoff + hd];
+                        for m in 0..n_bank {
+                            let w = scores[m] * inv_d / bank_s[m];
+                            let off_m = m * hd;
+                            for i in 0..hd { out_row[i] += w * bank_vsum[off_m + i]; }
+                        }
+                        for j in 0..win_len {
+                            let w = scores[n_bank + j] * inv_d;
+                            let base_w = (win_start + j) * d + hoff;
+                            for i in 0..hd { out_row[i] += w * vv[base_w + i]; }
+                        }
+                    }
+                    total_kept_nodes += (bank_s.len() + window.min(l)) as f64;
+                }
+                Buf::from_slice(&out_vec)
+            };
+
+            let proj = backend::linear(&attn_out, &b.out_proj_w, l, d, d);
+            let x1 = backend::axpy(&x, &proj, 1.0);
+            let h2 = backend::rmsnorm(&x1, &b.norm2, l, d, 1e-6);
+            let u = backend::linear(&h2, &b.w1, l, d, b.spec.dense_w);
+            let act = backend::relu2(&u);
+            let mlp = backend::linear(&act, &b.w2, l, b.spec.dense_w, d);
+            x = backend::axpy(&x1, &mlp, 1.0);
+            if idx == 0 { v_first = Some(v_raw_ret); }
+        }
+
+        let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
+        let loss = if vh == 0 {
+            let logits = backend::linear(&h_f, &self.tok_emb, l, d, self.cfg.vocab_size);
+            backend::cross_entropy(&logits, targets, l, self.cfg.vocab_size).0
+        } else {
+            let rt = self.cfg.tail_rank.max(64);
+            let vt = self.cfg.vocab_size - vh;
+            let mut head_tgts = Vec::with_capacity(l);
+            let mut tail_pos = Vec::new();
+            let mut tail_tgts = Vec::new();
+            for (pos, &tgt) in targets.iter().enumerate() {
+                let r = self.tok_to_rank[tgt];
+                if r < vh { head_tgts.push(r); }
+                else { head_tgts.push(vh); tail_pos.push(pos as i32); tail_tgts.push(r - vh); }
+            }
+            let logits_h = backend::linear(&h_f, &self.tok_emb, l, d, vh + 1);
+            let mut total_loss = backend::cross_entropy(&logits_h, &head_tgts, l, vh + 1).0;
+            let n_tail = tail_pos.len();
+            if n_tail > 0 {
+                let tail_frac = (n_tail as f32) / (l as f32);
+                let h_tail = backend::gather_rows(&h_f, &tail_pos, d);
+                let z_tail = backend::matmul_nn(&h_tail, &self.p_tail, n_tail, d, rt);
+                let logits_t = backend::linear(&z_tail, &self.w_tail, n_tail, rt, vt);
+                let t_loss = backend::cross_entropy(&logits_t, &tail_tgts, n_tail, vt).0;
+                total_loss += t_loss * tail_frac;
+            }
+            total_loss
+        };
+        (loss, total_kept_nodes / ((n_layers * n_heads) as f64))
+    }
+
+    pub fn probe_1m_saturation(&mut self, all_tokens: &[usize], chunk_len: usize, max_cap: usize, tau: f32) {
+        let n_layers = self.blocks.len();
+        let n_heads = self.blocks[0].n_heads;
+        let hd = self.blocks[0].head_dim;
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+
+        let mut bank_sums: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap * hd)).collect();
+        let mut bank_units: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros((n_heads * max_cap * hd + 1) / 2)).collect();
+        let mut bank_ss: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap)).collect();
+        let mut cur_acts: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads)).collect();
+        let mut ovf_buf = Buf::zeros(1);
+
+        let n_windows = all_tokens.len() / chunk_len;
+        let checkpoints: [usize; 8] = [2048, 8192, 32768, 65536, 131072, 262144, 524288, 1048576];
+        let mut next_cp = 0usize;
+        let mut last_layer_acts = vec![vec![0i32; n_heads]; n_layers];
+
+        println!("=== 1M-Token Persistent Unbounded KV-Merge Saturation (L={}, H={}, D={}, tau={:.2}, max_cap={}) ===",
+            n_layers, n_heads, hd, tau, max_cap);
+        println!("{:>9} | {:>10} | {:>8} | {:>13} | {:>11} | {:>11}",
+            "Tokens", "Avg Nodes", "KV Save%", "Min..Max", "Merge KV GB", "Llama KV GB");
+
+        for w in 0..n_windows {
+            let tokens = &all_tokens[w * chunk_len..(w + 1) * chunk_len];
+            let l = tokens.len();
+            let mut x = if vh == 0 {
+                backend::embed_lookup(&self.tok_emb, tokens, d)
+            } else {
+                let rt = self.cfg.tail_rank.max(64);
+                let mut out = Buf::zeros(l * d);
+                let mut hp = Vec::new(); let mut hi = Vec::new();
+                let mut tp = Vec::new(); let mut ti = Vec::new();
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let r = self.tok_to_rank[tok];
+                    if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                    else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+                }
+                if !hi.is_empty() {
+                    let he = backend::gather_rows(&self.tok_emb, &hi, d);
+                    backend::scatter_rows(&he, &hp, &mut out, d);
+                }
+                if !ti.is_empty() {
+                    let te = backend::gather_rows(&self.w_tail, &ti, rt);
+                    let tproj = backend::linear(&te, &self.p_tail, ti.len(), rt, d);
+                    backend::scatter_rows(&tproj, &tp, &mut out, d);
+                }
+                out
+            };
+            let mut v_first: Option<Buf> = None;
+            let moe_ref = self.moe_bank.as_ref();
+            for (idx, b) in self.blocks.iter_mut().enumerate() {
+                let (nx, tape, vr) = Self::forward_block(b, moe_ref, None, &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
+                let k_nope = backend::rmsnorm(&tape.k_raw, &b.k_norm, l * n_heads, hd, 1e-6);
+                let acts = backend::probe_1m_step(
+                    &k_nope, &mut bank_sums[idx], &mut bank_units[idx], &mut bank_ss[idx],
+                    &mut cur_acts[idx], &mut ovf_buf, l, n_heads, hd, max_cap, tau,
+                );
+                last_layer_acts[idx] = acts;
+                x = nx;
+                if idx == 0 { v_first = Some(vr); }
+            }
+
+            let seen = (w + 1) * chunk_len;
+            while next_cp < checkpoints.len() && seen >= checkpoints[next_cp] {
+                let mut sum_n = 0u64;
+                let mut mn = usize::MAX;
+                let mut mx = 0usize;
+                for la in &last_layer_acts {
+                    for &a in la {
+                        let au = a as usize;
+                        sum_n += au as u64;
+                        if au < mn { mn = au; }
+                        if au > mx { mx = au; }
+                    }
+                }
+                let avg_n = sum_n as f64 / ((n_layers * n_heads) as f64);
+                let save_pct = 100.0 * (1.0 - avg_n / (seen as f64));
+                // BF16 KV bytes = 2 (K+V) * sum_nodes_across_all_heads * hd * 2 bytes
+                let merge_gb = (2.0 * (sum_n as f64) * (hd as f64) * 2.0) / (1024.0 * 1024.0 * 1024.0);
+                let llama_gb = (2.0 * (n_layers * n_heads) as f64 * (seen as f64) * (hd as f64) * 2.0) / (1024.0 * 1024.0 * 1024.0);
+                println!("{:9} | {:10.1} | {:7.2}% | {:5}..{:6} | {:9.3} GB | {:9.3} GB",
+                    seen, avg_n, save_pct, mn, mx, merge_gb, llama_gb);
+                next_cp += 1;
+            }
+        }
+
+        let ovf_vec = ovf_buf.to_vec();
+        let ovf_count = ovf_vec[0].to_bits();
+        println!("\nOverflow events (heads hitting max_cap={}): {}", max_cap, ovf_count);
+        println!("=== Per-Layer Avg Nodes at {} Tokens ===", n_windows * chunk_len);
+        for (idx, la) in last_layer_acts.iter().enumerate() {
+            let s: usize = la.iter().map(|&a| a as usize).sum();
+            let avg = s as f64 / (n_heads as f64);
+            let mn = la.iter().copied().min().unwrap_or(0);
+            let mx = la.iter().copied().max().unwrap_or(0);
+            let save = 100.0 * (1.0 - avg / ((n_windows * chunk_len) as f64));
+            println!("  Layer {:2}: avg {:8.1} nodes ({:6.2}% saved) | min..max = {}..{}", idx, avg, save, mn, mx);
+        }
+    }
+
+    /// Evaluates continuous 32K stream (16 x 2048 windows): Stateless (reset every 2K) vs Stateful (persistent merged KV bank).
+    pub fn eval_stateful_32k(&mut self, all_tokens: &[usize], all_targets: &[usize], win_len: usize, tau: f32) {
+        let n_wins = all_tokens.len() / win_len;
+        let n_layers = self.blocks.len();
+        let n_heads = self.blocks[0].n_heads;
+        let hd = self.blocks[0].head_dim;
+        let d = self.cfg.dim;
+        let vh = self.cfg.adaptive_head;
+        let max_cap = 16384usize;
+
+        let mut st_bk: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap * hd)).collect();
+        let mut st_bv: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap * hd)).collect();
+        let mut st_bs: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap)).collect();
+        let mut st_bp: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads * max_cap)).collect();
+        let mut st_act: Vec<Buf> = (0..n_layers).map(|_| Buf::zeros(n_heads)).collect();
+
+        println!("=== Experiment 2: Stateful Persistent Cross-Window KV Bank ({} x {} = {} tokens, tau={:.2}) ===",
+            n_wins, win_len, n_wins * win_len, tau);
+        println!("{:>6} | {:>10} | {:>10} | {:>9}", "Window", "Stateless", "Stateful", "Delta");
+
+        let mut sum_sl = 0.0f64;
+        let mut sum_st = 0.0f64;
+        let mut sum_sl_w1 = 0.0f64;
+        let mut sum_st_w1 = 0.0f64;
+
+        for w in 0..n_wins {
+            let toks = &all_tokens[w * win_len..(w + 1) * win_len];
+            let tgts = &all_targets[w * win_len..(w + 1) * win_len];
+            let sl_loss = self.eval_loss(toks, tgts);
+
+            // Stateful forward
+            let l = win_len;
+            let mut x = if vh == 0 {
+                backend::embed_lookup(&self.tok_emb, toks, d)
+            } else {
+                let rt = self.cfg.tail_rank.max(64);
+                let mut out = Buf::zeros(l * d);
+                let mut hp = Vec::new(); let mut hi = Vec::new();
+                let mut tp = Vec::new(); let mut ti = Vec::new();
+                for (pos, &tok) in toks.iter().enumerate() {
+                    let r = self.tok_to_rank[tok];
+                    if r < vh { hp.push(pos as i32); hi.push(r as i32); }
+                    else { tp.push(pos as i32); ti.push((r - vh) as i32); }
+                }
+                if !hi.is_empty() {
+                    let he = backend::gather_rows(&self.tok_emb, &hi, d);
+                    backend::scatter_rows(&he, &hp, &mut out, d);
+                }
+                if !ti.is_empty() {
+                    let te = backend::gather_rows(&self.w_tail, &ti, rt);
+                    let tproj = backend::linear(&te, &self.p_tail, ti.len(), rt, d);
+                    backend::scatter_rows(&tproj, &tp, &mut out, d);
+                }
+                out
+            };
+            let mut v_first: Option<Buf> = None;
+            let t_base = w * win_len;
+            for idx in 0..n_layers {
+                let b = &self.blocks[idx];
+                let h1 = backend::rmsnorm(&x, &b.norm1, l, d, 1e-6);
+                let qkv = backend::linear(&h1, &b.qkv_w, l, d, 3 * d);
+                let (q_raw, k_raw, v_raw) = backend::qkv_split(&qkv, l, d);
+                let mut v_raw_ret = Buf::uninit(v_raw.len());
+                v_raw_ret.copy_range_from(0, &v_raw, 0, v_raw.len());
+                let v_eff = if let Some(ref v1) = v_first {
+                    let diff = backend::scaled_diff(v1, &v_raw, &b.v_res_alpha, l, d);
+                    backend::axpy(&v_raw, &diff, 1.0)
+                } else {
+                    let mut vc = Buf::uninit(v_raw.len());
+                    vc.copy_range_from(0, &v_raw, 0, v_raw.len());
+                    vc
+                };
+                let mut q_rot = backend::rmsnorm(&q_raw, &b.q_norm, l * n_heads, hd, 1e-6);
+                let mut k_rot = backend::rmsnorm(&k_raw, &b.k_norm, l * n_heads, hd, 1e-6);
+                let o_lm = backend::kvmerge_stateful_fwd(
+                    &q_rot, &k_rot, &v_eff,
+                    &mut st_bk[idx], &mut st_bv[idx], &mut st_bs[idx], &mut st_bp[idx], &mut st_act[idx],
+                    l, n_heads, hd, 256, t_base, max_cap, tau,
+                );
+                backend::rope_inplace_batched(&mut q_rot, 1, l, n_heads, hd, 0, 10000.0);
+                backend::rope_inplace_batched(&mut k_rot, 1, l, n_heads, hd, 0, 10000.0);
+                let (o_swa, _) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, 1, l, n_heads, hd, Some(b.swa_window));
+                let gloc = backend::linear(&h1, &b.gate_loc_w, l, d, n_heads);
+                let gglb = backend::linear(&h1, &b.gate_glb_w, l, d, n_heads);
+                let g_swa = backend::head_gate_fwd(&o_swa, &gloc, l, n_heads, hd);
+                let g_lm = backend::head_gate_fwd(&o_lm, &gglb, l, n_heads, hd);
+                let attn_out = backend::axpy(&g_swa, &g_lm, 1.0);
+                let proj = backend::linear(&attn_out, &b.out_proj_w, l, d, d);
+                let x1 = backend::axpy(&x, &proj, 1.0);
+                let h2 = backend::rmsnorm(&x1, &b.norm2, l, d, 1e-6);
+                let u = backend::linear(&h2, &b.w1, l, d, b.spec.dense_w);
+                let act = backend::relu2(&u);
+                let mlp = backend::linear(&act, &b.w2, l, b.spec.dense_w, d);
+                x = backend::axpy(&x1, &mlp, 1.0);
+                if idx == 0 { v_first = Some(v_raw_ret); }
+            }
+            let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
+            let st_loss = if vh == 0 {
+                let logits = backend::linear(&h_f, &self.tok_emb, l, d, self.cfg.vocab_size);
+                backend::cross_entropy(&logits, tgts, l, self.cfg.vocab_size).0
+            } else {
+                let rt = self.cfg.tail_rank.max(64);
+                let vt = self.cfg.vocab_size - vh;
+                let mut head_tgts = Vec::with_capacity(l);
+                let mut tail_pos = Vec::new();
+                let mut tail_tgts = Vec::new();
+                for (pos, &tgt) in tgts.iter().enumerate() {
+                    let r = self.tok_to_rank[tgt];
+                    if r < vh { head_tgts.push(r); }
+                    else { head_tgts.push(vh); tail_pos.push(pos as i32); tail_tgts.push(r - vh); }
+                }
+                let logits_h = backend::linear(&h_f, &self.tok_emb, l, d, vh + 1);
+                let mut total_loss = backend::cross_entropy(&logits_h, &head_tgts, l, vh + 1).0;
+                let n_tail = tail_pos.len();
+                if n_tail > 0 {
+                    let tail_frac = (n_tail as f32) / (l as f32);
+                    let h_tail = backend::gather_rows(&h_f, &tail_pos, d);
+                    let z_tail = backend::matmul_nn(&h_tail, &self.p_tail, n_tail, d, rt);
+                    let logits_t = backend::linear(&z_tail, &self.w_tail, n_tail, rt, vt);
+                    let t_loss = backend::cross_entropy(&logits_t, &tail_tgts, n_tail, vt).0;
+                    total_loss += t_loss * tail_frac;
+                }
+                total_loss
+            };
+
+            println!("{:6} | {:10.4} | {:10.4} | {:+9.4}", w, sl_loss, st_loss, st_loss - sl_loss);
+            sum_sl += sl_loss as f64;
+            sum_st += st_loss as f64;
+            if w > 0 { sum_sl_w1 += sl_loss as f64; sum_st_w1 += st_loss as f64; }
+        }
+        println!("---------------------------------------------");
+        println!("Avg (all {} wins) : Stateless={:.4} | Stateful={:.4} | Delta={:+.4}",
+            n_wins, sum_sl / n_wins as f64, sum_st / n_wins as f64, (sum_st - sum_sl) / n_wins as f64);
+        if n_wins > 1 {
+            let n1 = (n_wins - 1) as f64;
+            println!("Avg (wins 1..{}) : Stateless={:.4} | Stateful={:.4} | Delta={:+.4}",
+                n_wins - 1, sum_sl_w1 / n1, sum_st_w1 / n1, (sum_st_w1 - sum_sl_w1) / n1);
+        }
     }
 }
