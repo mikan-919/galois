@@ -2,7 +2,9 @@
 
 Zero-dependency Rust + custom CUDA C++ training & inference engine featuring **MES-KV (Memory-Eviction Slot KV)**, **Gated DeltaNet (BF16 Tensor-Core WY)**, **Sliding-Window Attention (SWA)**, and **Full Causal Attention** baselines.
 
-All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`/home/nixos/.hyph/data/{train,val}.bin`) and synthetic associative recall benchmarks.
+> **Technical Paper:** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex)) · **License:** MIT OR Apache-2.0
+
+All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`) and synthetic associative recall benchmarks.
 
 ---
 
@@ -10,7 +12,7 @@ All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)
 
 1. **Shared Query-Aligned Key-Shift (1-Layer Induction Primitive)**
    $$k^{\text{mes}}_t = \cos\!\left(\tfrac{\pi}{2} s_t\right) k_t + \sin\!\left(\tfrac{\pi}{2} s_t\right) q_{t-1}, \qquad s_t = \sigma(W_s h_t)$$
-   Strictly causal ($q_{t-1}$ only) and shared across both the local SWA and global MES-KV branches (zero extra parameters). In a $2\times 4$ factorial confounder check, Key-Shift improves Full Causal LM by `-0.0852` (5M) / `-0.1433` (38M) and lifts MQAR-64 from `5.7%` to `100.0%` — **but gives zero benefit to Gated DeltaNet (`+0.0012` LM, `1.3%` MQAR)**, showing that Key-Shift requires sharp Softmax explicit KV memory.
+   Strictly causal ($q_{t-1}$ only) and shared across both the local SWA and global MES-KV branches (zero extra parameters). In a $2\times 4$ factorial confounder check, Key-Shift improves 6L LM by `-0.0831` (Full Causal) and `-0.0910` (Hybrid-MES-KV), improves 38M Full Causal by `-0.1433`, and lifts MQAR-64 from `3.9%` to `100.0%` — **but gives zero benefit to Gated DeltaNet (`+0.0012` LM, `1.3%` MQAR)**, showing that Key-Shift requires sharp Softmax explicit KV memory.
 2. **Fixed-Capacity NoPE Eviction Slot Bank (`bank_cap = 256`)**
    Stores compressed $(K, V)$ slots without RoPE, updated chunk-wise with learned write importance $\beta_t = \sigma(W_\beta h_t)$, cosine similarity threshold $\tau = 0.85$, and utility-based eviction. Yields strictly $O(1)$ recurrent/KV memory (**8.00 MB** at 10/12 layers or **5.00 MB** at 4/12 `3:1` stride vs **3,072 MB** for Full Causal at 128K, **-99.7% / -99.8%**) and **100.0% zero-shot length extrapolation** up to `16×` training length (`512 -> 8192`).
 3. **Custom `SMEM64` & Sync-Free Rewind CUDA Kernels (`kernels/galois_kernels.cu`)**

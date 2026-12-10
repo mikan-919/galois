@@ -10,7 +10,9 @@ tags:
 - rust
 - cuda
 - galois-rs
-license: mit
+license:
+- mit
+- apache-2.0
 library_name: galois-rs
 ---
 
@@ -29,10 +31,10 @@ library_name: galois-rs
 | **Vocabulary** | Byte-level (`vocab_size = 256`, tokenizer-free) |
 | **Local Context** | Sliding-Window Attention (`W = 128`, RoPE `base = 10000`, shared Key-Shift) |
 | **Global Memory** | NoPE Eviction Slot Bank (`bank_cap = 256`, $\tau = 0.85$, learned write gate $\beta_t$, Key-Shift) |
-| **Training Corpus** | 2.15B-byte English corpus (`/home/nixos/.hyph/data/{train,val}.bin`) |
+| **Training Corpus** | 2.15B-byte English corpus (`train.bin`, `val.bin`) |
 | **Training Budget** | `1,000` steps at `seq_len = 1024`, `batch = 4` (`4.10M` fresh non-repeating bytes), cosine LR `2e-3` |
 | **Hardware** | Single NVIDIA GeForce RTX 5060 Ti (16 GB) |
-| **License** | MIT |
+| **License** | MIT OR Apache-2.0 |
 
 ### Key Mechanism
 1. **Query-Aligned Key-Shift (strictly causal)**:
