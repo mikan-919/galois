@@ -917,7 +917,7 @@ impl FfnGridTrainer {
         let mes_kv_pre = if b.attn_kind == AttnKind::MesKv && !b.swa_only {
             let beta_logit = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
             let shift_logit = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
-            let k_mes = backend::mes_key_shift_fwd(&k_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
+            let k_mes = backend::mes_key_shift_fwd(&k_rot, &q_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
             let (mtape, o_mes, lse_mes) = backend::mes_kv_fwd(
                 &q_rot, &k_mes, &v_eff, &beta_logit,
                 batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
@@ -1344,9 +1344,9 @@ impl FfnGridTrainer {
                     backend::rope_backward_inplace_batched(&mut qn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                     backend::rope_backward_inplace_batched(&mut kn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                     let s_logit = tape.mes_shift_logit.as_ref().unwrap();
-                    let k_mes = backend::mes_key_shift_fwd(&kn, s_logit, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
+                    let k_mes = backend::mes_key_shift_fwd(&kn, &qn, s_logit, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                     let mut dk_mes = Buf::zeros(kn.len());
-                    let (dq_mes, dbeta_logit) = backend::mes_kv_bwd(
+                    let (mut dq_mes, dbeta_logit) = backend::mes_kv_bwd(
                         &qn, &k_mes, &tape.v_eff,
                         tape.mes_beta_logit.as_ref().unwrap(),
                         tape.mes_tape.as_ref().unwrap(),
@@ -1354,7 +1354,7 @@ impl FfnGridTrainer {
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                     );
                     let dshift_logit = backend::mes_key_shift_bwd(
-                        &kn, s_logit, &dk_mes, &mut dk_swa,
+                        &kn, &qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                     );
                     let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);

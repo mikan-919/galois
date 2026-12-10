@@ -9440,10 +9440,11 @@ void galois_cuda_mes_beta_l1_f32(const float* beta_logit, float* dbeta_logit, in
     k_mes_beta_l1_f32<<<(n + 255) / 256, 256>>>(beta_logit, dbeta_logit, n, lambda);
 }
 
-// Learnable Norm-Preserving 1-step Key-Shift Mix:
-// k_out[t] = cos(pi/2 * s_t) * k_in[t] + sin(pi/2 * s_t) * k_in[t-1]
+// Learnable Norm-Preserving 1-step Query-Aligned Key-Shift Mix:
+// k_out[t] = cos(pi/2 * s_t) * k_in[t] + sin(pi/2 * s_t) * q_in[t-1]
 __global__ void k_mes_key_shift_fwd_f32(
     const float* __restrict__ k_in,
+    const float* __restrict__ q_in,
     const float* __restrict__ shift_logit,
     float* __restrict__ k_out,
     int batch, int seq_len, int n_heads, int head_dim)
@@ -9467,14 +9468,16 @@ __global__ void k_mes_key_shift_fwd_f32(
     float c0 = cosf(theta);
     float c1 = sinf(theta);
     size_t prev_off = (((size_t)b * seq_len + (t - 1)) * n_heads + h) * head_dim + d;
-    k_out[cur_off] = c0 * k_in[cur_off] + c1 * k_in[prev_off];
+    k_out[cur_off] = c0 * k_in[cur_off] + c1 * q_in[prev_off];
 }
 
 __global__ void k_mes_key_shift_bwd_f32(
     const float* __restrict__ k_in,
+    const float* __restrict__ q_in,
     const float* __restrict__ shift_logit,
     const float* __restrict__ dk_out,
     float* __restrict__ dk_in_acc,
+    float* __restrict__ dq_in_acc,
     float* __restrict__ dshift_logit_out,
     int batch, int seq_len, int n_heads, int head_dim)
 {
@@ -9501,7 +9504,7 @@ __global__ void k_mes_key_shift_bwd_f32(
         c0_cur = cosf(theta);
         c1_cur = sinf(theta);
         size_t prev_off = (((size_t)b * seq_len + (t - 1)) * n_heads + h) * head_dim + d;
-        part = dko_cur * (c0_cur * k_in[prev_off] - c1_cur * k_in[cur_off]);
+        part = dko_cur * (c0_cur * q_in[prev_off] - c1_cur * k_in[cur_off]);
     }
     float d_theta = mes_block_reduce_sum(part, s_red);
     if (d == 0) {
@@ -9509,33 +9512,32 @@ __global__ void k_mes_key_shift_bwd_f32(
             (t > 0) ? (d_theta * 1.5707963268f * s_cur * (1.0f - s_cur)) : 0.0f;
     }
 
-    float g_k = c0_cur * dko_cur;
+    dk_in_acc[cur_off] += c0_cur * dko_cur;
     if (t + 1 < seq_len) {
         float shift_bias = (h < (n_heads >> 1)) ? -4.0f : -0.5f;
         float logit_next = shift_logit[((size_t)b * seq_len + (t + 1)) * n_heads + h] + shift_bias;
         float s_next = 1.0f / (1.0f + __expf(-logit_next));
         float c1_next = sinf(1.5707963268f * s_next);
         size_t next_off = (((size_t)b * seq_len + (t + 1)) * n_heads + h) * head_dim + d;
-        g_k += c1_next * dk_out[next_off];
+        dq_in_acc[cur_off] += c1_next * dk_out[next_off];
     }
-    dk_in_acc[cur_off] += g_k;
 }
 
 void galois_cuda_mes_key_shift_fwd_f32(
-    const float* k_in, const float* shift_logit, float* k_out,
+    const float* k_in, const float* q_in, const float* shift_logit, float* k_out,
     int batch, int seq_len, int n_heads, int head_dim)
 {
     k_mes_key_shift_fwd_f32<<<dim3(seq_len, batch * n_heads), head_dim>>>(
-        k_in, shift_logit, k_out, batch, seq_len, n_heads, head_dim);
+        k_in, q_in, shift_logit, k_out, batch, seq_len, n_heads, head_dim);
 }
 
 void galois_cuda_mes_key_shift_bwd_f32(
-    const float* k_in, const float* shift_logit, const float* dk_out,
-    float* dk_in_acc, float* dshift_logit_out,
+    const float* k_in, const float* q_in, const float* shift_logit, const float* dk_out,
+    float* dk_in_acc, float* dq_in_acc, float* dshift_logit_out,
     int batch, int seq_len, int n_heads, int head_dim)
 {
     k_mes_key_shift_bwd_f32<<<dim3(seq_len, batch * n_heads), head_dim>>>(
-        k_in, shift_logit, dk_out, dk_in_acc, dshift_logit_out, batch, seq_len, n_heads, head_dim);
+        k_in, q_in, shift_logit, dk_out, dk_in_acc, dq_in_acc, dshift_logit_out, batch, seq_len, n_heads, head_dim);
 }
 
 // Exact LSE-Coupled Dual Attention Merge (SWA + MES-KV single-softmax union + output gate)

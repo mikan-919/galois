@@ -285,12 +285,12 @@ mod ffi {
             beta_logit: *const f32, dbeta_logit: *mut f32, n: i32, lambda: f32,
         );
         pub fn galois_cuda_mes_key_shift_fwd_f32(
-            k_in: *const f32, shift_logit: *const f32, k_out: *mut f32,
+            k_in: *const f32, q_in: *const f32, shift_logit: *const f32, k_out: *mut f32,
             batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
         );
         pub fn galois_cuda_mes_key_shift_bwd_f32(
-            k_in: *const f32, shift_logit: *const f32, dk_out: *const f32,
-            dk_in_acc: *mut f32, dshift_logit_out: *mut f32,
+            k_in: *const f32, q_in: *const f32, shift_logit: *const f32, dk_out: *const f32,
+            dk_in_acc: *mut f32, dq_in_acc: *mut f32, dshift_logit_out: *mut f32,
             batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
         );
         pub fn galois_cuda_mes_lse_merge_fwd_f32(
@@ -2966,6 +2966,7 @@ pub fn mes_beta_l1(beta_logit: &Buf, dbeta_logit: &mut Buf, lambda: f32) {
 
 pub fn mes_key_shift_fwd(
     k_in: &Buf,
+    q_in: &Buf,
     shift_logit: &Buf,
     batch: usize,
     seq_len: usize,
@@ -2976,13 +2977,13 @@ pub fn mes_key_shift_fwd(
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_mes_key_shift_fwd_f32(
-            k_in.as_ptr(), shift_logit.as_ptr(), k_out.as_mut_ptr(),
+            k_in.as_ptr(), q_in.as_ptr(), shift_logit.as_ptr(), k_out.as_mut_ptr(),
             batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (shift_logit, batch, seq_len, n_heads, head_dim);
+        let _ = (q_in, shift_logit, batch, seq_len, n_heads, head_dim);
         k_out.copy_range_from(0, k_in, 0, k_in.len());
     }
     k_out
@@ -2990,9 +2991,11 @@ pub fn mes_key_shift_fwd(
 
 pub fn mes_key_shift_bwd(
     k_in: &Buf,
+    q_in: &Buf,
     shift_logit: &Buf,
     dk_out: &Buf,
     dk_in_acc: &mut Buf,
+    dq_in_acc: &mut Buf,
     batch: usize,
     seq_len: usize,
     n_heads: usize,
@@ -3002,13 +3005,13 @@ pub fn mes_key_shift_bwd(
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_mes_key_shift_bwd_f32(
-            k_in.as_ptr(), shift_logit.as_ptr(), dk_out.as_ptr(),
-            dk_in_acc.as_mut_ptr(), dshift_logit.as_mut_ptr(),
+            k_in.as_ptr(), q_in.as_ptr(), shift_logit.as_ptr(), dk_out.as_ptr(),
+            dk_in_acc.as_mut_ptr(), dq_in_acc.as_mut_ptr(), dshift_logit.as_mut_ptr(),
             batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (k_in, shift_logit, dk_out, dk_in_acc, batch, seq_len, n_heads, head_dim); }
+    { let _ = (k_in, q_in, shift_logit, dk_out, dk_in_acc, dq_in_acc, batch, seq_len, n_heads, head_dim); }
     dshift_logit
 }
 
@@ -3229,19 +3232,23 @@ mod mes_kv_tests {
             ((seed >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
         };
         let k_h: Vec<f32> = (0..kv_n).map(|_| randf()).collect();
+        let q_h: Vec<f32> = (0..kv_n).map(|_| randf()).collect();
         let s_h: Vec<f32> = (0..bl_n).map(|_| randf() * 2.0).collect();
         let dout_h: Vec<f32> = (0..kv_n).map(|_| randf()).collect();
 
         let k_d = Buf::from_slice(&k_h);
+        let q_d = Buf::from_slice(&q_h);
         let s_d = Buf::from_slice(&s_h);
         let dout_d = Buf::from_slice(&dout_h);
         let mut dk_d = Buf::zeros(kv_n);
-        let ds_d = mes_key_shift_bwd(&k_d, &s_d, &dout_d, &mut dk_d, batch, seq_len, n_heads, head_dim);
+        let mut dq_d = Buf::zeros(kv_n);
+        let ds_d = mes_key_shift_bwd(&k_d, &q_d, &s_d, &dout_d, &mut dk_d, &mut dq_d, batch, seq_len, n_heads, head_dim);
         let dk_h = dk_d.to_vec();
+        let dq_h = dq_d.to_vec();
         let ds_h = ds_d.to_vec();
 
-        let eval_loss = |kh: &[f32], sh: &[f32]| -> f64 {
-            let ko = mes_key_shift_fwd(&Buf::from_slice(kh), &Buf::from_slice(sh), batch, seq_len, n_heads, head_dim).to_vec();
+        let eval_loss = |kh: &[f32], qh: &[f32], sh: &[f32]| -> f64 {
+            let ko = mes_key_shift_fwd(&Buf::from_slice(kh), &Buf::from_slice(qh), &Buf::from_slice(sh), batch, seq_len, n_heads, head_dim).to_vec();
             ko.iter().zip(dout_h.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
         };
         let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
@@ -3253,23 +3260,30 @@ mod mes_kv_tests {
 
         let eps = 1e-3f32;
         let (mut num_k, mut ana_k) = (Vec::new(), Vec::new());
+        let (mut num_q, mut ana_q) = (Vec::new(), Vec::new());
         for idx in (0..kv_n).step_by(37) {
             let mut kp = k_h.clone(); kp[idx] += eps;
             let mut km = k_h.clone(); km[idx] -= eps;
-            num_k.push(((eval_loss(&kp, &s_h) - eval_loss(&km, &s_h)) / (2.0 * eps as f64)) as f32);
+            num_k.push(((eval_loss(&kp, &q_h, &s_h) - eval_loss(&km, &q_h, &s_h)) / (2.0 * eps as f64)) as f32);
             ana_k.push(dk_h[idx]);
+            let mut qp = q_h.clone(); qp[idx] += eps;
+            let mut qm = q_h.clone(); qm[idx] -= eps;
+            num_q.push(((eval_loss(&k_h, &qp, &s_h) - eval_loss(&k_h, &qm, &s_h)) / (2.0 * eps as f64)) as f32);
+            ana_q.push(dq_h[idx]);
         }
         let (mut num_s, mut ana_s) = (Vec::new(), Vec::new());
         for idx in (0..bl_n).step_by(3) {
             let mut sp = s_h.clone(); sp[idx] += eps;
             let mut sm = s_h.clone(); sm[idx] -= eps;
-            num_s.push(((eval_loss(&k_h, &sp) - eval_loss(&k_h, &sm)) / (2.0 * eps as f64)) as f32);
+            num_s.push(((eval_loss(&k_h, &q_h, &sp) - eval_loss(&k_h, &q_h, &sm)) / (2.0 * eps as f64)) as f32);
             ana_s.push(ds_h[idx]);
         }
         let cos_k = cos_sim(&num_k, &ana_k);
+        let cos_q = cos_sim(&num_q, &ana_q);
         let cos_s = cos_sim(&num_s, &ana_s);
-        println!("MES-KV key_shift grad check cosine sim: dk={:.6}, dshift={:.6}", cos_k, cos_s);
+        println!("MES-KV key_shift grad check cosine sim: dk={:.6}, dq={:.6}, dshift={:.6}", cos_k, cos_q, cos_s);
         assert!(cos_k > 0.999, "key_shift dk cosine sim too low: {:.6}", cos_k);
+        assert!(cos_q > 0.999, "key_shift dq cosine sim too low: {:.6}", cos_q);
         assert!(cos_s > 0.999, "key_shift dshift cosine sim too low: {:.6}", cos_s);
     }
 }
