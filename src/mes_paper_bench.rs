@@ -584,27 +584,33 @@ pub fn run_stage4_cli(_args: &[String]) {
     println!("STAGE 4: Systems Reality Check on RTX 5060 Ti (d=512, H=8 [hd=64], 12L, W=128, B=1)");
     println!("==========================================================================================");
 
-    let lens = [1024usize, 2048, 4096, 8192];
-    let archs = [
-        ("FullCausal-38M",    AttnKind::FullCausal, 0usize),
-        ("Hybrid-GDN-38M",    AttnKind::Gdn,        2usize),
-        ("Hybrid-MES-KV-38M", AttnKind::MesKv,      2usize),
+    let lens = [1024usize, 2048, 4096, 8192, 16384, 32768];
+    // (name, attn, swa_prefix, global_stride_opt)
+    let archs: [(&str, AttnKind, usize, Option<usize>); 4] = [
+        ("FullCausal-38M",          AttnKind::FullCausal, 0usize, None),
+        ("Hybrid-GDN-38M (10/12)",  AttnKind::Gdn,        2usize, None),
+        ("Hybrid-MES-38M (10/12)",  AttnKind::MesKv,      2usize, None),
+        ("Hybrid-MES-38M (4/12)",   AttnKind::MesKv,      0usize, Some(3)),
     ];
 
     println!("\n[4A] Measured GPU Forward (Prefill) Latency (ms) & Throughput (tok/s) at B=1:");
-    for &(name, attn, swa_p) in &archs {
+    for &(name, attn, swa_p, stride_opt) in &archs {
         let cfg = make_cfg(256, 512, 8, 12, 128);
         let lut: Vec<usize> = (0..256).collect();
         let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
-        tr.set_swa_prefix(swa_p);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
 
-        let mut line = format!("  {:<20}", name);
+        println!("  {}:", name);
         for &l in &lens {
             let x: Vec<usize> = (0..l).map(|i| (i * 31 + 7) % 256).collect();
             let y: Vec<usize> = (0..l).map(|i| (i * 31 + 8) % 256).collect();
             let _ = tr.eval_loss(&x, &y);
             backend::sync();
-            let iters = if l >= 4096 { 3 } else { 5 };
+            let iters = if l >= 16384 { 2 } else if l >= 8192 { 3 } else { 5 };
             let t0 = Instant::now();
             for _ in 0..iters {
                 let _ = tr.eval_loss(&x, &y);
@@ -612,13 +618,12 @@ pub fn run_stage4_cli(_args: &[String]) {
             backend::sync();
             let ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
             let tps = (l as f64) / (ms / 1000.0);
-            line.push_str(&format!(" | L={:<4}: {:6.1}ms ({:7.0} t/s)", l, ms, tps));
+            println!("    L={:<5}: {:7.1} ms  ({:7.0} tok/s)", l, ms, tps);
         }
-        println!("{}", line);
     }
 
     println!("\n[4B] Exact KV / Recurrent State Memory per Sequence (BF16, 12L, d=512, H=8, hd=64, W=128, C=256):");
-    println!("  Seq Len | FullCausal KV | Hybrid-GDN (SWA+S) | Hybrid-MES-KV (SWA+Bank) | MES-KV Saving vs Full");
+    println!("  Seq Len | FullCausal KV | Hybrid-GDN (10L) | MES-KV (10L) | MES-KV (4L) | Saving (10L / 4L)");
     let layers = 12.0f64;
     let h = 8.0f64;
     let hd = 64.0f64;
@@ -627,17 +632,16 @@ pub fn run_stage4_cli(_args: &[String]) {
     let c_bank = 256.0f64;
     for &l in &[1024usize, 4096, 16384, 32768, 131072] {
         let full_mb = (layers * 2.0 * (l as f64) * h * hd * bytes_bf16) / (1024.0 * 1024.0);
-        // Hybrid-GDN: 12L SWA ring buffer (W=128) + 10L GDN matrix state (H * hd * hd in fp32)
-        let gdn_swa = layers * 2.0 * w_swa * h * hd * bytes_bf16;
+        let swa_all = layers * 2.0 * w_swa * h * hd * bytes_bf16;
         let gdn_mat = 10.0 * h * hd * hd * 4.0;
-        let gdn_mb = (gdn_swa + gdn_mat) / (1024.0 * 1024.0);
-        // Hybrid-MES-KV: 12L SWA ring buffer (W=128) + 10L MES bank (2 * C * H * hd in bf16)
-        let mes_bank = 10.0 * 2.0 * c_bank * h * hd * bytes_bf16;
-        let mes_mb = (gdn_swa + mes_bank) / (1024.0 * 1024.0);
-        let saving = 100.0 * (1.0 - mes_mb / full_mb);
+        let gdn_mb = (swa_all + gdn_mat) / (1024.0 * 1024.0);
+        let mes10_mb = (swa_all + 10.0 * 2.0 * c_bank * h * hd * bytes_bf16) / (1024.0 * 1024.0);
+        let mes4_mb  = (swa_all +  4.0 * 2.0 * c_bank * h * hd * bytes_bf16) / (1024.0 * 1024.0);
+        let sav10 = 100.0 * (1.0 - mes10_mb / full_mb);
+        let sav4  = 100.0 * (1.0 - mes4_mb / full_mb);
         println!(
-            "  {:>7} | {:9.2} MB  | {:14.2} MB  | {:20.2} MB  | {:+6.1}%",
-            l, full_mb, gdn_mb, mes_mb, saving
+            "  {:>7} | {:9.2} MB  | {:12.2} MB  | {:8.2} MB  | {:7.2} MB  | {:+5.1}% / {:+5.1}%",
+            l, full_mb, gdn_mb, mes10_mb, mes4_mb, sav10, sav4
         );
     }
 }
@@ -931,23 +935,29 @@ pub fn run_flagship_38m_cli(_args: &[String]) {
     let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
     let val_wins = load_fixed_windows(&mut val_shard, 16, 1024);
 
-    let specs: [(&str, AttnKind, usize, bool, f32); 5] = [
-        ("FullCausal-38M (no KS)",       AttnKind::FullCausal, 0,  false, 0.85),
-        ("FullCausal-38M (+ KS)",        AttnKind::FullCausal, 0,  true,  0.85),
-        ("SWA-Only-38M (+ KS)",          AttnKind::MesKv,      12, true,  0.85),
-        ("Hybrid-GDN-38M (+ KS)",        AttnKind::Gdn,        2,  true,  0.85),
-        ("Hybrid-MES-KV-38M (+KS,0.85)", AttnKind::MesKv,      2,  true,  0.85),
+    let specs: [(&str, AttnKind, usize, Option<usize>, bool, f32); 6] = [
+        ("FullCausal-38M (no KS)",       AttnKind::FullCausal, 0,  None,    false, 0.85),
+        ("FullCausal-38M (+ KS)",        AttnKind::FullCausal, 0,  None,    true,  0.85),
+        ("SWA-Only-38M (+ KS)",          AttnKind::MesKv,      12, None,    true,  0.85),
+        ("Hybrid-GDN-38M (+ KS)",        AttnKind::Gdn,        2,  None,    true,  0.85),
+        ("Hybrid-MES-KV-38M (10/12,+KS)",AttnKind::MesKv,      2,  None,    true,  0.85),
+        ("Hybrid-MES-KV-38M (4/12,+KS)", AttnKind::MesKv,      0,  Some(3), true,  0.85),
     ];
 
     let mut summary = Vec::new();
-    for &(name, attn, swa_p, use_ks, tau) in &specs {
+    for &(name, attn, swa_p, stride_opt, use_ks, tau) in &specs {
         let cfg = make_cfg(256, 512, 8, 12, 128);
         let lut: Vec<usize> = (0..256).collect();
         let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
-        tr.set_swa_prefix(swa_p);
-        if attn == AttnKind::MesKv && swa_p < 12 {
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        if attn == AttnKind::MesKv && (swa_p < 12 || stride_opt.is_some()) {
             tr.set_mes_ablation(256, tau, use_ks, None);
-        } else if use_ks {
+        }
+        if use_ks {
             tr.set_global_key_shift(true, 99);
         }
         let params_m = tr.num_params() as f64 / 1e6;
@@ -1009,6 +1019,228 @@ pub fn run_flagship_38m_cli(_args: &[String]) {
         println!(
             "  {:<28} | {:5.2}M | {:6.0} t/s | 1k={:.4} (vs Full+KS {:+.4}) | WC45: {} | WC90: {}",
             name, pm, tps, v, v - full_ks_v, s45, s90
+        );
+    }
+}
+
+pub fn run_prof_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("MES-KV 38M SPEED PROFILE (d=512, H=8 [hd=64], 12L, seq=1024, W=128, B=4, 20 steps)");
+    println!("==========================================================================================");
+
+    let batch = 4usize;
+    let seq_len = 1024usize;
+    let steps = 20usize;
+    let b_x: Vec<usize> = (0..(batch * seq_len)).map(|i| (i * 31 + 7) % 256).collect();
+    let b_y: Vec<usize> = (0..(batch * seq_len)).map(|i| (i * 31 + 8) % 256).collect();
+
+    for &(name, attn, swa_p) in &[
+        ("FullCausal-38M (+KS)", AttnKind::FullCausal, 0usize),
+        ("Hybrid-MES-KV-38M (+KS)", AttnKind::MesKv, 2usize),
+    ] {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        tr.set_swa_prefix(swa_p);
+        if attn == AttnKind::MesKv {
+            tr.set_mes_ablation(256, 0.85, true, None);
+        } else {
+            tr.set_global_key_shift(true, 99);
+        }
+        // Warmup 2 steps
+        for _ in 0..2 {
+            tr.zero_grad();
+            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            tr.step_opt(1e-3, 0.01, 1.0, 1.0);
+        }
+        backend::sync();
+        let t0 = Instant::now();
+        for _ in 0..steps {
+            tr.zero_grad();
+            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            tr.step_opt(1e-3, 0.01, 1.0, 1.0);
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        let ms_step = (secs * 1000.0) / steps as f64;
+        let tps = (steps * batch * seq_len) as f64 / secs;
+        println!("  {:<26} | {:6.2} ms/step | {:7.0} t/s", name, ms_step, tps);
+    }
+
+    // Isolated 10-layer MES-KV fwd vs bwd kernel timing at B=4, seq=1024, H=8, hd=64, W=128, C=256
+    let n_heads = 8usize;
+    let head_dim = 64usize;
+    let chunk_sz = 128usize;
+    let bank_cap = 256usize;
+    let n_qkv = batch * seq_len * n_heads * head_dim;
+    let n_b = batch * seq_len * n_heads;
+    let q = backend::Buf::from_slice(&vec![0.1f32; n_qkv]);
+    let k = backend::Buf::from_slice(&vec![0.1f32; n_qkv]);
+    let v = backend::Buf::from_slice(&vec![0.1f32; n_qkv]);
+    let beta = backend::Buf::from_slice(&vec![0.0f32; n_b]);
+    let dout = backend::Buf::from_slice(&vec![0.1f32; n_qkv]);
+    let mut dk = backend::Buf::zeros(n_qkv);
+    let mut dv = backend::Buf::zeros(n_qkv);
+
+    // Warmup
+    let (tape, out, lse) = backend::mes_kv_fwd(&q, &k, &v, &beta, batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, 0.85);
+    let _ = backend::mes_kv_bwd(&q, &k, &v, &beta, &tape, &out, &dout, &lse, &mut dk, &mut dv, batch, seq_len, n_heads, head_dim);
+    backend::sync();
+
+    let mut fwd_ms = 0.0f64;
+    let mut bwd_ms = 0.0f64;
+    let iters = 20usize;
+    for _ in 0..iters {
+        backend::sync();
+        let tf = Instant::now();
+        let (t, o, l) = backend::mes_kv_fwd(&q, &k, &v, &beta, batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, 0.85);
+        backend::sync();
+        fwd_ms += tf.elapsed().as_secs_f64() * 1000.0;
+
+        let tb = Instant::now();
+        let _ = backend::mes_kv_bwd(&q, &k, &v, &beta, &t, &o, &dout, &l, &mut dk, &mut dv, batch, seq_len, n_heads, head_dim);
+        backend::sync();
+        bwd_ms += tb.elapsed().as_secs_f64() * 1000.0;
+    }
+    let f1 = fwd_ms / iters as f64;
+    let b1 = bwd_ms / iters as f64;
+    println!(
+        "\n  Isolated MES-KV (1 layer) : fwd={:.2}ms | bwd={:.2}ms | total={:.2}ms",
+        f1, b1, f1 + b1
+    );
+    println!(
+        "  10-layer MES-KV overhead  : fwd={:.2}ms | bwd={:.2}ms | total={:.2}ms",
+        f1 * 10.0, b1 * 10.0, (f1 + b1) * 10.0
+    );
+}
+
+pub fn run_ratio_cli(args: &[String]) {
+    let lm_only = args.iter().any(|a| a == "lm");
+    let v29_mode = args.iter().any(|a| a == "v29");
+    println!("==========================================================================================");
+    if v29_mode {
+        println!("MES-KV v29 ABLATION (6L, d=256, seq=512, 1500 steps): Indep SWA-KS & Exact LSE-Merge");
+    } else {
+        println!("MES-KV v29 FAIR +KS CHECK: FullCausal(+KS) vs MES-KV 4/6 vs 2/6 (3:1) [Shared SWA+MES KS]");
+    }
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+
+    println!("\n[1] Real-Corpus LM (d=256, H=4, 6L, seq=512, W=64, B=8, 1500 steps, all +KS):");
+    let specs_v29: Vec<(&str, AttnKind, usize, Option<usize>, bool, bool)> = if v29_mode {
+        vec![
+            ("MES-KV 4/6 (IndepKS, Add)",  AttnKind::MesKv, 2, None, true,  false),
+            ("MES-KV 4/6 (SharedKS, LSE)", AttnKind::MesKv, 2, None, false, true),
+            ("MES-KV 4/6 (IndepKS, LSE)",  AttnKind::MesKv, 2, None, true,  true),
+        ]
+    } else {
+        vec![
+            ("FullCausal (+KS)",            AttnKind::FullCausal, 0, None,    false, false),
+            ("MES-KV (4/6, prefix=2, +KS)", AttnKind::MesKv,      2, None,    false, false),
+            ("MES-KV (2/6, 3:1, +KS)",      AttnKind::MesKv,      0, Some(3), false, false),
+        ]
+    };
+    for &(name, attn, swa_p, stride_opt, indep_ks, use_lse) in &specs_v29 {
+        let cfg = make_cfg(256, 256, 4, 6, 64);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        if attn == AttnKind::MesKv {
+            tr.set_mes_ablation(256, 0.85, true, None);
+            tr.set_mes_v29(indep_ks, use_lse);
+        }
+        tr.set_global_key_shift(true, 99);
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let seq_len = 512usize;
+        let batch = 8usize;
+        let steps = 1500usize;
+        let lr = 3e-3f32;
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut val_mid = 0.0f32;
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * seq_len);
+            let mut b_y = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, seq_len).expect("ratio read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            if step + 1 == 750 {
+                val_mid = eval_windows(&mut tr, &val_wins);
+            }
+        }
+        let val_final = eval_windows(&mut tr, &val_wins);
+        let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+        println!(
+            "  {:<28} | {:5.2}M | {:7.0} t/s | mid={:.4} | final={:.4} ({:.1}s)",
+            name, params_m, tok_s, val_mid, val_final, t0.elapsed().as_secs_f64()
+        );
+    }
+
+    if lm_only || v29_mode {
+        return;
+    }
+    println!("\n[2] MQAR-64 Extrapolation (d=256, H=4, 4L, W=64, train L=512, 1200 steps):");
+    for &(name, swa_p, stride_opt) in &[
+        ("MES-KV (3/4, prefix=1)", 1usize, None),
+        ("MES-KV (1/4, 3:1 stride=4)", 0usize, Some(4)),
+    ] {
+        let cfg = make_cfg(MQ_VOCAB, 256, 4, 4, 64);
+        let lut: Vec<usize> = (0..MQ_VOCAB).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, AttnKind::MesKv, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        tr.set_mes_ablation(256, 0.85, true, None);
+        let mut rng = BenchRng::new(1337 + 64);
+        let seq_len = 512usize;
+        let batch = 8usize;
+        let n_kv = 64usize;
+        let n_queries = 12usize;
+        for step in 0..1200 {
+            let mut b_toks = Vec::with_capacity(batch * seq_len);
+            let mut b_tgts = Vec::with_capacity(batch * seq_len);
+            let mut b_qpos = Vec::with_capacity(batch * n_queries);
+            for b in 0..batch {
+                let (toks, tgts, qpos) = gen_mqar_seq(seq_len, n_kv, n_queries, &mut rng);
+                let base = b * seq_len;
+                b_toks.extend_from_slice(&toks);
+                b_tgts.extend_from_slice(&tgts);
+                for p in qpos { b_qpos.push(base + p); }
+            }
+            tr.zero_grad();
+            let _ = tr.forward_backward_masked(&b_toks, &b_tgts, &b_qpos, batch, seq_len);
+            let lr = cosine_lr(step, 1200, 4e-3, 50);
+            tr.step_opt(lr, 0.01, 1.0, 1.0);
+        }
+        let a512 = eval_mqar(&mut tr, 512, 64, 12, 32, 9101);
+        let a2k  = eval_mqar(&mut tr, 2048, 64, 12, 32, 9102);
+        let a4k  = eval_mqar(&mut tr, 4096, 64, 12, 32, 9103);
+        println!(
+            "  {:<28} | L=512: {:5.1}% | L=2048: {:5.1}% | L=4096: {:5.1}%",
+            name, a512, a2k, a4k
         );
     }
 }

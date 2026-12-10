@@ -295,6 +295,8 @@ struct GridBlock {
     mes_bank_cap: usize,
     mes_tau: f32,
     mes_use_key_shift: bool,
+    mes_indep_swa_ks: bool,
+    mes_use_lse_merge: bool,
     mes_fixed_beta: Option<f32>,
     global_key_shift: bool,
     spec: FfnSpec,
@@ -414,7 +416,7 @@ impl GridBlock {
 
         Self {
             dim, n_heads, head_dim, swa_window, blk_sz, attn_kind, swa_only: false,
-            pure_global: false, mes_bank_cap: 256, mes_tau: 0.70, mes_use_key_shift: true, mes_fixed_beta: None,
+            pure_global: false, mes_bank_cap: 256, mes_tau: 0.70, mes_use_key_shift: true, mes_indep_swa_ks: false, mes_use_lse_merge: false, mes_fixed_beta: None,
             global_key_shift: false,
             spec,
             norm1: Buf::from_slice(&vec![1.0; dim]),
@@ -922,6 +924,15 @@ impl FfnGridTrainer {
         }
     }
 
+    /// Place global/MES-KV attention on every `stride`-th layer (1-indexed: stride-1, 2*stride-1, ...);
+    /// all other layers use SWA-only. E.g. stride=3 on 12L -> 4 MES-KV layers (3:1 SWA:MES ratio).
+    pub fn set_global_stride(&mut self, stride: usize) {
+        let s = stride.max(1);
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            b.swa_only = ((i + 1) % s) != 0;
+        }
+    }
+
     pub fn set_pure_global(&mut self, pure: bool) {
         for b in self.blocks.iter_mut() {
             b.pure_global = pure;
@@ -934,6 +945,13 @@ impl FfnGridTrainer {
             b.mes_tau = tau;
             b.mes_use_key_shift = use_key_shift;
             b.mes_fixed_beta = fixed_beta;
+        }
+    }
+
+    pub fn set_mes_v29(&mut self, indep_swa_ks: bool, use_lse_merge: bool) {
+        for b in &mut self.blocks {
+            b.mes_indep_swa_ks = indep_swa_ks;
+            b.mes_use_lse_merge = use_lse_merge;
         }
     }
 
@@ -1125,7 +1143,7 @@ impl FfnGridTrainer {
         } else {
             None
         };
-        if b.global_key_shift && (b.attn_kind == AttnKind::FullCausal || b.swa_only) {
+        if b.global_key_shift && (b.attn_kind == AttnKind::FullCausal || b.swa_only || (b.attn_kind == AttnKind::MesKv && b.mes_indep_swa_ks)) {
             let mut q_pre = Buf::uninit(q_rot.len());
             q_pre.copy_range_from(0, &q_rot, 0, q_rot.len());
             let mut k_pre = Buf::uninit(k_rot.len());
@@ -1133,6 +1151,10 @@ impl FfnGridTrainer {
             let sl = backend::linear(&h1, &b.ks_w, rows, d, b.n_heads);
             k_rot = backend::mes_key_shift_fwd(&k_pre, &q_pre, &sl, batch, seq_len, b.n_heads, b.head_dim);
             ks_tape = Some((q_pre, k_pre, sl));
+        } else if b.global_key_shift && b.attn_kind == AttnKind::MesKv && !b.swa_only {
+            if let Some((_, Some(_), _, _, Some(ref k_mes), _, _, _, _)) = mes_kv_pre {
+                k_rot.copy_range_from(0, k_mes, 0, k_rot.len());
+            }
         }
         backend::rope_inplace_batched(&mut q_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
         backend::rope_inplace_batched(&mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
@@ -1194,10 +1216,19 @@ impl FfnGridTrainer {
                         (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None, None, None, None, None)
                     };
                     let gglb = backend::linear(&h1, &b.gate_glb_w, rows, d, b.n_heads);
-                    let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
                     if b.pure_global && b.attn_kind == AttnKind::MesKv {
+                        let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
                         (Buf::zeros(1), Buf::zeros(1), kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), None, Some(gglb), m_blog, m_slog, m_qn, m_kn, m_km, m_tape, m_stape, None, g_lm)
+                    } else if b.attn_kind == AttnKind::MesKv && b.mes_use_lse_merge {
+                        let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, Some(b.swa_window));
+                        let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
+                        let attn_out = backend::mes_lse_merge_fwd(
+                            &o_swa, &lse_swa, &o_lm, &lse_lm, &gloc, &gglb,
+                            batch, seq_len, b.n_heads, b.head_dim,
+                        );
+                        (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_qn, m_kn, m_km, m_tape, m_stape, None, attn_out)
                     } else {
+                        let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
                         let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, Some(b.swa_window));
                         let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
                         let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
@@ -1640,32 +1671,62 @@ impl FfnGridTrainer {
                 let o_lm = tape.o_lm.as_ref().unwrap();
                 let lse_lm = tape.lse_lm.as_ref().unwrap();
 
-                let (do_lm, dgglb) = backend::head_gate_bwd(o_lm, gglb, &d_attn_out, rows, b.n_heads, b.head_dim);
-                let mut dh1_g = backend::linear_backward(&dgglb, &tape.h1, &b.gate_glb_w, &mut g.gate_glb_w, rows, d, b.n_heads);
-
-                let (mut dq_swa, mut dk_swa, mut dv_swa) = if b.pure_global && b.attn_kind == AttnKind::MesKv {
-                    (Buf::zeros(tape.q_rot.len()), Buf::zeros(tape.k_rot.len()), Buf::zeros(tape.v_eff.len()))
-                } else {
+                let use_lse = b.attn_kind == AttnKind::MesKv && b.mes_use_lse_merge && !b.pure_global;
+                let (o_union_opt, do_lm, mut dh1_g, mut dq_swa, mut dk_swa, mut dv_swa) = if use_lse {
                     let gloc = tape.gloc.as_ref().unwrap();
-                    let (do_swa, dgloc) = backend::head_gate_bwd(&tape.o_swa, gloc, &d_attn_out, rows, b.n_heads, b.head_dim);
+                    let (o_union, do_swa, do_lm, dgloc, dgglb) = backend::mes_lse_merge_bwd(
+                        &tape.o_swa, &tape.lse_swa, o_lm, lse_lm, gloc, gglb, &d_attn_out,
+                        tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                    );
+                    let dh1_glb = backend::linear_backward(&dgglb, &tape.h1, &b.gate_glb_w, &mut g.gate_glb_w, rows, d, b.n_heads);
                     let dh1_loc = backend::linear_backward(&dgloc, &tape.h1, &b.gate_loc_w, &mut g.gate_loc_w, rows, d, b.n_heads);
-                    dh1_g = backend::axpy(&dh1_g, &dh1_loc, 1.0);
-                    backend::online_sdpa_backward_batched(
-                        &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
+                    let dh1_g = backend::axpy(&dh1_glb, &dh1_loc, 1.0);
+                    let (dq_s, dk_s, dv_s) = backend::online_sdpa_backward_batched(
+                        &tape.q_rot, &tape.k_rot, &tape.v_eff, &o_union, &do_swa, &tape.lse_swa,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
-                    )
+                    );
+                    (Some(o_union), do_lm, dh1_g, dq_s, dk_s, dv_s)
+                } else {
+                    let (do_lm, dgglb) = backend::head_gate_bwd(o_lm, gglb, &d_attn_out, rows, b.n_heads, b.head_dim);
+                    let mut dh1_g = backend::linear_backward(&dgglb, &tape.h1, &b.gate_glb_w, &mut g.gate_glb_w, rows, d, b.n_heads);
+                    let (dq_s, dk_s, dv_s) = if b.pure_global && b.attn_kind == AttnKind::MesKv {
+                        (Buf::zeros(tape.q_rot.len()), Buf::zeros(tape.k_rot.len()), Buf::zeros(tape.v_eff.len()))
+                    } else {
+                        let gloc = tape.gloc.as_ref().unwrap();
+                        let (do_swa, dgloc) = backend::head_gate_bwd(&tape.o_swa, gloc, &d_attn_out, rows, b.n_heads, b.head_dim);
+                        let dh1_loc = backend::linear_backward(&dgloc, &tape.h1, &b.gate_loc_w, &mut g.gate_loc_w, rows, d, b.n_heads);
+                        dh1_g = backend::axpy(&dh1_g, &dh1_loc, 1.0);
+                        backend::online_sdpa_backward_batched(
+                            &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
+                            tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
+                        )
+                    };
+                    (None, do_lm, dh1_g, dq_s, dk_s, dv_s)
                 };
+                let o_lm_bwd = o_union_opt.as_ref().unwrap_or(o_lm);
                 let unb_chunk_sz = b.swa_window.clamp(32, 256);
                 let dq_lm = if b.attn_kind == AttnKind::MesKv {
                     if !b.pure_global {
                         backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                         backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                        if b.global_key_shift && b.mes_indep_swa_ks {
+                            if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
+                                let mut dk_swa_orig = Buf::zeros(k_pre.len());
+                                let dsl = backend::mes_key_shift_bwd(
+                                    k_pre, q_pre, sl, &dk_swa, &mut dk_swa_orig, &mut dq_swa,
+                                    tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                                );
+                                let dh1_ks = backend::linear_backward(&dsl, &tape.h1, &b.ks_w, &mut g.ks_w, rows, d, b.n_heads);
+                                dh1_g = backend::axpy(&dh1_g, &dh1_ks, 1.0);
+                                dk_swa = dk_swa_orig;
+                            }
+                        }
                     }
                     let qn = tape.mes_q_nope.as_ref().unwrap();
                     match mes_bwd_opt {
                         MesLoopBwdOpt::SharedRead(shared_tape, ext_gk, ext_gv) => {
                             backend::mes_kv_readonly_bwd(
-                                qn, shared_tape, o_lm, &do_lm, lse_lm,
+                                qn, shared_tape, o_lm_bwd, &do_lm, lse_lm,
                                 Some(ext_gk), Some(ext_gv),
                                 tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                             )
@@ -1679,14 +1740,20 @@ impl FfnGridTrainer {
                                 tape.mes_beta_logit.as_ref().unwrap(),
                                 tape.mes_shared_tape.as_ref().unwrap(),
                                 Some(ext_gk), Some(ext_gv),
-                                o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
+                                o_lm_bwd, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
                                 tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                             );
                             if let Some(s_logit) = tape.mes_shift_logit.as_ref() {
+                                let (dk_for_ks, mut dk_base) = if b.global_key_shift && !b.mes_indep_swa_ks {
+                                    (backend::axpy(&dk_mes, &dk_swa, 1.0), Buf::zeros(kn.len()))
+                                } else {
+                                    (dk_mes, dk_swa)
+                                };
                                 let dshift_logit = backend::mes_key_shift_bwd(
-                                    kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
+                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes,
                                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                                 );
+                                dk_swa = dk_base;
                                 let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
                                 dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
                             } else {
@@ -1706,14 +1773,20 @@ impl FfnGridTrainer {
                                 qn, k_mes, &tape.v_eff,
                                 tape.mes_beta_logit.as_ref().unwrap(),
                                 tape.mes_tape.as_ref().unwrap(),
-                                o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
+                                o_lm_bwd, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
                                 tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                             );
                             if let Some(s_logit) = tape.mes_shift_logit.as_ref() {
+                                let (dk_for_ks, mut dk_base) = if b.global_key_shift && !b.mes_indep_swa_ks {
+                                    (backend::axpy(&dk_mes, &dk_swa, 1.0), Buf::zeros(kn.len()))
+                                } else {
+                                    (dk_mes, dk_swa)
+                                };
                                 let dshift_logit = backend::mes_key_shift_bwd(
-                                    kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
+                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes,
                                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                                 );
+                                dk_swa = dk_base;
                                 let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
                                 dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
                             } else {

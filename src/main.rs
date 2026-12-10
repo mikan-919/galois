@@ -1213,6 +1213,14 @@ fn main() {
         mes_paper_bench::run_flagship_38m_cli(&args[2..]);
         return;
     }
+    if args.len() > 1 && args[1] == "mes-paper-prof" {
+        mes_paper_bench::run_prof_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-ratio" {
+        mes_paper_bench::run_ratio_cli(&args[2..]);
+        return;
+    }
     if args.len() > 1 && args[1] == "probe-merge" {
         let ckpt = &args[2];
         let val_path = &args[3];

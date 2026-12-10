@@ -8,13 +8,13 @@ All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)
 
 ## Core Idea
 
-1. **Query-Aligned Key-Shift (1-Layer Induction Primitive)**
+1. **Shared Query-Aligned Key-Shift (1-Layer Induction Primitive)**
    $$k^{\text{mes}}_t = \cos\!\left(\tfrac{\pi}{2} s_t\right) k_t + \sin\!\left(\tfrac{\pi}{2} s_t\right) q_{t-1}, \qquad s_t = \sigma(W_s h_t)$$
-   Strictly causal ($q_{t-1}$ only) and adds $<0.15\%$ parameters. In a $2\times 4$ factorial confounder check, Key-Shift improves Full Causal LM by `-0.0852` (5M) / `-0.1380` (38M) and lifts MQAR-64 from `5.7%` to `100.0%` — **but gives zero benefit to Gated DeltaNet (`+0.0012` LM, `1.3%` MQAR)**, showing that Key-Shift requires sharp Softmax explicit KV memory.
+   Strictly causal ($q_{t-1}$ only) and shared across both the local SWA and global MES-KV branches (zero extra parameters). In a $2\times 4$ factorial confounder check, Key-Shift improves Full Causal LM by `-0.0852` (5M) / `-0.1433` (38M) and lifts MQAR-64 from `5.7%` to `100.0%` — **but gives zero benefit to Gated DeltaNet (`+0.0012` LM, `1.3%` MQAR)**, showing that Key-Shift requires sharp Softmax explicit KV memory.
 2. **Fixed-Capacity NoPE Eviction Slot Bank (`bank_cap = 256`)**
-   Stores compressed $(K, V)$ slots without RoPE, updated chunk-wise with learned write importance $\beta_t = \sigma(W_\beta h_t)$, cosine similarity threshold $\tau = 0.85$, and utility-based eviction. Yields strictly $O(1)$ recurrent/KV memory (**8.00 MB** per sequence at `d=512, 12L` vs **3,072 MB** for Full Causal at 128K, **-99.7%**) and **100.0% zero-shot length extrapolation** up to `16×` training length (`512 -> 8192`).
-3. **Custom `SMEM64` CUDA Kernel (`kernels/galois_kernels.cu`)**
-   Caches BF16 bank keys in shared memory (`36.8 KB < 48 KB`) with 8-warp parallel similarity & eviction (`k_mes_update_chunk_smem64`), achieving **3.0×–3.7×** prefill speedup at `head_dim=64` and faster training throughput than Gated DeltaNet (`22,105` vs `20,956 tok/s` at 38M).
+   Stores compressed $(K, V)$ slots without RoPE, updated chunk-wise with learned write importance $\beta_t = \sigma(W_\beta h_t)$, cosine similarity threshold $\tau = 0.85$, and utility-based eviction. Yields strictly $O(1)$ recurrent/KV memory (**8.00 MB** at 10/12 layers or **5.00 MB** at 4/12 `3:1` stride vs **3,072 MB** for Full Causal at 128K, **-99.7% / -99.8%**) and **100.0% zero-shot length extrapolation** up to `16×` training length (`512 -> 8192`).
+3. **Custom `SMEM64` & Sync-Free Rewind CUDA Kernels (`kernels/galois_kernels.cu`)**
+   XOR-swizzled bank-conflict-free unit-normalized BF16x2 SMEM keys (`k_mes_update_chunk_smem64`), 8-warp deferred Value-bank updates, and sync-free slot-partitioned backward rewind (`k_mes_rewind_chunk_bwd_waves64`). Achieves **31,622 tok/s** training at 38M (`4/12`, **93.7%** of FullCausal) and **2.62× faster prefill than FullCausal at 32K** (crossover at `~9K` for `4/12`, `~19–20K` for `10/12`).
 
 ---
 
@@ -24,33 +24,45 @@ All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)
 
 | Model | Params | tok/s | 1k-Step Val ↓ | vs Full (+KS) | WC@45s ↓ | WC@90s ↓ | KV Mem @128K |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| FullCausal-38M (no KS) | 37.90M | 32,561 | 1.3571 | +0.1380 | 1.6060 | 1.4261 | 3,072.00 MB |
-| **FullCausal-38M (+ KS)** | 37.95M | 32,219 | **1.2191** | — | **1.4208** | **1.2690** | 3,072.00 MB |
-| SWA-Only-38M (+ KS) | 38.15M | 32,345 | 1.2884 | +0.0692 | 1.4934 | 1.3506 | 2.00 MB |
-| Hybrid-GDN-38M (+ KS) | 38.15M | 20,956 | 1.3842 | +0.1651 | 1.8856 | 1.5885 | 4.25 MB |
-| **Hybrid-MES-KV-38M (+KS, $\tau=0.85$)** | 38.10M | **22,105** | **1.2434** | **+0.0243** | **1.5529** | **1.3973** | **8.00 MB (-99.7%)** |
+| FullCausal-38M (no KS) | 37.90M | 34,879 | 1.3585 | +0.1433 | 1.5782 | 1.4058 | 3,072.00 MB |
+| **FullCausal-38M (+ KS)** | 37.95M | 33,763 | **1.2152** | — | **1.4074** | **1.2575** | 3,072.00 MB |
+| SWA-Only-38M (+ KS) | 38.15M | 36,549 | 1.2916 | +0.0764 | 1.4721 | 1.3259 | 2.00 MB |
+| Hybrid-GDN-38M (+ KS) | 38.15M | 23,375 | 1.3872 | +0.1721 | 1.8570 | 1.5545 | 4.25 MB |
+| **Hybrid-MES-KV-38M (10/12, +KS)** | 38.15M | **27,430** | **1.2192** | **+0.0040** | 1.4634 | 1.3240 | **8.00 MB (-99.7%)** |
+| **Hybrid-MES-KV-38M (4/12, 3:1, +KS)** | 38.15M | **31,622** | **1.2231** | **+0.0079** | **1.4150** | **1.2879** | **5.00 MB (-99.8%)** |
 
-### 2. Key-Shift Confounder Check (`d=256, H=4, 6L, seq=512, W=64, 1500 steps`)
+At `seq=1024`, `Hybrid-MES-KV (10/12, +KS)` recovers **94.8%** of the `SWA → FullCausal` gap (`+0.0040` from `FullCausal (+KS)`) and beats `Hybrid-GDN (+KS)` by **`-0.1680`**. At `4/12 (3:1)`, it runs at **93.7%** of `FullCausal (+KS)` training speed while recovering **89.7%** of the gap.
+
+### 2. Long-Context Prefill Crossover (`38M, d=512, H=8 [hd=64], 12L, W=128, B=1, RTX 5060 Ti`)
+
+| Seq Len | FullCausal-38M | Hybrid-GDN (10/12) | Hybrid-MES (10/12) | **Hybrid-MES (4/12, 3:1)** | KV Saving (10L / 4L) |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 9.7 ms | 18.1 ms | 26.7 ms | 16.0 ms (`63.8k t/s`) | -66.7% / -79.2% |
+| 4,096 | 36.4 ms | 69.5 ms | 119.7 ms | 66.4 ms (`61.7k t/s`) | -91.7% / -94.8% |
+| 8,192 | 133.3 ms | 141.1 ms | 254.1 ms | 143.7 ms (`57.0k t/s`) | -95.8% / -97.4% |
+| 16,384 | 431.3 ms | 311.4 ms | 516.3 ms | **289.5 ms (`1.49×` vs Full)** | -97.9% / -98.7% |
+| 32,768 | 1,527.1 ms | 569.2 ms | **1,046.1 ms (`1.46×` vs Full)** | **582.2 ms (`2.62×` vs Full)** | -99.0% / -99.3% |
+
+### 3. Key-Shift Confounder Check & Architecture Ablations (`d=256, H=4, 6L, seq=512, W=64, 1500 steps`)
 
 | Architecture | LM Val (no KS) | LM Val (+ KS) | KS Delta | MQAR-64 `@512` (+KS) | MQAR-64 `@4096` (+KS, 8×) |
 |---|---:|---:|---:|---:|---:|
-| FullCausal | 1.3849 | 1.2998 | -0.0852 | **100.0%** | **1.0%** (collapses) |
+| FullCausal | 1.3849 | 1.3018 | -0.0831 | **100.0%** | **1.0%** (collapses) |
 | SWA-Only (`W=64`) | 1.3783 | 1.3540 | -0.0243 | — | — |
 | Hybrid-GDN (`2+4`) | 1.3872 | 1.3884 | +0.0012 | 1.3% | 1.0% |
-| **Hybrid-MES-KV (`2+4`, $\tau=0.85$)** | **1.3767** | **1.2889** | **-0.0878** | **100.0%** | **100.0%** |
+| **Hybrid-MES-KV (`4/6`, Shared KS)** | **1.3767** | **1.2857** | **-0.0910** | **100.0%** | **100.0%** |
+| **Hybrid-MES-KV (`2/6`, 3:1, Shared KS)** | — | **1.2854** | — | — | — |
 
-### 3. Associative Recall, Capacity Scaling & Systems (`RTX 5060 Ti, B=1`)
-
-- **Zero-Shot Length Extrapolation (`MQAR-32`, train `seq=512` → eval `512..8192`)**: MES-KV achieves **100.0% / 100.0% / 100.0% / 100.0% / 100.0%** across `512 / 1024 / 2048 / 4096 / 8192` (FullCausal: `5.9% → 2.1%`, GDN: `5.2% → 1.0%`).
-- **Zero-Shot Capacity Scaling (`MQAR-64` trained with `C=256` → eval `MQAR-128 @ L=1024`)**: **100.0%** at `C=256`, `C=512`, and `C=1024` (learned $\beta$ filters out non-value tokens).
-- **Prefill Throughput (`38M, d=512, hd=64, B=1` with `SMEM64`)**: `41.1 ms (24,908 t/s)` at `1K` → `401.6 ms (20,397 t/s)` at `8K` (3.0×–3.7× over the global-memory fallback).
+- **Shared KS + AddGate vs. Variants (6L, all +KS)**: `SharedKS + AddGate` (`1.2857`) outperforms `SharedKS + LSE-Merge` (`1.2870`), `IndepKS + AddGate` (`1.2871`), and `IndepKS + LSE-Merge` (`1.2886`).
+- **Zero-Shot Length Extrapolation (`MQAR-32`, train `seq=512` → eval `512..8192`)**: MES-KV achieves **100.0% / 100.0% / 100.0% / 100.0% / 100.0%** across `512 / 1024 / 2048 / 4096 / 8192` (FullCausal: `5.9% → 2.1%`, GDN: `5.2% → 1.0%`). Requires `>= 2` MES-KV layers for multi-hop recall (`3/4` layers: `98.4%/96.9%/97.9%`; `1/4` layer collapses to `1.6%`).
+- **Zero-Shot Capacity Scaling (`MQAR-64` trained with `C=256` → eval `MQAR-128 @ L=1024`)**: **100.0%** at `C=256`, `C=512`, and `C=1024`.
 
 ---
 
 ## Honest Limitations & Caveats
 
-1. **In-Distribution Gap vs. `FullCausal (+KS)`**: At `38M, seq=1024`, `FullCausal (+KS)` remains `0.0243` lower in validation loss (`1.2191` vs `1.2434`) and `1.45×` faster to train; MES-KV trades this small in-distribution gap for constant `8 MB` KV memory and `16×` zero-shot length extrapolation.
-2. **Multi-Overwrite State Tracking (`16 keys × 6 overwrites = 96 writes`)**: Remains low across all 4-layer models (`MES-KV: 9.4% @512 / 14.1% @2048`, `GDN: 6.0%`, `FullCausal: 2.3%`). Cosine slot merging blends old and new values rather than performing exact key-value replacement; aggressive delta-style value scaling (`1 - exp(-4α)`) degraded MQAR-64 and LM.
+1. **In-Distribution Gap vs. `FullCausal (+KS)`**: At `38M, seq=1024` (4:1 slot compression), `FullCausal (+KS)` retains a small `0.0040` validation edge (`1.2152` vs `1.2192` for 10/12; `1.2231` for 4/12) and `1.07×` faster training vs `4/12`; MES-KV trades this tiny short-context gap for `O(1)` memory (`-99.8%` at 128K), `2.62×` faster 32K prefill, and `16×` zero-shot length extrapolation.
+2. **Multi-Overwrite State Tracking (`16 keys × 6 overwrites = 96 writes`)**: Remains low across all 4-layer models (`MES-KV: 9.4% @512 / 14.1% @2048`, `GDN: 6.0%`, `FullCausal: 2.3%`). Cosine slot merging blends old and new values rather than performing exact key-value replacement.
 3. **Scale & Tokenization**: Current experiments evaluate byte-level (`vocab=256`) models up to `38M` parameters. BPE tokenization, `100M+` scaling, and combining MES-KV with channel-compression methods such as MLA remain future work.
 
 ---
