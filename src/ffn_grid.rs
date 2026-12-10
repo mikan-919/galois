@@ -26,6 +26,30 @@ pub enum AttnKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopMode {
+    None,
+    /// Loop 0 writes and snapshots the MES-KV bank; Loops 1..K-1 query it read-only
+    /// with exact end-to-end gradient flow into Loop 0's bank write.
+    SharedBank,
+    /// Every loop runs full MES-KV write+read; Loops 1..K-1 share a fixed conservative
+    /// write-gate bias (`-1.5` added to `beta_logit`) so all `l >= 1` share one extrapolatable operator.
+    FullWrite,
+}
+
+enum MesLoopFwdOpt<'a> {
+    Standard,
+    SharedWrite,
+    SharedRead(&'a backend::MesKvSharedTape),
+    FullWriteOffset(f32),
+}
+
+enum MesLoopBwdOpt<'a> {
+    Standard,
+    SharedWrite(&'a Buf, &'a Buf),
+    SharedRead(&'a backend::MesKvSharedTape, &'a mut Buf, &'a mut Buf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfnKind {
     Relu2,
     SharedMoe,
@@ -608,6 +632,7 @@ struct GridTape {
     mes_k_nope: Option<Buf>,
     mes_k_mes: Option<Buf>,
     mes_tape: Option<backend::MesKvTape>,
+    mes_shared_tape: Option<backend::MesKvSharedTape>,
     attn_out: Buf,
     x1: Buf,
     h2: Buf,
@@ -740,6 +765,8 @@ pub struct FfnGridTrainer {
     pub local_blocks: bool,
     pub stateful_kv: bool,
     pub bank_cap: usize,
+    pub loop_mode: LoopMode,
+    pub loop_iters: usize,
     pub reset_lanes: Vec<i32>,
     st_bk: Vec<Buf>,
     st_bv: Vec<Buf>,
@@ -814,6 +841,8 @@ impl FfnGridTrainer {
             local_blocks: false,
             stateful_kv: false,
             bank_cap: 0,
+            loop_mode: LoopMode::None,
+            loop_iters: 1,
             reset_lanes: Vec::new(),
             st_bk: Vec::new(),
             st_bv: Vec::new(),
@@ -873,6 +902,16 @@ impl FfnGridTrainer {
         x: &Buf, batch: usize, seq_len: usize, v_first: Option<&Buf>, update_bias: bool,
         stateful_bank: Option<(&mut Buf, &mut Buf, &mut Buf, &mut Buf, &mut Buf, &[i32], usize)>,
     ) -> (Buf, GridTape, Buf) {
+        Self::forward_block_ex(b, moe_bank, engram_raw, x, batch, seq_len, v_first, update_bias, stateful_bank, MesLoopFwdOpt::Standard)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_block_ex(
+        b: &mut GridBlock, moe_bank: Option<&MoeBank>, engram_raw: Option<&Buf>,
+        x: &Buf, batch: usize, seq_len: usize, v_first: Option<&Buf>, update_bias: bool,
+        stateful_bank: Option<(&mut Buf, &mut Buf, &mut Buf, &mut Buf, &mut Buf, &[i32], usize)>,
+        mes_opt: MesLoopFwdOpt<'_>,
+    ) -> (Buf, GridTape, Buf) {
         let rows = batch * seq_len;
         let d = b.dim;
         let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
@@ -918,65 +957,97 @@ impl FfnGridTrainer {
             None
         };
         let mes_kv_pre = if b.attn_kind == AttnKind::MesKv && !b.swa_only {
-            let beta_logit = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
-            let shift_logit = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
-            let k_mes = backend::mes_key_shift_fwd(&k_rot, &q_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
-            let (mtape, o_mes, lse_mes) = backend::mes_kv_fwd(
-                &q_rot, &k_mes, &v_eff, &beta_logit,
-                batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
-            );
-            let mut qn_save = Buf::uninit(q_rot.len());
-            qn_save.copy_range_from(0, &q_rot, 0, q_rot.len());
-            let mut kn_save = Buf::uninit(k_rot.len());
-            kn_save.copy_range_from(0, &k_rot, 0, k_rot.len());
-            Some((beta_logit, shift_logit, qn_save, kn_save, k_mes, mtape, o_mes, lse_mes))
+            match mes_opt {
+                MesLoopFwdOpt::SharedRead(shared_tape) => {
+                    let (o_mes, lse_mes) = backend::mes_kv_readonly_fwd(
+                        &q_rot, shared_tape, batch, seq_len, b.n_heads, b.head_dim,
+                    );
+                    let mut qn_save = Buf::uninit(q_rot.len());
+                    qn_save.copy_range_from(0, &q_rot, 0, q_rot.len());
+                    Some((None, None, Some(qn_save), None, None, None, None, o_mes, lse_mes))
+                }
+                MesLoopFwdOpt::SharedWrite => {
+                    let beta_logit = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
+                    let shift_logit = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
+                    let k_mes = backend::mes_key_shift_fwd(&k_rot, &q_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
+                    let (stape, o_mes, lse_mes) = backend::mes_kv_fwd_shared(
+                        &q_rot, &k_mes, &v_eff, &beta_logit,
+                        batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
+                    );
+                    let mut qn_save = Buf::uninit(q_rot.len());
+                    qn_save.copy_range_from(0, &q_rot, 0, q_rot.len());
+                    let mut kn_save = Buf::uninit(k_rot.len());
+                    kn_save.copy_range_from(0, &k_rot, 0, k_rot.len());
+                    Some((Some(beta_logit), Some(shift_logit), Some(qn_save), Some(kn_save), Some(k_mes), None, Some(stape), o_mes, lse_mes))
+                }
+                MesLoopFwdOpt::Standard | MesLoopFwdOpt::FullWriteOffset(_) => {
+                    let beta_raw = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
+                    let beta_logit = if let MesLoopFwdOpt::FullWriteOffset(off) = mes_opt {
+                        let bias = Buf::from_slice(&vec![off; b.n_heads]);
+                        backend::add_bias(&beta_raw, &bias, b.n_heads)
+                    } else {
+                        beta_raw
+                    };
+                    let shift_logit = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
+                    let k_mes = backend::mes_key_shift_fwd(&k_rot, &q_rot, &shift_logit, batch, seq_len, b.n_heads, b.head_dim);
+                    let (mtape, o_mes, lse_mes) = backend::mes_kv_fwd(
+                        &q_rot, &k_mes, &v_eff, &beta_logit,
+                        batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
+                    );
+                    let mut qn_save = Buf::uninit(q_rot.len());
+                    qn_save.copy_range_from(0, &q_rot, 0, q_rot.len());
+                    let mut kn_save = Buf::uninit(k_rot.len());
+                    kn_save.copy_range_from(0, &k_rot, 0, k_rot.len());
+                    Some((Some(beta_logit), Some(shift_logit), Some(qn_save), Some(kn_save), Some(k_mes), Some(mtape), None, o_mes, lse_mes))
+                }
+            }
         } else {
             None
         };
         backend::rope_inplace_batched(&mut q_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
         backend::rope_inplace_batched(&mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
 
-        let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, attn_out) = match b.attn_kind {
+        let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, attn_out) = match b.attn_kind {
             AttnKind::FullCausal => {
                 let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, None);
                 let mut ao = Buf::uninit(o.len());
                 ao.copy_range_from(0, &o, 0, o.len());
-                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
+                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
             }
             AttnKind::GatedDsca | AttnKind::LiftingDsca | AttnKind::KvMergeDsca | AttnKind::KvMergeUnb | AttnKind::MesKv => {
                 let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, Some(b.swa_window));
                 if b.swa_only {
                     let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
                     let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
-                    (o_swa, lse_swa, None, None, None, None, None, None, None, None, Some(gloc), None, None, None, None, None, None, None, g_swa)
+                    (o_swa, lse_swa, None, None, None, None, None, None, None, None, Some(gloc), None, None, None, None, None, None, None, None, g_swa)
                 } else {
-                    let (kb, vb, kv_bs, kv_bp, kv_as, pi, o_lm, lse_lm, m_blog, m_slog, m_qn, m_kn, m_km, m_tape) = if let Some((blog, slog, qns, kns, kmes, mtape, o, lse)) = mes_kv_pre {
-                        (None, None, None, None, None, None, o, lse, Some(blog), Some(slog), Some(qns), Some(kns), Some(kmes), Some(mtape))
+                    let (kb, vb, kv_bs, kv_bp, kv_as, pi, o_lm, lse_lm, m_blog, m_slog, m_qn, m_kn, m_km, m_tape, m_stape) = if let Some((blog, slog, qns, kns, kmes, mtape, stape, o, lse)) = mes_kv_pre {
+                        (None, None, None, None, None, None, o, lse, blog, slog, qns, kns, kmes, mtape, stape)
                     } else if let Some((asg, hact, hbp, o, lse)) = kvmerge_unb_pre {
-                        (Some(hact), Some(hbp), None, None, Some(asg), None, o, lse, None, None, None, None, None, None)
+                        (Some(hact), Some(hbp), None, None, Some(asg), None, o, lse, None, None, None, None, None, None, None)
                     } else if b.attn_kind == AttnKind::KvMergeDsca {
                         let qn = q_nope_opt.as_ref().unwrap();
                         let kn = k_nope_opt.as_ref().unwrap();
                         let (bk, bv, bs, bp, asg, o, lse) = backend::kvmerge_attn_fwd(
                             qn, kn, &v_eff, batch, seq_len, b.n_heads, b.head_dim, 64, 0.50,
                         );
-                        (Some(bk), Some(bv), Some(bs), Some(bp), Some(asg), None, o, lse, None, None, None, None, None, None)
+                        (Some(bk), Some(bv), Some(bs), Some(bp), Some(asg), None, o, lse, None, None, None, None, None, None, None)
                     } else if b.attn_kind == AttnKind::LiftingDsca {
                         let (kb, vb, pi, o, lse) = backend::lifting_landmark_attn_fwd(
                             &q_rot, &k_rot, &v_eff, &b.lift_w, &b.lift_pos, &b.lift_gamma,
                             batch, seq_len, b.n_heads, b.head_dim, b.blk_sz,
                         );
-                        (Some(kb), Some(vb), None, None, None, Some(pi), o, lse, None, None, None, None, None, None)
+                        (Some(kb), Some(vb), None, None, None, Some(pi), o, lse, None, None, None, None, None, None, None)
                     } else {
                         let (kb, vb, o, lse) = backend::landmark_attn_fwd(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, b.blk_sz);
-                        (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None, None, None, None)
+                        (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None, None, None, None, None)
                     };
                     let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
                     let gglb = backend::linear(&h1, &b.gate_glb_w, rows, d, b.n_heads);
                     let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
                     let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
                     let attn_out = backend::axpy(&g_swa, &g_lm, 1.0);
-                    (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_qn, m_kn, m_km, m_tape, attn_out)
+                    (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_qn, m_kn, m_km, m_tape, m_stape, attn_out)
                 }
             }
         };
@@ -1155,7 +1226,7 @@ impl FfnGridTrainer {
             batch, seq_len, x: xc, h1, q_raw, k_raw, v_raw, v_eff, q_rot, k_rot,
             q_nope: q_nope_opt.as_ref().map(backend::pack_bf16),
             k_nope: None,
-            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, attn_out, x1, h2,
+            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, attn_out, x1, h2,
             dense_u, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
         };
         (x2, tape, v_raw_ret)
@@ -1165,10 +1236,26 @@ impl FfnGridTrainer {
     fn backward_block(
         b: &GridBlock, moe_bank: Option<&MoeBank>, engram_raw: Option<&Buf>,
         tape: &GridTape, dx2: &Buf,
+        g: &mut GridGrads, g_moe_bank: Option<&mut MoeBankGrads>,
+        d_engram_raw: Option<&mut Buf>,
+        v_first: Option<&Buf>, dv_first_acc: Option<&mut Buf>, dv_first_in: Option<&Buf>,
+        stateful_final_bank: Option<(&Buf, &Buf, &Buf, usize)>,
+    ) -> Buf {
+        Self::backward_block_ex(
+            b, moe_bank, engram_raw, tape, dx2, g, g_moe_bank, d_engram_raw,
+            v_first, dv_first_acc, dv_first_in, stateful_final_bank, MesLoopBwdOpt::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backward_block_ex(
+        b: &GridBlock, moe_bank: Option<&MoeBank>, engram_raw: Option<&Buf>,
+        tape: &GridTape, dx2: &Buf,
         g: &mut GridGrads, mut g_moe_bank: Option<&mut MoeBankGrads>,
         mut d_engram_raw: Option<&mut Buf>,
         v_first: Option<&Buf>, mut dv_first_acc: Option<&mut Buf>, dv_first_in: Option<&Buf>,
         stateful_final_bank: Option<(&Buf, &Buf, &Buf, usize)>,
+        mes_bwd_opt: MesLoopBwdOpt<'_>,
     ) -> Buf {
         let rows = tape.batch * tape.seq_len;
         let d = b.dim;
@@ -1345,26 +1432,60 @@ impl FfnGridTrainer {
                     backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                     backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                     let qn = tape.mes_q_nope.as_ref().unwrap();
-                    let kn = tape.mes_k_nope.as_ref().unwrap();
-                    let k_mes = tape.mes_k_mes.as_ref().unwrap();
-                    let s_logit = tape.mes_shift_logit.as_ref().unwrap();
-                    let mut dk_mes = Buf::zeros(kn.len());
-                    let (mut dq_mes, dbeta_logit) = backend::mes_kv_bwd(
-                        qn, k_mes, &tape.v_eff,
-                        tape.mes_beta_logit.as_ref().unwrap(),
-                        tape.mes_tape.as_ref().unwrap(),
-                        o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
-                        tape.batch, tape.seq_len, b.n_heads, b.head_dim,
-                    );
-                    let dshift_logit = backend::mes_key_shift_bwd(
-                        kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
-                        tape.batch, tape.seq_len, b.n_heads, b.head_dim,
-                    );
-                    let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
-                    let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
-                    dh1_g = backend::axpy(&dh1_g, &dh1_beta, 1.0);
-                    dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
-                    dq_mes
+                    match mes_bwd_opt {
+                        MesLoopBwdOpt::SharedRead(shared_tape, ext_gk, ext_gv) => {
+                            backend::mes_kv_readonly_bwd(
+                                qn, shared_tape, o_lm, &do_lm, lse_lm,
+                                Some(ext_gk), Some(ext_gv),
+                                tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                            )
+                        }
+                        MesLoopBwdOpt::SharedWrite(ext_gk, ext_gv) => {
+                            let kn = tape.mes_k_nope.as_ref().unwrap();
+                            let k_mes = tape.mes_k_mes.as_ref().unwrap();
+                            let s_logit = tape.mes_shift_logit.as_ref().unwrap();
+                            let mut dk_mes = Buf::zeros(kn.len());
+                            let (mut dq_mes, dbeta_logit) = backend::mes_kv_bwd_shared(
+                                qn, k_mes, &tape.v_eff,
+                                tape.mes_beta_logit.as_ref().unwrap(),
+                                tape.mes_shared_tape.as_ref().unwrap(),
+                                Some(ext_gk), Some(ext_gv),
+                                o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
+                                tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                            );
+                            let dshift_logit = backend::mes_key_shift_bwd(
+                                kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
+                                tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                            );
+                            let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
+                            let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
+                            dh1_g = backend::axpy(&dh1_g, &dh1_beta, 1.0);
+                            dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
+                            dq_mes
+                        }
+                        MesLoopBwdOpt::Standard => {
+                            let kn = tape.mes_k_nope.as_ref().unwrap();
+                            let k_mes = tape.mes_k_mes.as_ref().unwrap();
+                            let s_logit = tape.mes_shift_logit.as_ref().unwrap();
+                            let mut dk_mes = Buf::zeros(kn.len());
+                            let (mut dq_mes, dbeta_logit) = backend::mes_kv_bwd(
+                                qn, k_mes, &tape.v_eff,
+                                tape.mes_beta_logit.as_ref().unwrap(),
+                                tape.mes_tape.as_ref().unwrap(),
+                                o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
+                                tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                            );
+                            let dshift_logit = backend::mes_key_shift_bwd(
+                                kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
+                                tape.batch, tape.seq_len, b.n_heads, b.head_dim,
+                            );
+                            let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
+                            let dh1_shift = backend::linear_backward(&dshift_logit, &tape.h1, &b.shift_w, &mut g.shift_w, rows, d, b.n_heads);
+                            dh1_g = backend::axpy(&dh1_g, &dh1_beta, 1.0);
+                            dh1_g = backend::axpy(&dh1_g, &dh1_shift, 1.0);
+                            dq_mes
+                        }
+                    }
                 } else if b.attn_kind == AttnKind::KvMergeUnb {
                     let kb = tape.kb.as_ref().unwrap();
                     let vb = tape.vb.as_ref().unwrap();
@@ -1577,10 +1698,12 @@ impl FfnGridTrainer {
             return final_loss;
         }
 
-        let mut tapes: Vec<Option<GridTape>> = Vec::with_capacity(self.blocks.len());
+        let mut tapes: Vec<Option<Vec<GridTape>>> = Vec::with_capacity(self.blocks.len());
         let mut ckpt_xs: Vec<Buf> = if self.grad_ckpt { Vec::with_capacity(self.blocks.len()) } else { Vec::new() };
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
+        let loop_mode = self.loop_mode;
+        let loop_iters = self.loop_iters.max(1);
         for (idx, b) in self.blocks.iter_mut().enumerate() {
             if self.grad_ckpt {
                 let mut x_save = Buf::uninit(x.len());
@@ -1600,14 +1723,60 @@ impl FfnGridTrainer {
             } else {
                 None
             };
-            let (nx, tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len, if idx > 0 { v_first.as_ref() } else { None }, true, st_arg);
-            x = nx;
-            if self.grad_ckpt {
-                tapes.push(None);
+            let is_looped = loop_mode != LoopMode::None && loop_iters > 1 && b.attn_kind == AttnKind::MesKv && !b.swa_only && !self.stateful_kv;
+            if is_looped {
+                let mut btapes = Vec::with_capacity(loop_iters);
+                match loop_mode {
+                    LoopMode::SharedBank => {
+                        let (nx, tape0, vr) = Self::forward_block_ex(
+                            b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                            if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                            MesLoopFwdOpt::SharedWrite,
+                        );
+                        x = nx;
+                        if idx == 0 { v_first = Some(vr); }
+                        btapes.push(tape0);
+                        for _ in 1..loop_iters {
+                            let st = btapes[0].mes_shared_tape.as_ref().unwrap();
+                            let (nx_l, tape_l, _vr_l) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                                if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                                MesLoopFwdOpt::SharedRead(st),
+                            );
+                            x = nx_l;
+                            btapes.push(tape_l);
+                        }
+                    }
+                    LoopMode::FullWrite => {
+                        for iter in 0..loop_iters {
+                            let opt = if iter == 0 { MesLoopFwdOpt::Standard } else { MesLoopFwdOpt::FullWriteOffset(-1.5) };
+                            let (nx, tape, vr) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                                if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                                opt,
+                            );
+                            x = nx;
+                            btapes.push(tape);
+                            if idx == 0 && iter == 0 { v_first = Some(vr); }
+                        }
+                    }
+                    LoopMode::None => unreachable!(),
+                }
+                if self.grad_ckpt {
+                    tapes.push(None);
+                } else {
+                    tapes.push(Some(btapes));
+                }
             } else {
-                tapes.push(Some(tape));
+                let (nx, tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len, if idx > 0 { v_first.as_ref() } else { None }, true, st_arg);
+                x = nx;
+                if self.grad_ckpt {
+                    tapes.push(None);
+                } else {
+                    tapes.push(Some(vec![tape]));
+                }
+                if idx == 0 { v_first = Some(vr); }
             }
-            if idx == 0 { v_first = Some(vr); }
         }
         let h_f = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
 
@@ -1653,33 +1822,67 @@ impl FfnGridTrainer {
             } else {
                 None
             };
-            let recomputed_tape = if self.grad_ckpt {
+            let recomputed_tapes = if self.grad_ckpt {
                 let (_nx, t_re, _vr) = Self::forward_block(
                     &mut self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(),
                     &ckpt_xs[i], batch, seq_len, if i > 0 { v_first.as_ref() } else { None }, false, None,
                 );
-                Some(t_re)
+                Some(vec![t_re])
             } else {
                 None
             };
-            let tape_ref = if let Some(ref tr) = recomputed_tape {
-                tr
+            let btapes = if let Some(ref tr) = recomputed_tapes {
+                tr.as_slice()
             } else {
-                tapes[i].as_ref().unwrap()
+                tapes[i].as_ref().unwrap().as_slice()
             };
-            dx = if i > 0 {
-                Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
-                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    v_first.as_ref(), dv_first_acc.as_mut(), None, st_fin,
-                )
+            if btapes.len() > 1 && loop_mode == LoopMode::SharedBank {
+                let st = btapes[0].mes_shared_tape.as_ref().unwrap();
+                let ext_len = st.n_chunks * batch * self.blocks[i].n_heads * st.tape.bank_cap * self.blocks[i].head_dim;
+                let mut ext_gk = Buf::zeros(ext_len);
+                let mut ext_gv = Buf::zeros(ext_len);
+                for iter in (1..btapes.len()).rev() {
+                    dx = Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        if i > 0 { v_first.as_ref() } else { None },
+                        if i > 0 { dv_first_acc.as_mut() } else { None },
+                        None, None,
+                        MesLoopBwdOpt::SharedRead(st, &mut ext_gk, &mut ext_gv),
+                    );
+                }
+                dx = if i > 0 {
+                    Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[0], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        v_first.as_ref(), dv_first_acc.as_mut(), None, None,
+                        MesLoopBwdOpt::SharedWrite(&ext_gk, &ext_gv),
+                    )
+                } else {
+                    Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[0], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        None, None, dv_first_acc.as_ref(), None,
+                        MesLoopBwdOpt::SharedWrite(&ext_gk, &ext_gv),
+                    )
+                };
             } else {
-                Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), tape_ref, &dx,
-                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    None, None, dv_first_acc.as_ref(), st_fin,
-                )
-            };
+                for iter in (0..btapes.len()).rev() {
+                    dx = if i > 0 {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                            v_first.as_ref(), dv_first_acc.as_mut(), None, st_fin,
+                        )
+                    } else {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                            None, None, if iter == 0 { dv_first_acc.as_ref() } else { None }, st_fin,
+                        )
+                    };
+                }
+            }
         }
         if let (Some((ids, hd, is_v2)), Some(de_raw), Some(ref mut geg)) = (engram_ids, d_engram_acc, &mut self.g_engram) {
             scatter_engram_grads(geg, &ids, &de_raw, rows, hd, is_v2);
@@ -1786,10 +1989,49 @@ impl FfnGridTrainer {
         });
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
+        let loop_mode = self.loop_mode;
+        let loop_iters = self.loop_iters.max(1);
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
-            x = nx;
-            if idx == 0 { v_first = Some(vr); }
+            let is_looped = loop_mode != LoopMode::None && loop_iters > 1 && b.attn_kind == AttnKind::MesKv && !b.swa_only;
+            if is_looped {
+                match loop_mode {
+                    LoopMode::SharedBank => {
+                        let (nx, tape0, vr) = Self::forward_block_ex(
+                            b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                            if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                            MesLoopFwdOpt::SharedWrite,
+                        );
+                        x = nx;
+                        if idx == 0 { v_first = Some(vr); }
+                        let st = tape0.mes_shared_tape.as_ref().unwrap();
+                        for _ in 1..loop_iters {
+                            let (nx_l, _tape_l, _vr_l) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                                MesLoopFwdOpt::SharedRead(st),
+                            );
+                            x = nx_l;
+                        }
+                    }
+                    LoopMode::FullWrite => {
+                        for iter in 0..loop_iters {
+                            let opt = if iter == 0 { MesLoopFwdOpt::Standard } else { MesLoopFwdOpt::FullWriteOffset(-1.5) };
+                            let (nx, _tape, vr) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                                opt,
+                            );
+                            x = nx;
+                            if idx == 0 && iter == 0 { v_first = Some(vr); }
+                        }
+                    }
+                    LoopMode::None => unreachable!(),
+                }
+            } else {
+                let (nx, _tape, vr) = Self::forward_block(b, moe_ref, engram_raw.as_ref(), &x, 1, l, if idx > 0 { v_first.as_ref() } else { None }, false, None);
+                x = nx;
+                if idx == 0 { v_first = Some(vr); }
+            }
         }
         let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
         if vh == 0 {
@@ -1834,13 +2076,52 @@ impl FfnGridTrainer {
         });
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
+        let loop_mode = self.loop_mode;
+        let loop_iters = self.loop_iters.max(1);
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, _tape, vr) = Self::forward_block(
-                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
-                if idx > 0 { v_first.as_ref() } else { None }, false, None,
-            );
-            x = nx;
-            if idx == 0 { v_first = Some(vr); }
+            let is_looped = loop_mode != LoopMode::None && loop_iters > 1 && b.attn_kind == AttnKind::MesKv && !b.swa_only;
+            if is_looped {
+                match loop_mode {
+                    LoopMode::SharedBank => {
+                        let (nx, tape0, vr) = Self::forward_block_ex(
+                            b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                            if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                            MesLoopFwdOpt::SharedWrite,
+                        );
+                        x = nx;
+                        if idx == 0 { v_first = Some(vr); }
+                        let st = tape0.mes_shared_tape.as_ref().unwrap();
+                        for _ in 1..loop_iters {
+                            let (nx_l, _tape_l, _vr_l) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                                MesLoopFwdOpt::SharedRead(st),
+                            );
+                            x = nx_l;
+                        }
+                    }
+                    LoopMode::FullWrite => {
+                        for iter in 0..loop_iters {
+                            let opt = if iter == 0 { MesLoopFwdOpt::Standard } else { MesLoopFwdOpt::FullWriteOffset(-1.5) };
+                            let (nx, _tape, vr) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                                if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                                opt,
+                            );
+                            x = nx;
+                            if idx == 0 && iter == 0 { v_first = Some(vr); }
+                        }
+                    }
+                    LoopMode::None => unreachable!(),
+                }
+            } else {
+                let (nx, _tape, vr) = Self::forward_block(
+                    b, moe_ref, engram_raw.as_ref(), &x, 1, l,
+                    if idx > 0 { v_first.as_ref() } else { None }, false, None,
+                );
+                x = nx;
+                if idx == 0 { v_first = Some(vr); }
+            }
         }
         let h_f = backend::rmsnorm(&x, &self.norm_f, l, d, 1e-6);
         let q_i32: Vec<i32> = query_positions.iter().map(|&p| p as i32).collect();
@@ -1884,17 +2165,61 @@ impl FfnGridTrainer {
             let ids = hash_engram_ids(tokens, batch, seq_len, eg.n_slots, eg.is_v2);
             gather_engram_raw(eg, &ids, rows)
         });
-        let mut tapes = Vec::with_capacity(self.blocks.len());
+        let mut tapes: Vec<Vec<GridTape>> = Vec::with_capacity(self.blocks.len());
         let mut v_first: Option<Buf> = None;
         let moe_ref = self.moe_bank.as_ref();
+        let loop_mode = self.loop_mode;
+        let loop_iters = self.loop_iters.max(1);
         for (idx, b) in self.blocks.iter_mut().enumerate() {
-            let (nx, tape, vr) = Self::forward_block(
-                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
-                if idx > 0 { v_first.as_ref() } else { None }, true, None,
-            );
-            x = nx;
-            tapes.push(tape);
-            if idx == 0 { v_first = Some(vr); }
+            let is_looped = loop_mode != LoopMode::None && loop_iters > 1 && b.attn_kind == AttnKind::MesKv && !b.swa_only;
+            let mut btapes = Vec::with_capacity(if is_looped { loop_iters } else { 1 });
+            if is_looped {
+                match loop_mode {
+                    LoopMode::SharedBank => {
+                        let (nx, tape0, vr) = Self::forward_block_ex(
+                            b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                            if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                            MesLoopFwdOpt::SharedWrite,
+                        );
+                        x = nx;
+                        if idx == 0 { v_first = Some(vr); }
+                        btapes.push(tape0);
+                        for _ in 1..loop_iters {
+                            let st = btapes[0].mes_shared_tape.as_ref().unwrap();
+                            let (nx_l, tape_l, _vr_l) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                                if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                                MesLoopFwdOpt::SharedRead(st),
+                            );
+                            x = nx_l;
+                            btapes.push(tape_l);
+                        }
+                    }
+                    LoopMode::FullWrite => {
+                        for iter in 0..loop_iters {
+                            let opt = if iter == 0 { MesLoopFwdOpt::Standard } else { MesLoopFwdOpt::FullWriteOffset(-1.5) };
+                            let (nx, tape, vr) = Self::forward_block_ex(
+                                b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                                if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                                opt,
+                            );
+                            x = nx;
+                            btapes.push(tape);
+                            if idx == 0 && iter == 0 { v_first = Some(vr); }
+                        }
+                    }
+                    LoopMode::None => unreachable!(),
+                }
+            } else {
+                let (nx, tape, vr) = Self::forward_block(
+                    b, moe_ref, engram_raw.as_ref(), &x, batch, seq_len,
+                    if idx > 0 { v_first.as_ref() } else { None }, true, None,
+                );
+                x = nx;
+                btapes.push(tape);
+                if idx == 0 { v_first = Some(vr); }
+            }
+            tapes.push(btapes);
         }
         let h_f = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
 
@@ -1912,19 +2237,54 @@ impl FfnGridTrainer {
         let mut dv_first_acc = if v_first.is_some() { Some(Buf::zeros(rows * d)) } else { None };
         let mut d_engram_acc = self.engram.as_ref().map(|eg| Buf::zeros(rows * eg.tables.len() * eg.head_dim));
         for i in (0..self.blocks.len()).rev() {
-            dx = if i > 0 {
-                Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
-                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    v_first.as_ref(), dv_first_acc.as_mut(), None, None,
-                )
+            let btapes = &tapes[i];
+            if btapes.len() > 1 && loop_mode == LoopMode::SharedBank {
+                let st = btapes[0].mes_shared_tape.as_ref().unwrap();
+                let ext_len = st.n_chunks * batch * self.blocks[i].n_heads * st.tape.bank_cap * self.blocks[i].head_dim;
+                let mut ext_gk = Buf::zeros(ext_len);
+                let mut ext_gv = Buf::zeros(ext_len);
+                for iter in (1..btapes.len()).rev() {
+                    dx = Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        if i > 0 { v_first.as_ref() } else { None },
+                        if i > 0 { dv_first_acc.as_mut() } else { None },
+                        None, None,
+                        MesLoopBwdOpt::SharedRead(st, &mut ext_gk, &mut ext_gv),
+                    );
+                }
+                dx = if i > 0 {
+                    Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[0], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        v_first.as_ref(), dv_first_acc.as_mut(), None, None,
+                        MesLoopBwdOpt::SharedWrite(&ext_gk, &ext_gv),
+                    )
+                } else {
+                    Self::backward_block_ex(
+                        &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[0], &dx,
+                        &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                        None, None, dv_first_acc.as_ref(), None,
+                        MesLoopBwdOpt::SharedWrite(&ext_gk, &ext_gv),
+                    )
+                };
             } else {
-                Self::backward_block(
-                    &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &tapes[i], &dx,
-                    &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
-                    None, None, dv_first_acc.as_ref(), None,
-                )
-            };
+                for iter in (0..btapes.len()).rev() {
+                    dx = if i > 0 {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                            v_first.as_ref(), dv_first_acc.as_mut(), None, None,
+                        )
+                    } else {
+                        Self::backward_block(
+                            &self.blocks[i], self.moe_bank.as_ref(), engram_raw.as_ref(), &btapes[iter], &dx,
+                            &mut self.g_blocks[i], self.g_moe_bank.as_mut(), d_engram_acc.as_mut(),
+                            None, None, if iter == 0 { dv_first_acc.as_ref() } else { None }, None,
+                        )
+                    };
+                }
+            }
         }
         backend::embed_backward(&dx, tokens, &mut self.g_emb, d);
         loss

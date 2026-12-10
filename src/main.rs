@@ -8,6 +8,7 @@ mod data;
 mod ffn_grid;
 mod galois_engram;
 mod infer;
+mod looped_mes_bench;
 mod mes_bench;
 mod mhc_dsca;
 mod model;
@@ -298,6 +299,8 @@ fn run_train_cli(args: &[String]) {
     let mut local_blocks = false;
     let mut surprise_scan = 0usize;
     let mut swa_prefix = 0usize;
+    let mut loop_mode_str = String::from("none");
+    let mut loop_iters = 1usize;
 
     let mut i = 0;
     while i < args.len() {
@@ -341,6 +344,8 @@ fn run_train_cli(args: &[String]) {
             "--local-blocks" => { local_blocks = true; i += 1; }
             "--surprise-scan" if i + 1 < args.len() => { surprise_scan = args[i + 1].parse().unwrap(); i += 2; }
             "--swa-prefix" if i + 1 < args.len() => { swa_prefix = args[i + 1].parse().unwrap(); i += 2; }
+            "--loop-mode" if i + 1 < args.len() => { loop_mode_str = args[i + 1].clone(); i += 2; }
+            "--loop-iters" if i + 1 < args.len() => { loop_iters = args[i + 1].parse().unwrap(); i += 2; }
             _ => { i += 1; }
         }
     }
@@ -676,6 +681,16 @@ fn run_train_cli(args: &[String]) {
                 tr.set_swa_prefix(swa_prefix);
                 println!("Enabled SWA-prefix: first {} layers pure SWA, remaining {} layers full attention/kvmerge", swa_prefix, cfg.n_layers.saturating_sub(swa_prefix));
             }
+            let lm = match loop_mode_str.as_str() {
+                "shared" | "shared_bank" => ffn_grid::LoopMode::SharedBank,
+                "full" | "full_write" => ffn_grid::LoopMode::FullWrite,
+                _ => ffn_grid::LoopMode::None,
+            };
+            if lm != ffn_grid::LoopMode::None && loop_iters > 1 {
+                tr.loop_mode = lm;
+                tr.loop_iters = loop_iters;
+                println!("Enabled Looped MES-KV: mode={:?}, K_train={}", lm, loop_iters);
+            }
             if stateful_kv {
                 tr.enable_stateful_kv(batch_size, 4096);
                 let mut start_step = 0usize;
@@ -798,7 +813,22 @@ fn run_train_cli(args: &[String]) {
                 return;
             }
             let label = format!("Grid({}+{})", arch, ffn_kind.as_str());
-            run_arena_loop!(label, tr);
+            run_arena_loop!(label, &mut tr);
+            if tr.loop_mode != ffn_grid::LoopMode::None && tr.loop_iters > 1 {
+                let saved_k = tr.loop_iters;
+                let n_val = fixed_val_windows.len() as f32;
+                print!("  [Test-Time Loop Extrapolation val_loss]:");
+                for &ke in &[1usize, 2, 3, 4, 5, 6] {
+                    tr.loop_iters = ke;
+                    let mut vl = 0.0f32;
+                    for (vx, vy) in &fixed_val_windows {
+                        vl += tr.eval_loss(vx, vy) / n_val;
+                    }
+                    print!(" K={}={:.4}", ke, vl);
+                }
+                println!();
+                tr.loop_iters = saved_k;
+            }
             return;
         }
         match arch.as_str() {
@@ -1139,6 +1169,10 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "mes-bench" {
         mes_bench::run_mes_bench_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "looped-mes-bench" {
+        looped_mes_bench::run_looped_mes_bench_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "probe-merge" {

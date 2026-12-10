@@ -281,6 +281,40 @@ mod ffi {
             dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32, dbeta_logit_out: *mut f32,
             batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
         );
+        pub fn galois_cuda_mes_kv_fwd_shared_f32(
+            q: *const f32, k: *const f32, v: *const f32, beta_logit: *const f32,
+            assign_out: *mut i32, k_old_out: *mut u16, v_old_out: *mut u16, mass_old_out: *mut f32,
+            hist_mass_out: *mut f32, hist_bp_out: *mut u16, hist_act_out: *mut i32,
+            hist_bk16_out: *mut u16, hist_bv16_out: *mut u16,
+            final_bk_out: *mut f32, final_bv_out: *mut f32,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_mes_kv_bwd_shared_f32(
+            q: *const f32, k: *const f32, v: *const f32, beta_logit: *const f32,
+            assign: *const i32, k_old_in: *const u16, v_old_in: *const u16, mass_old_in: *const f32,
+            hist_mass: *const f32, hist_bp: *const u16, hist_act: *const i32,
+            final_bk: *const f32, final_bv: *const f32,
+            ext_gk: *const f32, ext_gv: *const f32,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, dk_acc: *mut f32, dv_acc: *mut f32, dbeta_logit_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32, tau: f32,
+        );
+        pub fn galois_cuda_mes_kv_readonly_fwd_f32(
+            q: *const f32,
+            hist_bk16: *const u16, hist_bv16: *const u16,
+            hist_mass: *const f32, hist_bp: *const u16,
+            out: *mut f32, lse: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32,
+        );
+        pub fn galois_cuda_mes_kv_readonly_bwd_f32(
+            q: *const f32,
+            hist_bk16: *const u16, hist_bv16: *const u16,
+            hist_mass: *const f32, hist_bp: *const u16,
+            out: *const f32, dout: *const f32, lse: *const f32,
+            dq: *mut f32, ext_gk_acc: *mut f32, ext_gv_acc: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, chunk_sz: i32, bank_cap: i32,
+        );
         pub fn galois_cuda_mes_beta_l1_f32(
             beta_logit: *const f32, dbeta_logit: *mut f32, n: i32, lambda: f32,
         );
@@ -2955,6 +2989,157 @@ pub fn mes_kv_bwd(
     (dq, dbeta_logit)
 }
 
+/// Tape buffers for Shared-Bank Looped MES-KV: holds Loop 0's write tape plus
+/// per-chunk BF16 bank snapshots (`hist_bk16`, `hist_bv16`) for Read-Only Loops `1..K-1`.
+pub struct MesKvSharedTape {
+    pub tape: MesKvTape,
+    pub hist_bk16: Buf,
+    pub hist_bv16: Buf,
+    pub n_chunks: usize,
+}
+
+pub fn mes_kv_fwd_shared(
+    q: &Buf, k: &Buf, v: &Buf, beta_logit: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    chunk_sz: usize, bank_cap: usize, tau: f32,
+) -> (MesKvSharedTape, Buf, Buf) {
+    let bh = batch * n_heads;
+    let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+    let assign = Buf::uninit(bh * seq_len);
+    let k_old = Buf::uninit((bh * seq_len * head_dim + 1) / 2);
+    let v_old = Buf::uninit((bh * seq_len * head_dim + 1) / 2);
+    let mass_old = Buf::uninit(bh * seq_len);
+    let hist_mass = Buf::uninit(bh * n_chunks * bank_cap);
+    let hist_bp = Buf::uninit((bh * n_chunks * bank_cap + 1) / 2);
+    let hist_act = Buf::uninit(bh * n_chunks);
+    let hist_bk16 = Buf::uninit((n_chunks * bh * bank_cap * head_dim + 1) / 2);
+    let hist_bv16 = Buf::uninit((n_chunks * bh * bank_cap * head_dim + 1) / 2);
+    let final_bk = Buf::uninit(bh * bank_cap * head_dim);
+    let final_bv = Buf::uninit(bh * bank_cap * head_dim);
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(bh * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_kv_fwd_shared_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), beta_logit.as_ptr(),
+            assign.as_ptr() as *mut i32,
+            k_old.as_ptr() as *mut u16,
+            v_old.as_ptr() as *mut u16,
+            mass_old.as_ptr() as *mut f32,
+            hist_mass.as_ptr() as *mut f32,
+            hist_bp.as_ptr() as *mut u16,
+            hist_act.as_ptr() as *mut i32,
+            hist_bk16.as_ptr() as *mut u16,
+            hist_bv16.as_ptr() as *mut u16,
+            final_bk.as_ptr() as *mut f32,
+            final_bv.as_ptr() as *mut f32,
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            chunk_sz as i32, bank_cap as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, beta_logit, tau); }
+    let tape = MesKvTape {
+        assign, k_old, v_old, mass_old, hist_mass, hist_bp, hist_act, final_bk, final_bv,
+        chunk_sz, bank_cap, tau,
+    };
+    (MesKvSharedTape { tape, hist_bk16, hist_bv16, n_chunks }, out, lse)
+}
+
+pub fn mes_kv_bwd_shared(
+    q: &Buf, k: &Buf, v: &Buf, beta_logit: &Buf,
+    shared: &MesKvSharedTape,
+    ext_gk: Option<&Buf>, ext_gv: Option<&Buf>,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    dk_acc: &mut Buf, dv_acc: &mut Buf,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+) -> (Buf, Buf) {
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut dbeta_logit = Buf::uninit(batch * seq_len * n_heads);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        let tape = &shared.tape;
+        ffi::galois_cuda_mes_kv_bwd_shared_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), beta_logit.as_ptr(),
+            tape.assign.as_ptr() as *const i32,
+            tape.k_old.as_ptr() as *const u16,
+            tape.v_old.as_ptr() as *const u16,
+            tape.mass_old.as_ptr(),
+            tape.hist_mass.as_ptr(),
+            tape.hist_bp.as_ptr() as *const u16,
+            tape.hist_act.as_ptr() as *const i32,
+            tape.final_bk.as_ptr(),
+            tape.final_bv.as_ptr(),
+            ext_gk.map_or(std::ptr::null(), |b| b.as_ptr()),
+            ext_gv.map_or(std::ptr::null(), |b| b.as_ptr()),
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(), dk_acc.as_mut_ptr(), dv_acc.as_mut_ptr(),
+            dbeta_logit.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            tape.chunk_sz as i32, tape.bank_cap as i32, tape.tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, beta_logit, shared, ext_gk, ext_gv, out, dout, lse, dk_acc, dv_acc); }
+    (dq, dbeta_logit)
+}
+
+pub fn mes_kv_readonly_fwd(
+    q: &Buf,
+    shared: &MesKvSharedTape,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+) -> (Buf, Buf) {
+    let bh = batch * n_heads;
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(bh * seq_len);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_kv_readonly_fwd_f32(
+            q.as_ptr(),
+            shared.hist_bk16.as_ptr() as *const u16,
+            shared.hist_bv16.as_ptr() as *const u16,
+            shared.tape.hist_mass.as_ptr(),
+            shared.tape.hist_bp.as_ptr() as *const u16,
+            out.as_mut_ptr(), lse.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            shared.tape.chunk_sz as i32, shared.tape.bank_cap as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, shared); }
+    (out, lse)
+}
+
+pub fn mes_kv_readonly_bwd(
+    q: &Buf,
+    shared: &MesKvSharedTape,
+    out: &Buf, dout: &Buf, lse: &Buf,
+    ext_gk_acc: Option<&mut Buf>, ext_gv_acc: Option<&mut Buf>,
+    batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+) -> Buf {
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_mes_kv_readonly_bwd_f32(
+            q.as_ptr(),
+            shared.hist_bk16.as_ptr() as *const u16,
+            shared.hist_bv16.as_ptr() as *const u16,
+            shared.tape.hist_mass.as_ptr(),
+            shared.tape.hist_bp.as_ptr() as *const u16,
+            out.as_ptr(), dout.as_ptr(), lse.as_ptr(),
+            dq.as_mut_ptr(),
+            ext_gk_acc.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+            ext_gv_acc.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+            batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            shared.tape.chunk_sz as i32, shared.tape.bank_cap as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, shared, out, dout, lse, ext_gk_acc, ext_gv_acc); }
+    dq
+}
+
 pub fn mes_beta_l1(beta_logit: &Buf, dbeta_logit: &mut Buf, lambda: f32) {
     #[cfg(feature = "cuda")]
     unsafe {
@@ -3219,6 +3404,155 @@ mod mes_kv_tests {
         assert!(cos_v > 0.98, "dv cosine sim too low: {:.4}", cos_v);
         assert!(cos_k > 0.90, "dk cosine sim too low: {:.4}", cos_k);
         assert!(cos_q > 0.95, "dq cosine sim too low: {:.4}", cos_q);
+    }
+
+    #[test]
+    fn test_mes_kv_shared_bank_grad_check() {
+        // Exact finite-difference check for Shared-Bank Looped MES-KV:
+        // Loop 0: mes_kv_fwd_shared(q0, k, v, beta) -> (shared_tape, out0, lse0)
+        // Loop 1: mes_kv_readonly_fwd(q1, &shared_tape) -> (out1, lse1)
+        // Loss = <out0, dout0> + <out1, dout1>
+        // Verifies that gradients from Loop 1 flow exactly through ext_gk/ext_gv into k, v, beta!
+        let (batch, seq_len, n_heads, head_dim) = (1, 64, 2, 32);
+        let (chunk_sz, bank_cap, tau) = (16, 16, 0.50);
+        let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
+        let bh = batch * n_heads;
+        let n_qkv = batch * seq_len * n_heads * head_dim;
+        let n_beta = batch * seq_len * n_heads;
+
+        let mut seed: u64 = 987654321;
+        let mut randf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 32) as f32) / (u32::MAX as f32 / 2.0)) - 1.0
+        };
+
+        let q0_h: Vec<f32> = (0..n_qkv).map(|_| randf() * 1.4).collect();
+        let q1_h: Vec<f32> = (0..n_qkv).map(|_| randf() * 1.4).collect();
+        let v_h: Vec<f32> = (0..n_qkv).map(|_| randf() * 1.4).collect();
+        let beta_h: Vec<f32> = (0..n_beta).map(|_| randf() * 0.8).collect();
+        let dout0_h: Vec<f32> = (0..n_qkv).map(|_| randf() * 1.0).collect();
+        let dout1_h: Vec<f32> = (0..n_qkv).map(|_| randf() * 1.5).collect();
+
+        let mut base_k = vec![vec![0.0f32; head_dim]; 3];
+        for b in 0..3 {
+            for d in 0..head_dim { base_k[b][d] = randf(); }
+        }
+        let mut k_h = vec![0.0f32; n_qkv];
+        for t in 0..seq_len {
+            for h in 0..n_heads {
+                let bk = &base_k[(t + h) % 3];
+                for d in 0..head_dim {
+                    k_h[(t * n_heads + h) * head_dim + d] = bk[d] + randf() * 0.05;
+                }
+            }
+        }
+
+        let q0 = Buf::from_slice(&q0_h);
+        let q1 = Buf::from_slice(&q1_h);
+        let k = Buf::from_slice(&k_h);
+        let v = Buf::from_slice(&v_h);
+        let beta = Buf::from_slice(&beta_h);
+        let dout0 = Buf::from_slice(&dout0_h);
+        let dout1 = Buf::from_slice(&dout1_h);
+
+        let (shared, out0, lse0) = mes_kv_fwd_shared(&q0, &k, &v, &beta, batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau);
+        let (out1, lse1) = mes_kv_readonly_fwd(&q1, &shared, batch, seq_len, n_heads, head_dim);
+
+        let ext_len = n_chunks * bh * bank_cap * head_dim;
+        let mut ext_gk = Buf::zeros(ext_len);
+        let mut ext_gv = Buf::zeros(ext_len);
+        let dq1 = mes_kv_readonly_bwd(
+            &q1, &shared, &out1, &dout1, &lse1,
+            Some(&mut ext_gk), Some(&mut ext_gv),
+            batch, seq_len, n_heads, head_dim,
+        );
+        let mut dk = Buf::zeros(n_qkv);
+        let mut dv = Buf::zeros(n_qkv);
+        let (dq0, dbeta) = mes_kv_bwd_shared(
+            &q0, &k, &v, &beta, &shared,
+            Some(&ext_gk), Some(&ext_gv),
+            &out0, &dout0, &lse0,
+            &mut dk, &mut dv,
+            batch, seq_len, n_heads, head_dim,
+        );
+
+        let dk_h = dk.to_vec();
+        let dv_h = dv.to_vec();
+        let dbeta_h = dbeta.to_vec();
+        let dq0_h = dq0.to_vec();
+        let dq1_h = dq1.to_vec();
+
+        let eval_loss = |q0v: &[f32], q1v: &[f32], kv: &[f32], vv: &[f32], bv: &[f32]| -> f32 {
+            let (sh, o0, _) = mes_kv_fwd_shared(
+                &Buf::from_slice(q0v), &Buf::from_slice(kv), &Buf::from_slice(vv), &Buf::from_slice(bv),
+                batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau,
+            );
+            let (o1, _) = mes_kv_readonly_fwd(&Buf::from_slice(q1v), &sh, batch, seq_len, n_heads, head_dim);
+            let l0: f32 = o0.to_vec().iter().zip(dout0_h.iter()).map(|(a, b)| a * b).sum();
+            let l1: f32 = o1.to_vec().iter().zip(dout1_h.iter()).map(|(a, b)| a * b).sum();
+            l0 + l1
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            (dot / (na * nb + 1e-12)) as f32
+        };
+
+        let eps = 0.08f32;
+        let (mut num_b, mut ana_b) = (Vec::new(), Vec::new());
+        for idx in (0..(48 * n_heads)).step_by(3) {
+            let mut bp = beta_h.clone(); bp[idx] += eps;
+            let mut bm = beta_h.clone(); bm[idx] -= eps;
+            num_b.push((eval_loss(&q0_h, &q1_h, &k_h, &v_h, &bp) - eval_loss(&q0_h, &q1_h, &k_h, &v_h, &bm)) / (2.0 * eps));
+            ana_b.push(dbeta_h[idx]);
+        }
+        let cos_b = cos_sim(&num_b, &ana_b);
+
+        let (mut num_v, mut ana_v) = (Vec::new(), Vec::new());
+        for idx in (0..(32 * n_heads * head_dim)).step_by(79) {
+            let mut vp = v_h.clone(); vp[idx] += eps;
+            let mut vm = v_h.clone(); vm[idx] -= eps;
+            num_v.push((eval_loss(&q0_h, &q1_h, &k_h, &vp, &beta_h) - eval_loss(&q0_h, &q1_h, &k_h, &vm, &beta_h)) / (2.0 * eps));
+            ana_v.push(dv_h[idx]);
+        }
+        let cos_v = cos_sim(&num_v, &ana_v);
+
+        let eps_k = 0.25f32;
+        let (mut num_k, mut ana_k) = (Vec::new(), Vec::new());
+        for idx in ((32 * n_heads * head_dim)..(48 * n_heads * head_dim)).step_by(43) {
+            let mut kp = k_h.clone(); kp[idx] += eps_k;
+            let mut km = k_h.clone(); km[idx] -= eps_k;
+            num_k.push((eval_loss(&q0_h, &q1_h, &kp, &v_h, &beta_h) - eval_loss(&q0_h, &q1_h, &km, &v_h, &beta_h)) / (2.0 * eps_k));
+            ana_k.push(dk_h[idx]);
+        }
+        let cos_k = cos_sim(&num_k, &ana_k);
+
+        let (mut num_q0, mut ana_q0) = (Vec::new(), Vec::new());
+        let (mut num_q1, mut ana_q1) = (Vec::new(), Vec::new());
+        for idx in ((32 * n_heads * head_dim)..(64 * n_heads * head_dim)).step_by(79) {
+            let mut qp = q0_h.clone(); qp[idx] += eps;
+            let mut qm = q0_h.clone(); qm[idx] -= eps;
+            num_q0.push((eval_loss(&qp, &q1_h, &k_h, &v_h, &beta_h) - eval_loss(&qm, &q1_h, &k_h, &v_h, &beta_h)) / (2.0 * eps));
+            ana_q0.push(dq0_h[idx]);
+
+            let mut qp1 = q1_h.clone(); qp1[idx] += eps;
+            let mut qm1 = q1_h.clone(); qm1[idx] -= eps;
+            num_q1.push((eval_loss(&q0_h, &qp1, &k_h, &v_h, &beta_h) - eval_loss(&q0_h, &qm1, &k_h, &v_h, &beta_h)) / (2.0 * eps));
+            ana_q1.push(dq1_h[idx]);
+        }
+        let cos_q0 = cos_sim(&num_q0, &ana_q0);
+        let cos_q1 = cos_sim(&num_q1, &ana_q1);
+
+        println!(
+            "Shared-Bank Looped MES-KV grad check: dbeta={:.4}, dv={:.4}, dk={:.4}, dq0={:.4}, dq1={:.4}",
+            cos_b, cos_v, cos_k, cos_q0, cos_q1
+        );
+        assert!(cos_b > 0.95, "shared dbeta cosine sim too low: {:.4}", cos_b);
+        assert!(cos_v > 0.98, "shared dv cosine sim too low: {:.4}", cos_v);
+        assert!(cos_k > 0.90, "shared dk cosine sim too low: {:.4}", cos_k);
+        assert!(cos_q0 > 0.95, "shared dq0 cosine sim too low: {:.4}", cos_q0);
+        assert!(cos_q1 > 0.95, "shared dq1 cosine sim too low: {:.4}", cos_q1);
     }
 
     #[test]
