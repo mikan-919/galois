@@ -1,0 +1,1014 @@
+//! MES-KV Publication Readiness Benchmark Suite (Stages 1 - 4)
+//!
+//! Stage 1 (`mes-paper-s1`): Apples-to-Apples LM Showdown on 2.15B-byte English Corpus
+//!   - 1A: Medium (d=256, H=4 [hd=64], 6L, seq=512, W=64) — Pure vs Hybrid:
+//!         FullCausal vs SWA-Only vs Pure-GDN vs SWA+GDN vs SWA+MES-KV vs Hybrid-GDN vs Hybrid-MES-KV
+//!   - 1B: Scaled-Up (d=512, H=8 [hd=64], 12L, ~38M params, seq=1024, W=128) —
+//!         FullCausal vs SWA-Only vs Hybrid-GDN vs Hybrid-MES-KV (equal tokens + equal wall-clock)
+//!
+//! Stage 2 (`mes-paper-s2`): Memory Capacity Ceiling & Long-Context Extrapolation
+//!   - 2A: MQAR Capacity Sweep (N_kv in {16, 32, 64, 128} bindings strictly outside SWA=64)
+//!   - 2B: Multi-Overwrite State Tracking (16 keys, 6 overwrites/key strictly outside SWA=64)
+//!   - 2C: Zero-Shot Length Extrapolation (train seq=512 -> eval seq=512, 1024, 2048, 4096, 8192)
+//!
+//! Stage 3 (`mes-paper-s3`): v28 Minimal Core & 1-Component Ablation Table
+//!   - Full v28 vs -KeyShift vs -LearnedBeta vs bank_cap={64,128} vs tau={0.50,0.85,0.99}
+//!   - Evaluated on BOTH 2.15B English LM AND MQAR-64 + Multi-Overwrite State-Tracking
+//!
+//! Stage 4 (`mes-paper-s4`): Systems Reality Check on RTX 5060 Ti (d=512, H=8, 12L)
+//!   - Measured GPU Prefill throughput & latency across L = 1K, 2K, 4K, 8K, 16K
+//!   - Exact analytical KV/State Memory MB per sequence across L = 1K..128K
+
+use std::time::Instant;
+
+use crate::backend;
+use crate::data::TokenShard;
+use crate::ffn_grid::{AttnKind, FfnGridTrainer, FfnKind};
+use crate::model::{ModelConfig, Rng};
+
+struct BenchRng(u64);
+impl BenchRng {
+    fn new(seed: u64) -> Self { Self(seed.max(1)) }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = self.usize(i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+fn make_cfg(vocab: usize, dim: usize, n_heads: usize, n_layers: usize, swa_window: usize) -> ModelConfig {
+    ModelConfig {
+        vocab_size: vocab,
+        dim,
+        n_heads,
+        n_layers,
+        n_entry: 1,
+        n_exit: 1,
+        coarse_layers: vec![1, 1, 2],
+        coarse_loops: vec![1, 1, 1],
+        lifting_phases: vec![0],
+        outer_passes: 1,
+        recycle_detail_ffn: false,
+        mtp_weight: 0.0,
+        use_attn_gate: false,
+        use_v_res: true,
+        use_detail_mlp: false,
+        use_relu2: true,
+        use_canon: false,
+        use_normuon: true,
+        adaptive_head: 0,
+        tail_rank: 0,
+        coarse_scale_init: 0.8,
+        even_gate_init: 0.5,
+        swa_window: Some(swa_window),
+        rope_base: 10000.0,
+    }
+}
+
+fn cosine_lr(step: usize, total: usize, max_lr: f32, warmup: usize) -> f32 {
+    if step < warmup {
+        return max_lr * ((step + 1) as f32 / warmup.max(1) as f32);
+    }
+    let p = (step - warmup) as f32 / total.saturating_sub(warmup).max(1) as f32;
+    let min_lr = max_lr * 0.1;
+    min_lr + 0.5 * (max_lr - min_lr) * (1.0 + (std::f32::consts::PI * p).cos())
+}
+
+fn load_fixed_windows(shard: &mut TokenShard, n_wins: usize, seq_len: usize) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let max_off = shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+    let stride = (max_off / n_wins.max(1) as u64).max(1);
+    let mut out = Vec::with_capacity(n_wins);
+    for w in 0..n_wins {
+        let off = (w as u64 * stride).min(max_off);
+        let (x, y) = shard.read_window(off, seq_len).expect("read_window failed");
+        out.push((x, y));
+    }
+    out
+}
+
+fn eval_windows(tr: &mut FfnGridTrainer, wins: &[(Vec<usize>, Vec<usize>)]) -> f32 {
+    let mut sum = 0.0f64;
+    for (x, y) in wins {
+        sum += tr.eval_loss(x, y) as f64;
+    }
+    (sum / wins.len().max(1) as f64) as f32
+}
+
+// =============================================================================
+// Stage 1: Apples-to-Apples LM Showdown on 2.15B Real English Corpus
+// =============================================================================
+
+struct LmSpec {
+    name: &'static str,
+    attn: AttnKind,
+    swa_prefix: usize,
+    pure_global: bool,
+    bank_cap: usize,
+    tau: f32,
+    use_key_shift: bool,
+    fixed_beta: Option<f32>,
+}
+
+struct LmResult {
+    name: &'static str,
+    params_m: f64,
+    tok_s: f64,
+    val_mid: f32,
+    val_final: f32,
+    val_wc: Option<(usize, f32)>,
+}
+
+fn run_lm_trial(
+    spec: &LmSpec,
+    dim: usize,
+    n_heads: usize,
+    n_layers: usize,
+    seq_len: usize,
+    swa_window: usize,
+    batch: usize,
+    steps: usize,
+    lr: f32,
+    wc_checkpoint_secs: Option<f64>,
+    train_shard: &mut TokenShard,
+    val_wins: &[(Vec<usize>, Vec<usize>)],
+) -> LmResult {
+    let cfg = make_cfg(256, dim, n_heads, n_layers, swa_window);
+    let lut: Vec<usize> = (0..256).collect();
+    let mut tr = FfnGridTrainer::new(cfg, 42, lut, spec.attn, FfnKind::Relu2);
+    tr.set_swa_prefix(spec.swa_prefix);
+    tr.set_pure_global(spec.pure_global);
+    if spec.attn == AttnKind::MesKv {
+        tr.set_mes_ablation(spec.bank_cap, spec.tau, spec.use_key_shift, spec.fixed_beta);
+    }
+    let params_m = tr.num_params() as f64 / 1e6;
+
+    let mut rng = Rng::new(2026);
+    let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+    let t0 = Instant::now();
+    let mut train_secs = 0.0f64;
+    let mut val_mid = 0.0f32;
+    let mut val_wc: Option<(usize, f32)> = None;
+    let mid_step = steps / 2;
+
+    for step in 0..steps {
+        let mut b_x = Vec::with_capacity(batch * seq_len);
+        let mut b_y = Vec::with_capacity(batch * seq_len);
+        for _ in 0..batch {
+            let off = rng.next_u64() % max_off.max(1);
+            let (x, y) = train_shard.read_window(off, seq_len).expect("t1 read");
+            b_x.extend_from_slice(&x);
+            b_y.extend_from_slice(&y);
+        }
+        let ts = Instant::now();
+        tr.zero_grad();
+        let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+        let cur_lr = cosine_lr(step, steps, lr, 50);
+        tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+        backend::sync();
+        train_secs += ts.elapsed().as_secs_f64();
+
+        if step + 1 == mid_step {
+            val_mid = eval_windows(&mut tr, val_wins);
+        }
+        if let Some(wc_s) = wc_checkpoint_secs {
+            if val_wc.is_none() && train_secs >= wc_s {
+                let v = eval_windows(&mut tr, val_wins);
+                val_wc = Some((step + 1, v));
+            }
+        }
+    }
+
+    let val_final = eval_windows(&mut tr, val_wins);
+    let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+    let wc_str = match val_wc {
+        Some((st, v)) => format!(" | WC@{:.0}s: step={:4} val={:.4}", wc_checkpoint_secs.unwrap(), st, v),
+        None => String::new(),
+    };
+    println!(
+        "  {:<22} | {:5.2}M | {:7.0} tok/s | mid={:.4} | final={:.4}{} ({:.1}s)",
+        spec.name, params_m, tok_s, val_mid, val_final, wc_str, t0.elapsed().as_secs_f64()
+    );
+    LmResult { name: spec.name, params_m, tok_s, val_mid, val_final, val_wc }
+}
+
+pub fn run_stage1_cli(args: &[String]) {
+    let mut only_1a = false;
+    let mut only_1b = false;
+    for a in args {
+        if a == "--1a" { only_1a = true; }
+        if a == "--1b" { only_1b = true; }
+    }
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+
+    if !only_1b {
+        println!("==========================================================================================");
+        println!("STAGE 1A: Medium LM Showdown (d=256, H=4 [hd=64], 6L, seq=512, W=64, B=8, 1500 steps)");
+        println!("  Corpus: /home/nixos/.hyph/data/train.bin (2.15B bytes, 100% fresh non-repeating)");
+        println!("==========================================================================================");
+        let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+        let specs = [
+            LmSpec { name: "FullCausal",          attn: AttnKind::FullCausal, swa_prefix: 0, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "SWA-Only (W=64)",     attn: AttnKind::MesKv,      swa_prefix: 6, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "Pure-GDN (no SWA)",   attn: AttnKind::Gdn,        swa_prefix: 0, pure_global: true,  bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "SWA+GDN (all 6L)",    attn: AttnKind::Gdn,        swa_prefix: 0, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "SWA+MES-KV (all 6L)", attn: AttnKind::MesKv,      swa_prefix: 0, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "Hybrid-GDN (2+4)",    attn: AttnKind::Gdn,        swa_prefix: 2, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "Hybrid-MES-KV (2+4)", attn: AttnKind::MesKv,      swa_prefix: 2, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+        ];
+        let mut res = Vec::new();
+        for s in &specs {
+            res.push(run_lm_trial(s, 256, 4, 6, 512, 64, 8, 1500, 3e-3, None, &mut train_shard, &val_wins));
+        }
+        let full_v = res[0].val_final;
+        let swa_v = res[1].val_final;
+        println!("\n--- Stage 1A Summary (vs SWA-Only={:.4}, vs FullCausal={:.4}) ---", swa_v, full_v);
+        for r in &res {
+            println!(
+                "  {:<22} | {:5.2}M | {:7.0} tok/s | Val={:.4} | vs SWA={:+.4} | gap to Full={:+.4}",
+                r.name, r.params_m, r.tok_s, r.val_final, r.val_final - swa_v, r.val_final - full_v
+            );
+        }
+    }
+
+    if !only_1a {
+        println!("\n==========================================================================================");
+        println!("STAGE 1B: Scaled-Up LM Showdown (d=512, H=8 [hd=64], 12L, ~38M params, seq=1024, W=128)");
+        println!("  B=4, 1000 steps (4.10M fresh bytes) + Wall-Clock Checkpoint @ 45s");
+        println!("==========================================================================================");
+        let val_wins = load_fixed_windows(&mut val_shard, 16, 1024);
+        let specs = [
+            LmSpec { name: "FullCausal-38M",      attn: AttnKind::FullCausal, swa_prefix: 0,  pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "SWA-Only-38M (W=128)",attn: AttnKind::MesKv,      swa_prefix: 12, pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "Hybrid-GDN-38M",      attn: AttnKind::Gdn,        swa_prefix: 2,  pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+            LmSpec { name: "Hybrid-MES-KV-38M",   attn: AttnKind::MesKv,      swa_prefix: 2,  pure_global: false, bank_cap: 256, tau: 0.70, use_key_shift: true, fixed_beta: None },
+        ];
+        let mut res = Vec::new();
+        for s in &specs {
+            res.push(run_lm_trial(s, 512, 8, 12, 1024, 128, 4, 1000, 2e-3, Some(45.0), &mut train_shard, &val_wins));
+        }
+        let full_v = res[0].val_final;
+        let swa_v = res[1].val_final;
+        println!("\n--- Stage 1B Summary (38M, seq=1024, W=128) ---");
+        for r in &res {
+            let wc = match r.val_wc {
+                Some((st, v)) => format!("step={:4} val={:.4}", st, v),
+                None => format!("final val={:.4}", r.val_final),
+            };
+            println!(
+                "  {:<22} | {:5.2}M | {:7.0} tok/s | 1k-Val={:.4} (vs SWA {:+.4}, vs Full {:+.4}) | WC@45s: {}",
+                r.name, r.params_m, r.tok_s, r.val_final, r.val_final - swa_v, r.val_final - full_v, wc
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Stage 2: Memory Capacity Ceiling (MQAR) + Multi-Overwrite + Length Extrap
+// =============================================================================
+
+const MQ_VOCAB: usize = 256;
+const MQ_N_KEYS: usize = 128;   // 0..128
+const MQ_VAL_LO: usize = 128;   // 128..192 (64 distinct values -> 1.56% random chance)
+const MQ_N_VALS: usize = 64;
+const MQ_TOK_BIND: usize = 192;
+const MQ_TOK_QRY: usize = 193;
+const MQ_NOISE_LO: usize = 194;
+const MQ_NOISE_SZ: usize = MQ_VOCAB - MQ_NOISE_LO;
+
+/// Generate an MQAR sequence with `n_kv` distinct `(BIND, key, val)` pairs placed at the start,
+/// filler strictly separating bindings from queries by >= `min_gap` (> SWA=64),
+/// and `n_queries` queries `(QRY, key, val)` at the end.
+fn gen_mqar_seq(seq_len: usize, n_kv: usize, n_queries: usize, rng: &mut BenchRng) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut keys: Vec<usize> = (0..MQ_N_KEYS).collect();
+    rng.shuffle(&mut keys);
+    keys.truncate(n_kv);
+
+    let mut vals = Vec::with_capacity(n_kv);
+    for _ in 0..n_kv {
+        vals.push(MQ_VAL_LO + rng.usize(MQ_N_VALS));
+    }
+
+    let mut seq = Vec::with_capacity(seq_len + 1);
+    for i in 0..n_kv {
+        seq.push(MQ_TOK_BIND);
+        seq.push(keys[i]);
+        seq.push(vals[i]);
+    }
+    let q_total = n_queries * 3;
+    let target_before_q = (seq_len + 1).saturating_sub(q_total);
+    while seq.len() < target_before_q {
+        seq.push(MQ_NOISE_LO + rng.usize(MQ_NOISE_SZ));
+    }
+
+    let mut q_idx: Vec<usize> = (0..n_kv).collect();
+    rng.shuffle(&mut q_idx);
+    let mut qpos = Vec::with_capacity(n_queries);
+    for qi in 0..n_queries {
+        let idx = q_idx[qi % n_kv];
+        seq.push(MQ_TOK_QRY);
+        seq.push(keys[idx]);
+        let ans_pos = seq.len() - 1; // predicting seq[seq.len()] from seq[ans_pos]
+        seq.push(vals[idx]);
+        if ans_pos < seq_len {
+            qpos.push(ans_pos);
+        }
+    }
+    while seq.len() < seq_len + 1 {
+        seq.push(MQ_NOISE_LO + rng.usize(MQ_NOISE_SZ));
+    }
+    seq.truncate(seq_len + 1);
+    let toks = seq[..seq_len].to_vec();
+    let tgts = seq[1..seq_len + 1].to_vec();
+    (toks, tgts, qpos)
+}
+
+/// Generate a Multi-Overwrite State-Tracking sequence:
+/// `n_keys` keys are each overwritten `n_writes` times in shuffled order across the first 70%
+/// of the sequence, then after a gap > SWA=64, `n_queries` keys are queried for their LATEST value.
+fn gen_overwrite_seq(seq_len: usize, n_keys: usize, n_writes: usize, n_queries: usize, rng: &mut BenchRng) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut keys: Vec<usize> = (0..MQ_N_KEYS).collect();
+    rng.shuffle(&mut keys);
+    keys.truncate(n_keys);
+
+    let mut events = Vec::with_capacity(n_keys * n_writes);
+    for ki in 0..n_keys {
+        for _ in 0..n_writes {
+            events.push(ki);
+        }
+    }
+    rng.shuffle(&mut events);
+
+    let mut latest = vec![0usize; n_keys];
+    let mut seq = Vec::with_capacity(seq_len + 1);
+    for ki in events {
+        let v = MQ_VAL_LO + rng.usize(MQ_N_VALS);
+        latest[ki] = v;
+        seq.push(MQ_TOK_BIND);
+        seq.push(keys[ki]);
+        seq.push(v);
+    }
+
+    let q_total = n_queries * 3;
+    let target_before_q = (seq_len + 1).saturating_sub(q_total);
+    while seq.len() < target_before_q {
+        seq.push(MQ_NOISE_LO + rng.usize(MQ_NOISE_SZ));
+    }
+
+    let mut q_idx: Vec<usize> = (0..n_keys).collect();
+    rng.shuffle(&mut q_idx);
+    let mut qpos = Vec::with_capacity(n_queries);
+    for qi in 0..n_queries {
+        let ki = q_idx[qi % n_keys];
+        seq.push(MQ_TOK_QRY);
+        seq.push(keys[ki]);
+        let ans_pos = seq.len() - 1;
+        seq.push(latest[ki]);
+        if ans_pos < seq_len {
+            qpos.push(ans_pos);
+        }
+    }
+    while seq.len() < seq_len + 1 {
+        seq.push(MQ_NOISE_LO + rng.usize(MQ_NOISE_SZ));
+    }
+    seq.truncate(seq_len + 1);
+    let toks = seq[..seq_len].to_vec();
+    let tgts = seq[1..seq_len + 1].to_vec();
+    (toks, tgts, qpos)
+}
+
+fn eval_mqar(tr: &mut FfnGridTrainer, seq_len: usize, n_kv: usize, n_queries: usize, n_seqs: usize, seed: u64) -> f32 {
+    let mut rng = BenchRng::new(seed);
+    let mut ok_tot = 0usize;
+    let mut n_tot = 0usize;
+    for _ in 0..n_seqs {
+        let (toks, tgts, qpos) = gen_mqar_seq(seq_len, n_kv, n_queries, &mut rng);
+        let (_, ok, tot) = tr.eval_positions_acc(&toks, &tgts, &qpos);
+        ok_tot += ok;
+        n_tot += tot;
+    }
+    100.0 * ok_tot as f32 / n_tot.max(1) as f32
+}
+
+fn eval_overwrite(tr: &mut FfnGridTrainer, seq_len: usize, n_keys: usize, n_writes: usize, n_queries: usize, n_seqs: usize, seed: u64) -> f32 {
+    let mut rng = BenchRng::new(seed);
+    let mut ok_tot = 0usize;
+    let mut n_tot = 0usize;
+    for _ in 0..n_seqs {
+        let (toks, tgts, qpos) = gen_overwrite_seq(seq_len, n_keys, n_writes, n_queries, &mut rng);
+        let (_, ok, tot) = tr.eval_positions_acc(&toks, &tgts, &qpos);
+        ok_tot += ok;
+        n_tot += tot;
+    }
+    100.0 * ok_tot as f32 / n_tot.max(1) as f32
+}
+
+fn train_synth_model(
+    attn: AttnKind,
+    bank_cap: usize,
+    tau: f32,
+    use_key_shift: bool,
+    fixed_beta: Option<f32>,
+    is_overwrite: bool,
+    n_kv: usize,
+    seq_len: usize,
+    steps: usize,
+    batch: usize,
+) -> FfnGridTrainer {
+    let cfg = make_cfg(MQ_VOCAB, 256, 4, 4, 64);
+    let lut: Vec<usize> = (0..MQ_VOCAB).collect();
+    let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+    tr.set_swa_prefix(1); // Layer 0 SWA builds 2-gram (BIND, key, val) representations; Layers 1..3 Global!
+    if attn == AttnKind::MesKv {
+        tr.set_mes_ablation(bank_cap, tau, use_key_shift, fixed_beta);
+    }
+    let mut rng = BenchRng::new(1337 + n_kv as u64);
+    let n_queries = 12usize.min(n_kv);
+    for step in 0..steps {
+        let mut b_toks = Vec::with_capacity(batch * seq_len);
+        let mut b_tgts = Vec::with_capacity(batch * seq_len);
+        let mut b_qpos = Vec::with_capacity(batch * n_queries);
+        for b in 0..batch {
+            let (toks, tgts, qpos) = if is_overwrite {
+                gen_overwrite_seq(seq_len, 16, 6, 12, &mut rng)
+            } else {
+                gen_mqar_seq(seq_len, n_kv, n_queries, &mut rng)
+            };
+            let base = b * seq_len;
+            b_toks.extend_from_slice(&toks);
+            b_tgts.extend_from_slice(&tgts);
+            for p in qpos { b_qpos.push(base + p); }
+        }
+        tr.zero_grad();
+        let _ = tr.forward_backward_masked(&b_toks, &b_tgts, &b_qpos, batch, seq_len);
+        let lr = cosine_lr(step, steps, 4e-3, 50);
+        tr.step_opt(lr, 0.01, 1.0, 1.0);
+    }
+    tr
+}
+
+pub fn run_stage2_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("STAGE 2A: MQAR Memory Capacity Ceiling (d=256, H=4 [hd=64], 4L [1 SWA + 3 Global], W=64)");
+    println!("  Random chance = 1.56% (64 values). All queries strictly outside SWA=64.");
+    println!("==========================================================================================");
+    let kv_counts = [16usize, 32, 64, 128];
+    let archs = [
+        ("FullCausal",       AttnKind::FullCausal),
+        ("GDN (WY-64x64)",   AttnKind::Gdn),
+        ("MES-KV v28 (256)", AttnKind::MesKv),
+    ];
+
+    let mut table: Vec<(&str, Vec<f32>)> = Vec::new();
+    for &(name, attn) in &archs {
+        let mut accs = Vec::new();
+        for &n_kv in &kv_counts {
+            let seq_len = if n_kv == 128 { 640 } else { 512 };
+            let steps = if n_kv >= 64 { 900 } else { 700 };
+            let mut tr = train_synth_model(attn, 256, 0.70, true, None, false, n_kv, seq_len, steps, 16);
+            let acc = eval_mqar(&mut tr, seq_len, n_kv, 12, 32, 9900 + n_kv as u64);
+            println!("  {:<18} | N_kv={:<3} (seq={}) | Acc={:5.1}%", name, n_kv, seq_len, acc);
+            accs.push(acc);
+        }
+        table.push((name, accs));
+    }
+    println!("\n--- Stage 2A Summary (MQAR Accuracy %) ---");
+    println!("  Model              | N_kv=16 | N_kv=32 | N_kv=64 | N_kv=128");
+    for (name, accs) in &table {
+        println!("  {:<18} | {:6.1}% | {:6.1}% | {:6.1}% | {:7.1}%", name, accs[0], accs[1], accs[2], accs[3]);
+    }
+
+    println!("\n==========================================================================================");
+    println!("STAGE 2B: Multi-Overwrite State Tracking (16 keys x 6 overwrites = 96 writes, seq=512)");
+    println!("==========================================================================================");
+    for &(name, attn) in &archs {
+        let mut tr = train_synth_model(attn, 256, 0.70, true, None, true, 16, 512, 900, 16);
+        let acc_512 = eval_overwrite(&mut tr, 512, 16, 6, 12, 32, 8801);
+        let acc_2048 = eval_overwrite(&mut tr, 2048, 16, 6, 12, 16, 8802);
+        println!("  {:<18} | Overwrite@512={:5.1}% | Zero-Shot Overwrite@2048={:5.1}%", name, acc_512, acc_2048);
+    }
+
+    println!("\n==========================================================================================");
+    println!("STAGE 2C: Zero-Shot Length Extrapolation (Train MQAR-32 @ seq=512 -> Eval 512..8192)");
+    println!("==========================================================================================");
+    let eval_lens = [512usize, 1024, 2048, 4096, 8192];
+    for &(name, attn) in &archs {
+        let mut tr = train_synth_model(attn, 256, 0.70, true, None, false, 32, 512, 800, 16);
+        let mut res_s = String::new();
+        for &l in &eval_lens {
+            let n_seqs = if l >= 4096 { 8 } else { 24 };
+            let acc = eval_mqar(&mut tr, l, 32, 12, n_seqs, 7700 + l as u64);
+            res_s.push_str(&format!(" | L={:<4}: {:5.1}%", l, acc));
+        }
+        println!("  {:<18}{}", name, res_s);
+    }
+}
+
+// =============================================================================
+// Stage 3: v28 Minimal Core & 1-Component Ablation Table
+// =============================================================================
+
+pub fn run_stage3_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("STAGE 3: MES-KV v28 Minimal Core & 1-Component Ablation Table");
+    println!("  Each ablation evaluated on BOTH:");
+    println!("    (1) 2.15B English LM (d=256, H=4, 6L, seq=512, W=64, 1000 steps)");
+    println!("    (2) MQAR-64 (seq=512, 800 steps) & Multi-Overwrite 16x6 (seq=512, 800 steps)");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+
+    struct AblSpec {
+        name: &'static str,
+        bank_cap: usize,
+        tau: f32,
+        use_key_shift: bool,
+        fixed_beta: Option<f32>,
+    }
+    let ablations = [
+        AblSpec { name: "MES-KV v28 (Full)",   bank_cap: 256, tau: 0.70, use_key_shift: true,  fixed_beta: None },
+        AblSpec { name: "- Key-Shift",         bank_cap: 256, tau: 0.70, use_key_shift: false, fixed_beta: None },
+        AblSpec { name: "- Learned beta (=0)", bank_cap: 256, tau: 0.70, use_key_shift: true,  fixed_beta: Some(0.0) },
+        AblSpec { name: "bank_cap = 64",       bank_cap: 64,  tau: 0.70, use_key_shift: true,  fixed_beta: None },
+        AblSpec { name: "bank_cap = 128",      bank_cap: 128, tau: 0.70, use_key_shift: true,  fixed_beta: None },
+        AblSpec { name: "tau = 0.50 (aggr)",   bank_cap: 256, tau: 0.50, use_key_shift: true,  fixed_beta: None },
+        AblSpec { name: "tau = 0.85 (cons)",   bank_cap: 256, tau: 0.85, use_key_shift: true,  fixed_beta: None },
+        AblSpec { name: "tau = 0.99 (no-mrg)", bank_cap: 256, tau: 0.99, use_key_shift: true,  fixed_beta: None },
+    ];
+
+    let mut summary = Vec::new();
+    for ab in &ablations {
+        let lm_spec = LmSpec {
+            name: ab.name, attn: AttnKind::MesKv, swa_prefix: 2, pure_global: false,
+            bank_cap: ab.bank_cap, tau: ab.tau, use_key_shift: ab.use_key_shift, fixed_beta: ab.fixed_beta,
+        };
+        let lm = run_lm_trial(&lm_spec, 256, 4, 6, 512, 64, 8, 1000, 3e-3, None, &mut train_shard, &val_wins);
+
+        let mut tr_mq = train_synth_model(AttnKind::MesKv, ab.bank_cap, ab.tau, ab.use_key_shift, ab.fixed_beta, false, 64, 512, 800, 16);
+        let mq64 = eval_mqar(&mut tr_mq, 512, 64, 12, 32, 6601);
+
+        let mut tr_ov = train_synth_model(AttnKind::MesKv, ab.bank_cap, ab.tau, ab.use_key_shift, ab.fixed_beta, true, 16, 512, 800, 16);
+        let ov = eval_overwrite(&mut tr_ov, 512, 16, 6, 12, 32, 6602);
+
+        println!("    -> [{}] LM={:.4} | MQAR-64={:5.1}% | Overwrite={:5.1}%", ab.name, lm.val_final, mq64, ov);
+        summary.push((ab.name, lm.val_final, lm.tok_s, mq64, ov));
+    }
+
+    println!("\n--- Stage 3 Summary (v28 1-Component Ablations) ---");
+    println!("  Variant              | LM Val | tok/s   | MQAR-64 | Overwrite(16x6)");
+    for (name, v, tps, mq, ov) in &summary {
+        println!("  {:<20} | {:.4} | {:7.0} | {:6.1}% | {:6.1}%", name, v, tps, mq, ov);
+    }
+}
+
+// =============================================================================
+// Stage 4: Systems Reality Check (Prefill Latency, Throughput & KV Memory)
+// =============================================================================
+
+pub fn run_stage4_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("STAGE 4: Systems Reality Check on RTX 5060 Ti (d=512, H=8 [hd=64], 12L, W=128, B=1)");
+    println!("==========================================================================================");
+
+    let lens = [1024usize, 2048, 4096, 8192];
+    let archs = [
+        ("FullCausal-38M",    AttnKind::FullCausal, 0usize),
+        ("Hybrid-GDN-38M",    AttnKind::Gdn,        2usize),
+        ("Hybrid-MES-KV-38M", AttnKind::MesKv,      2usize),
+    ];
+
+    println!("\n[4A] Measured GPU Forward (Prefill) Latency (ms) & Throughput (tok/s) at B=1:");
+    for &(name, attn, swa_p) in &archs {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        tr.set_swa_prefix(swa_p);
+
+        let mut line = format!("  {:<20}", name);
+        for &l in &lens {
+            let x: Vec<usize> = (0..l).map(|i| (i * 31 + 7) % 256).collect();
+            let y: Vec<usize> = (0..l).map(|i| (i * 31 + 8) % 256).collect();
+            let _ = tr.eval_loss(&x, &y);
+            backend::sync();
+            let iters = if l >= 4096 { 3 } else { 5 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = tr.eval_loss(&x, &y);
+            }
+            backend::sync();
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            let tps = (l as f64) / (ms / 1000.0);
+            line.push_str(&format!(" | L={:<4}: {:6.1}ms ({:7.0} t/s)", l, ms, tps));
+        }
+        println!("{}", line);
+    }
+
+    println!("\n[4B] Exact KV / Recurrent State Memory per Sequence (BF16, 12L, d=512, H=8, hd=64, W=128, C=256):");
+    println!("  Seq Len | FullCausal KV | Hybrid-GDN (SWA+S) | Hybrid-MES-KV (SWA+Bank) | MES-KV Saving vs Full");
+    let layers = 12.0f64;
+    let h = 8.0f64;
+    let hd = 64.0f64;
+    let bytes_bf16 = 2.0f64;
+    let w_swa = 128.0f64;
+    let c_bank = 256.0f64;
+    for &l in &[1024usize, 4096, 16384, 32768, 131072] {
+        let full_mb = (layers * 2.0 * (l as f64) * h * hd * bytes_bf16) / (1024.0 * 1024.0);
+        // Hybrid-GDN: 12L SWA ring buffer (W=128) + 10L GDN matrix state (H * hd * hd in fp32)
+        let gdn_swa = layers * 2.0 * w_swa * h * hd * bytes_bf16;
+        let gdn_mat = 10.0 * h * hd * hd * 4.0;
+        let gdn_mb = (gdn_swa + gdn_mat) / (1024.0 * 1024.0);
+        // Hybrid-MES-KV: 12L SWA ring buffer (W=128) + 10L MES bank (2 * C * H * hd in bf16)
+        let mes_bank = 10.0 * 2.0 * c_bank * h * hd * bytes_bf16;
+        let mes_mb = (gdn_swa + mes_bank) / (1024.0 * 1024.0);
+        let saving = 100.0 * (1.0 - mes_mb / full_mb);
+        println!(
+            "  {:>7} | {:9.2} MB  | {:14.2} MB  | {:20.2} MB  | {:+6.1}%",
+            l, full_mb, gdn_mb, mes_mb, saving
+        );
+    }
+}
+
+// =============================================================================
+// Confounder Check: Key-Shift Isolation Across FullCausal / SWA / GDN / MES-KV
+// =============================================================================
+
+fn run_lm_trial_with_ks(
+    name: &'static str,
+    attn: AttnKind,
+    swa_prefix: usize,
+    use_ks: bool,
+    tau: f32,
+    steps: usize,
+    train_shard: &mut TokenShard,
+    val_wins: &[(Vec<usize>, Vec<usize>)],
+) -> LmResult {
+    let dim = 256;
+    let n_heads = 4;
+    let n_layers = 6;
+    let seq_len = 512;
+    let swa_window = 64;
+    let batch = 8;
+    let lr = 3e-3;
+    let cfg = make_cfg(256, dim, n_heads, n_layers, swa_window);
+    let lut: Vec<usize> = (0..256).collect();
+    let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+    tr.set_swa_prefix(swa_prefix);
+    if attn == AttnKind::MesKv && swa_prefix < n_layers {
+        tr.set_mes_ablation(256, tau, use_ks, None);
+    } else if use_ks {
+        tr.set_global_key_shift(true, 99);
+    }
+    let params_m = tr.num_params() as f64 / 1e6;
+
+    let mut rng = Rng::new(2026);
+    let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+    let t0 = Instant::now();
+    let mut train_secs = 0.0f64;
+    let mut val_mid = 0.0f32;
+    let mid_step = steps / 2;
+
+    for step in 0..steps {
+        let mut b_x = Vec::with_capacity(batch * seq_len);
+        let mut b_y = Vec::with_capacity(batch * seq_len);
+        for _ in 0..batch {
+            let off = rng.next_u64() % max_off.max(1);
+            let (x, y) = train_shard.read_window(off, seq_len).expect("ks read");
+            b_x.extend_from_slice(&x);
+            b_y.extend_from_slice(&y);
+        }
+        let ts = Instant::now();
+        tr.zero_grad();
+        let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+        let cur_lr = cosine_lr(step, steps, lr, 50);
+        tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+        backend::sync();
+        train_secs += ts.elapsed().as_secs_f64();
+        if step + 1 == mid_step {
+            val_mid = eval_windows(&mut tr, val_wins);
+        }
+    }
+
+    let val_final = eval_windows(&mut tr, val_wins);
+    let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+    println!(
+        "  {:<24} | {:5.2}M | {:7.0} tok/s | mid={:.4} | final={:.4} ({:.1}s)",
+        name, params_m, tok_s, val_mid, val_final, t0.elapsed().as_secs_f64()
+    );
+    LmResult { name, params_m, tok_s, val_mid, val_final, val_wc: None }
+}
+
+fn train_synth_with_ks(
+    attn: AttnKind,
+    use_ks: bool,
+    n_kv: usize,
+    seq_len: usize,
+    steps: usize,
+    batch: usize,
+) -> FfnGridTrainer {
+    let cfg = make_cfg(MQ_VOCAB, 256, 4, 4, 64);
+    let lut: Vec<usize> = (0..MQ_VOCAB).collect();
+    let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+    tr.set_swa_prefix(1);
+    if attn == AttnKind::MesKv {
+        tr.set_mes_ablation(256, 0.85, use_ks, None);
+    } else if use_ks {
+        tr.set_global_key_shift(true, 99);
+    }
+    let mut rng = BenchRng::new(1337 + n_kv as u64);
+    let n_queries = 12usize.min(n_kv);
+    for step in 0..steps {
+        let mut b_toks = Vec::with_capacity(batch * seq_len);
+        let mut b_tgts = Vec::with_capacity(batch * seq_len);
+        let mut b_qpos = Vec::with_capacity(batch * n_queries);
+        for b in 0..batch {
+            let (toks, tgts, qpos) = gen_mqar_seq(seq_len, n_kv, n_queries, &mut rng);
+            let base = b * seq_len;
+            b_toks.extend_from_slice(&toks);
+            b_tgts.extend_from_slice(&tgts);
+            for p in qpos { b_qpos.push(base + p); }
+        }
+        tr.zero_grad();
+        let _ = tr.forward_backward_masked(&b_toks, &b_tgts, &b_qpos, batch, seq_len);
+        let lr = cosine_lr(step, steps, 4e-3, 50);
+        tr.step_opt(lr, 0.01, 1.0, 1.0);
+    }
+    tr
+}
+
+pub fn run_keyshift_confounder_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("KEY-SHIFT CONFOUNDER CHECK: Separating Key-Shift Gain vs MES-KV Slot Bank Gain");
+    println!("  Part A: 2.15B English LM (d=256, H=4 [hd=64], 6L, seq=512, W=64, B=8, 1500 steps)");
+    println!("  Part B: MQAR-64 (seq=512, 800 steps) + Zero-Shot Extrap (L=512, 2048, 4096)");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+
+    println!("\n[Part A] 2.15B English LM (1500 steps, equal seeds):");
+    let lm_specs: [(&str, AttnKind, usize, bool, f32); 8] = [
+        ("FullCausal (no KS)",       AttnKind::FullCausal, 0, false, 0.85),
+        ("FullCausal (+ KS)",        AttnKind::FullCausal, 0, true,  0.85),
+        ("SWA-Only (no KS)",         AttnKind::MesKv,      6, false, 0.85),
+        ("SWA-Only (+ KS)",          AttnKind::MesKv,      6, true,  0.85),
+        ("Hybrid-GDN (no KS)",       AttnKind::Gdn,        2, false, 0.85),
+        ("Hybrid-GDN (+ KS)",        AttnKind::Gdn,        2, true,  0.85),
+        ("Hybrid-MES-KV (no KS)",    AttnKind::MesKv,      2, false, 0.85),
+        ("Hybrid-MES-KV (+ KS)",     AttnKind::MesKv,      2, true,  0.85),
+    ];
+    let mut lm_res = Vec::new();
+    for &(name, attn, swa_p, use_ks, tau) in &lm_specs {
+        lm_res.push(run_lm_trial_with_ks(name, attn, swa_p, use_ks, tau, 1500, &mut train_shard, &val_wins));
+    }
+
+    println!("\n--- Part A Summary (LM Val & Delta from Key-Shift) ---");
+    for pair in 0..4 {
+        let base = &lm_res[pair * 2];
+        let ks = &lm_res[pair * 2 + 1];
+        println!(
+            "  {:<24} {:.4}  ->  {:<24} {:.4}  (KS delta: {:+.4})",
+            base.name, base.val_final, ks.name, ks.val_final, ks.val_final - base.val_final
+        );
+    }
+
+    println!("\n[Part B] MQAR-64 (train @ 512, 800 steps) + Zero-Shot Extrapolation (L=512, 2048, 4096):");
+    let mq_specs: [(&str, AttnKind, bool); 6] = [
+        ("FullCausal (no KS)",    AttnKind::FullCausal, false),
+        ("FullCausal (+ KS)",     AttnKind::FullCausal, true),
+        ("GDN (no KS)",           AttnKind::Gdn,        false),
+        ("GDN (+ KS)",            AttnKind::Gdn,        true),
+        ("MES-KV (no KS)",        AttnKind::MesKv,      false),
+        ("MES-KV (+ KS)",         AttnKind::MesKv,      true),
+    ];
+    for &(name, attn, use_ks) in &mq_specs {
+        let mut tr = train_synth_with_ks(attn, use_ks, 64, 512, 800, 16);
+        let a512 = eval_mqar(&mut tr, 512, 64, 12, 32, 8801);
+        let a2048 = eval_mqar(&mut tr, 2048, 64, 12, 16, 8802);
+        let a4096 = eval_mqar(&mut tr, 4096, 64, 12, 8, 8803);
+        println!("  {:<22} | L=512: {:5.1}% | L=2048: {:5.1}% | L=4096: {:5.1}%", name, a512, a2048, a4096);
+    }
+}
+
+// =============================================================================
+// v29 Verification: Multi-Scale Recency Heads + Zero-Shot Cap Scaling + SMEM64
+// =============================================================================
+
+pub fn run_v29_check_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("MES-KV v29 VERIFICATION: Multi-Scale Recency + Zero-Shot Cap Scaling + SMEM64 Kernel");
+    println!("==========================================================================================");
+
+    println!("\n[1] Multi-Overwrite State Tracking (16 keys x 6 overwrites, tau=0.85):");
+    {
+        let mut tr = train_synth_model(AttnKind::MesKv, 256, 0.85, true, None, true, 16, 512, 800, 16);
+        let a512 = eval_overwrite(&mut tr, 512, 16, 6, 12, 32, 9101);
+        let a2048 = eval_overwrite(&mut tr, 2048, 16, 6, 12, 16, 9102);
+        println!("  MES-KV v29 (C=256) | Overwrite@512={:5.1}% | Zero-Shot Overwrite@2048={:5.1}%", a512, a2048);
+    }
+
+    println!("\n[2] MQAR-64 + 16x Zero-Shot Extrap + Zero-Shot Capacity Scaling (train C=256 -> eval C=512/1024 on N_kv=128):");
+    {
+        let mut tr = train_synth_model(AttnKind::MesKv, 256, 0.85, true, None, false, 64, 512, 800, 16);
+        let a512 = eval_mqar(&mut tr, 512, 64, 12, 32, 9201);
+        let a2048 = eval_mqar(&mut tr, 2048, 64, 12, 16, 9202);
+        let a8192 = eval_mqar(&mut tr, 8192, 64, 12, 8, 9203);
+        println!("  MQAR-64 Extrap (C=256) | L=512: {:5.1}% | L=2048: {:5.1}% | L=8192: {:5.1}%", a512, a2048, a8192);
+
+        let c256_128 = eval_mqar(&mut tr, 1024, 128, 12, 24, 9204);
+        tr.set_mes_ablation(512, 0.85, true, None);
+        let c512_128 = eval_mqar(&mut tr, 1024, 128, 12, 24, 9204);
+        tr.set_mes_ablation(1024, 0.85, true, None);
+        let c1024_128 = eval_mqar(&mut tr, 1024, 128, 12, 24, 9204);
+        println!("  Zero-Shot MQAR-128 @ L=1024 | C=256: {:5.1}% | C=512: {:5.1}% | C=1024: {:5.1}%", c256_128, c512_128, c1024_128);
+    }
+
+    println!("\n[3] SMEM64 Kernel Prefill Speedup (38M, d=512, H=8 [hd=64], 12L, W=128, B=1):");
+    {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, AttnKind::MesKv, FfnKind::Relu2);
+        tr.set_swa_prefix(2);
+        let mut line = String::from("  Hybrid-MES-KV-38M (SMEM64)");
+        for &l in &[1024usize, 2048, 4096, 8192] {
+            let x: Vec<usize> = (0..l).map(|i| (i * 31 + 7) % 256).collect();
+            let y: Vec<usize> = (0..l).map(|i| (i * 31 + 8) % 256).collect();
+            let _ = tr.eval_loss(&x, &y);
+            backend::sync();
+            let iters = if l >= 4096 { 3 } else { 5 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = tr.eval_loss(&x, &y);
+            }
+            backend::sync();
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            let tps = (l as f64) / (ms / 1000.0);
+            line.push_str(&format!(" | L={:<4}: {:6.1}ms ({:7.0} t/s)", l, ms, tps));
+        }
+        println!("{}", line);
+    }
+
+    println!("\n[4] 2.15B English LM Check (d=256, H=4 [hd=64], 6L, seq=512, W=64, B=8, 1500 steps):");
+    {
+        let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+        let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+        let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+        let _ = run_lm_trial_with_ks("Hybrid-MES-KV v29", AttnKind::MesKv, 2, true, 0.85, 1500, &mut train_shard, &val_wins);
+    }
+}
+
+// =============================================================================
+// Delta-Overwrite + Split-Tau Verification (Multi-Overwrite + MQAR + LM)
+// =============================================================================
+
+pub fn run_delta_overwrite_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("DELTA-OVERWRITE + SPLIT-TAU BENCHMARK (alpha_v = 1 - exp(-4*alpha))");
+    println!("  Testing Multi-Overwrite (16x6 @512/2048), MQAR-64 (@512/4096), and 2.15B English LM");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_wins = load_fixed_windows(&mut val_shard, 32, 512);
+
+    let variants: [(&str, f32); 4] = [
+        ("Delta (tau=0.50)",        0.50),
+        ("Delta (tau=0.65)",        0.65),
+        ("Delta Split (0.85/0.50)", -0.50),
+        ("Delta Split (0.85/0.55)", -0.55),
+    ];
+
+    let mut summary = Vec::new();
+    for &(name, tau) in &variants {
+        let mut tr_ov = train_synth_model(AttnKind::MesKv, 256, tau, true, None, true, 16, 512, 800, 16);
+        let ov512 = eval_overwrite(&mut tr_ov, 512, 16, 6, 12, 32, 9301);
+        let ov2048 = eval_overwrite(&mut tr_ov, 2048, 16, 6, 12, 16, 9302);
+
+        let mut tr_mq = train_synth_model(AttnKind::MesKv, 256, tau, true, None, false, 64, 512, 800, 16);
+        let mq512 = eval_mqar(&mut tr_mq, 512, 64, 12, 32, 9303);
+        let mq4096 = eval_mqar(&mut tr_mq, 4096, 64, 12, 8, 9304);
+
+        let lm = run_lm_trial_with_ks(name, AttnKind::MesKv, 2, true, tau, 1500, &mut train_shard, &val_wins);
+        println!(
+            "    -> [{}] Overwrite@512={:5.1}% (@2048={:5.1}%) | MQAR-64@512={:5.1}% (@4096={:5.1}%) | LM={:.4}",
+            name, ov512, ov2048, mq512, mq4096, lm.val_final
+        );
+        summary.push((name, ov512, ov2048, mq512, mq4096, lm.val_final, lm.tok_s));
+    }
+
+    println!("\n--- Delta-Overwrite Summary ---");
+    println!("  Variant                 | Ov@512 | Ov@2K  | MQ@512 | MQ@4K  | LM Val | tok/s");
+    for (name, o5, o2, m5, m4, lmv, tps) in &summary {
+        println!("  {:<23} | {:5.1}% | {:5.1}% | {:5.1}% | {:5.1}% | {:.4} | {:7.0}", name, o5, o2, m5, m4, lmv, tps);
+    }
+}
+
+// =============================================================================
+// Flagship 38M Showdown: FullCausal(+KS) vs SWA(+KS) vs GDN(+KS) vs MES-KV(+KS, SMEM64)
+// =============================================================================
+
+pub fn run_flagship_38m_cli(_args: &[String]) {
+    println!("==========================================================================================");
+    println!("FLAGSHIP 38M SHOWDOWN (d=512, H=8 [hd=64], 12L, seq=1024, W=128, B=4, 1000 steps)");
+    println!("  Corpus: /home/nixos/.hyph/data/train.bin (2.15B bytes) | Equal Tokens + WC@45s & WC@90s");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_wins = load_fixed_windows(&mut val_shard, 16, 1024);
+
+    let specs: [(&str, AttnKind, usize, bool, f32); 5] = [
+        ("FullCausal-38M (no KS)",       AttnKind::FullCausal, 0,  false, 0.85),
+        ("FullCausal-38M (+ KS)",        AttnKind::FullCausal, 0,  true,  0.85),
+        ("SWA-Only-38M (+ KS)",          AttnKind::MesKv,      12, true,  0.85),
+        ("Hybrid-GDN-38M (+ KS)",        AttnKind::Gdn,        2,  true,  0.85),
+        ("Hybrid-MES-KV-38M (+KS,0.85)", AttnKind::MesKv,      2,  true,  0.85),
+    ];
+
+    let mut summary = Vec::new();
+    for &(name, attn, swa_p, use_ks, tau) in &specs {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        tr.set_swa_prefix(swa_p);
+        if attn == AttnKind::MesKv && swa_p < 12 {
+            tr.set_mes_ablation(256, tau, use_ks, None);
+        } else if use_ks {
+            tr.set_global_key_shift(true, 99);
+        }
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let seq_len = 1024usize;
+        let batch = 4usize;
+        let steps = 1000usize;
+        let lr = 2e-3f32;
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut val_mid = 0.0f32;
+        let mut wc45: Option<(usize, f32)> = None;
+        let mut wc90: Option<(usize, f32)> = None;
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * seq_len);
+            let mut b_y = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, seq_len).expect("38m read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let _ = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+
+            if step + 1 == 500 {
+                val_mid = eval_windows(&mut tr, &val_wins);
+            }
+            if wc45.is_none() && train_secs >= 45.0 {
+                wc45 = Some((step + 1, eval_windows(&mut tr, &val_wins)));
+            }
+            if wc90.is_none() && train_secs >= 90.0 {
+                wc90 = Some((step + 1, eval_windows(&mut tr, &val_wins)));
+            }
+        }
+        let val_final = eval_windows(&mut tr, &val_wins);
+        let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+        let s45 = wc45.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", val_final));
+        let s90 = wc90.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", val_final));
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | mid={:.4} | 1k={:.4} | WC45: {} | WC90: {} ({:.1}s)",
+            name, params_m, tok_s, val_mid, val_final, s45, s90, t0.elapsed().as_secs_f64()
+        );
+        summary.push((name, params_m, tok_s, val_final, s45, s90));
+    }
+
+    let full_ks_v = summary[1].3;
+    let swa_ks_v = summary[2].3;
+    println!("\n--- Flagship 38M Summary (vs FullCausal+KS={:.4}, vs SWA+KS={:.4}) ---", full_ks_v, swa_ks_v);
+    for (name, pm, tps, v, s45, s90) in &summary {
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | 1k={:.4} (vs Full+KS {:+.4}) | WC45: {} | WC90: {}",
+            name, pm, tps, v, v - full_ks_v, s45, s90
+        );
+    }
+}

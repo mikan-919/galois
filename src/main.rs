@@ -8,6 +8,8 @@ mod data;
 mod ffn_grid;
 mod galois_engram;
 mod infer;
+mod lda_bench;
+mod mes_paper_bench;
 mod looped_mes_bench;
 mod mes_bench;
 mod mhc_dsca;
@@ -1173,6 +1175,42 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "looped-mes-bench" {
         looped_mes_bench::run_looped_mes_bench_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "lda-bench" {
+        lda_bench::run_lda_bench_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-s1" {
+        mes_paper_bench::run_stage1_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-s2" {
+        mes_paper_bench::run_stage2_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-s3" {
+        mes_paper_bench::run_stage3_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-s4" {
+        mes_paper_bench::run_stage4_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-ks" {
+        mes_paper_bench::run_keyshift_confounder_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-v29" {
+        mes_paper_bench::run_v29_check_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-delta" {
+        mes_paper_bench::run_delta_overwrite_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-38m" {
+        mes_paper_bench::run_flagship_38m_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "probe-merge" {

@@ -9454,6 +9454,336 @@ __global__ void k_mes_update_chunk_smem(
     }
 }
 
+// Fast-path SMEM-cached MES-KV chunk update for head_dim == 64, bank_cap <= 256, chunk_sz <= 128.
+// Keeps bk (BF16, 32 KB), inv_nk, beta, mass, util, bp in static SMEM (~36.8 KB < 48 KB),
+// fuses 8-warp 4x-unrolled SMEM similarity + parallel eviction, and keeps FP32 master bk in GMEM.
+__global__ void k_mes_update_chunk_smem64(
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ beta_logit,
+    float* __restrict__ bk,
+    float* __restrict__ bv,
+    __nv_bfloat16* __restrict__ bk16,
+    __nv_bfloat16* __restrict__ bv16,
+    float* __restrict__ bmass,
+    float* __restrict__ butil,
+    float* __restrict__ udelta,
+    unsigned short* __restrict__ bpos,
+    int* __restrict__ cur_act,
+    int* __restrict__ assign_out,
+    __nv_bfloat16* __restrict__ k_old_out,
+    __nv_bfloat16* __restrict__ v_old_out,
+    float* __restrict__ mass_old_out,
+    float* __restrict__ hist_mass_out,
+    unsigned short* __restrict__ hist_bp_out,
+    int* __restrict__ hist_act_out,
+    int batch, int seq_len, int n_heads, int n_chunks, int chunk_sz, int c, int bank_cap, float tau)
+{
+    int bh = blockIdx.x;
+    int tid = threadIdx.x; // 0..255 (8 warps of 32)
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int b = bh / n_heads;
+    int h = bh % n_heads;
+    int t_start = c * chunk_sz;
+    int c_len = (t_start + chunk_sz <= seq_len) ? chunk_sz : (seq_len - t_start);
+    if (c_len <= 0) return;
+
+    float* my_bk = bk + (size_t)bh * bank_cap * 64;
+    float* my_bv = bv + (size_t)bh * bank_cap * 64;
+    __nv_bfloat16* my_bk16 = bk16 + (size_t)bh * bank_cap * 64;
+    __nv_bfloat16* my_bv16 = bv16 + (size_t)bh * bank_cap * 64;
+    float* my_mass = bmass + (size_t)bh * bank_cap;
+    float* my_util = butil + (size_t)bh * bank_cap;
+    float* my_ud = udelta + (size_t)bh * bank_cap;
+    unsigned short* my_bp = bpos + (size_t)bh * bank_cap;
+    int* my_asg = assign_out + (size_t)bh * seq_len;
+    __nv_bfloat16* my_kold = k_old_out + (size_t)bh * seq_len * 64;
+    __nv_bfloat16* my_vold = v_old_out + (size_t)bh * seq_len * 64;
+    float* my_mold = mass_old_out + (size_t)bh * seq_len;
+
+    __shared__ __nv_bfloat16 s_bk[256 * 64];
+    __shared__ float s_bn[256];
+    __shared__ float s_mass[256];
+    __shared__ float s_util[256];
+    __shared__ unsigned short s_bp[256];
+    __shared__ float s_inv_nk[128];
+    __shared__ float s_beta[128];
+    __shared__ float s_w_sim[8];
+    __shared__ int   s_w_m[8];
+    __shared__ float s_w_min_u[8];
+    __shared__ unsigned short s_w_min_p[8];
+    __shared__ int   s_w_ev[8];
+    __shared__ int   s_act;
+
+    if (tid == 0) s_act = cur_act[bh];
+    __syncthreads();
+    int act = s_act;
+
+    // 1. Preload metadata & apply utility decay in parallel
+    for (int m = tid; m < bank_cap; m += 256) {
+        if (m < act) {
+            float sm = my_mass[m];
+            s_mass[m] = sm;
+            s_bp[m] = my_bp[m];
+            float u_floor = 0.10f + 0.40f * sm;
+            s_util[m] = fmaxf(u_floor, 0.98f * my_util[m] + my_ud[m]);
+            my_ud[m] = 0.0f;
+        } else {
+            s_mass[m] = 0.0f;
+            s_bp[m] = 0;
+            s_util[m] = 0.0f;
+        }
+    }
+    // 2. Preload bank keys into SMEM (BF16) + compute inv-norms
+    for (int m = warp_id; m < bank_cap; m += 8) {
+        if (m < act) {
+            float kv0 = my_bk[(size_t)m * 64 + lane];
+            float kv1 = my_bk[(size_t)m * 64 + lane + 32];
+            s_bk[m * 64 + lane] = __float2bfloat16(kv0);
+            s_bk[m * 64 + lane + 32] = __float2bfloat16(kv1);
+            float n2 = kv0 * kv0 + kv1 * kv1;
+            for (int off = 16; off > 0; off >>= 1) n2 += __shfl_down_sync(0xffffffff, n2, off);
+            if (lane == 0) s_bn[m] = rsqrtf(n2 + 1e-12f);
+        } else {
+            s_bk[m * 64 + lane] = __float2bfloat16(0.0f);
+            s_bk[m * 64 + lane + 32] = __float2bfloat16(0.0f);
+            if (lane == 0) s_bn[m] = 0.0f;
+        }
+    }
+    // 3. Precompute chunk inv-norms + sigmoid(beta_logit)
+    for (int i = warp_id; i < c_len; i += 8) {
+        int t = t_start + i;
+        size_t base_kv = (((size_t)b * seq_len + t) * n_heads + h) * 64;
+        float kt0 = k_in[base_kv + lane];
+        float kt1 = k_in[base_kv + lane + 32];
+        float kn2 = kt0 * kt0 + kt1 * kt1;
+        for (int off = 16; off > 0; off >>= 1) kn2 += __shfl_down_sync(0xffffffff, kn2, off);
+        if (lane == 0) {
+            s_inv_nk[i] = rsqrtf(kn2 + 1e-12f);
+            float bl = beta_logit[((size_t)b * seq_len + t) * n_heads + h];
+            s_beta[i] = 1.0f / (1.0f + __expf(-bl));
+        }
+    }
+    __syncthreads();
+
+    // 4. Causal per-token loop (2 syncs/token, 8-warp 4x-unrolled SMEM similarity + parallel eviction)
+    for (int i = 0; i < c_len; ++i) {
+        int t = t_start + i;
+        size_t base_kv = (((size_t)b * seq_len + t) * n_heads + h) * 64;
+        float kt0 = k_in[base_kv + lane];
+        float kt1 = k_in[base_kv + lane + 32];
+
+        float w_best = -1e30f;
+        int w_m = 0;
+        float w_min_u = 1e30f;
+        unsigned short w_min_p = 65535;
+        int w_ev = 0;
+        bool check_ev = (act >= bank_cap);
+
+        int m = warp_id;
+        for (; m + 24 < act; m += 32) {
+            int m0 = m, m1 = m + 8, m2 = m + 16, m3 = m + 24;
+            float d0 = kt0 * __bfloat162float(s_bk[m0 * 64 + lane]) + kt1 * __bfloat162float(s_bk[m0 * 64 + lane + 32]);
+            float d1 = kt0 * __bfloat162float(s_bk[m1 * 64 + lane]) + kt1 * __bfloat162float(s_bk[m1 * 64 + lane + 32]);
+            float d2 = kt0 * __bfloat162float(s_bk[m2 * 64 + lane]) + kt1 * __bfloat162float(s_bk[m2 * 64 + lane + 32]);
+            float d3 = kt0 * __bfloat162float(s_bk[m3 * 64 + lane]) + kt1 * __bfloat162float(s_bk[m3 * 64 + lane + 32]);
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xffffffff, d0, off);
+                d1 += __shfl_down_sync(0xffffffff, d1, off);
+                d2 += __shfl_down_sync(0xffffffff, d2, off);
+                d3 += __shfl_down_sync(0xffffffff, d3, off);
+            }
+            if (lane == 0) {
+                float sc0 = d0 * s_bn[m0]; if (sc0 > w_best) { w_best = sc0; w_m = m0; }
+                float sc1 = d1 * s_bn[m1]; if (sc1 > w_best) { w_best = sc1; w_m = m1; }
+                float sc2 = d2 * s_bn[m2]; if (sc2 > w_best) { w_best = sc2; w_m = m2; }
+                float sc3 = d3 * s_bn[m3]; if (sc3 > w_best) { w_best = sc3; w_m = m3; }
+                if (check_ev) {
+                    int ms[4] = {m0, m1, m2, m3};
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        int mq = ms[q];
+                        float u = s_util[mq];
+                        unsigned short p = s_bp[mq];
+                        if (u < w_min_u - 1e-6f || (fabsf(u - w_min_u) <= 1e-6f && p < w_min_p)) {
+                            w_min_u = u; w_min_p = p; w_ev = mq;
+                        }
+                    }
+                }
+            }
+        }
+        for (; m < act; m += 8) {
+            float dot = kt0 * __bfloat162float(s_bk[m * 64 + lane]) + kt1 * __bfloat162float(s_bk[m * 64 + lane + 32]);
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffff, dot, off);
+            if (lane == 0) {
+                float sc = dot * s_bn[m];
+                if (sc > w_best) {
+                    w_best = sc;
+                    w_m = m;
+                }
+                if (check_ev) {
+                    float u = s_util[m];
+                    unsigned short p = s_bp[m];
+                    if (u < w_min_u - 1e-6f || (fabsf(u - w_min_u) <= 1e-6f && p < w_min_p)) {
+                        w_min_u = u;
+                        w_min_p = p;
+                        w_ev = m;
+                    }
+                }
+            }
+        }
+        if (lane == 0) {
+            s_w_sim[warp_id] = w_best;
+            s_w_m[warp_id] = w_m;
+            if (check_ev) {
+                s_w_min_u[warp_id] = w_min_u;
+                s_w_min_p[warp_id] = w_min_p;
+                s_w_ev[warp_id] = w_ev;
+            }
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float r_sim = (lane < 8) ? s_w_sim[lane] : -1e30f;
+            int   r_m   = (lane < 8) ? s_w_m[lane] : 0;
+            for (int off = 4; off > 0; off >>= 1) {
+                float o_sim = __shfl_down_sync(0xffffffff, r_sim, off);
+                int   o_m   = __shfl_down_sync(0xffffffff, r_m, off);
+                if (o_sim > r_sim || (o_sim == r_sim && o_m < r_m)) {
+                    r_sim = o_sim; r_m = o_m;
+                }
+            }
+            float r_u = (check_ev && lane < 8) ? s_w_min_u[lane] : 1e30f;
+            int   r_p = (check_ev && lane < 8) ? (int)s_w_min_p[lane] : 65535;
+            int   r_e = (check_ev && lane < 8) ? s_w_ev[lane] : 1000000;
+            if (check_ev) {
+                for (int off = 4; off > 0; off >>= 1) {
+                    float o_u = __shfl_down_sync(0xffffffff, r_u, off);
+                    int   o_p = __shfl_down_sync(0xffffffff, r_p, off);
+                    int   o_e = __shfl_down_sync(0xffffffff, r_e, off);
+                    if (o_u < r_u - 1e-6f || (fabsf(o_u - r_u) <= 1e-6f && (o_p < r_p || (o_p == r_p && o_e < r_e)))) {
+                        r_u = o_u; r_p = o_p; r_e = o_e;
+                    }
+                }
+            }
+            int m_ch = -1;
+            int is_new = 0;
+            float alpha = 0.0f;
+            float beta = s_beta[i];
+            if (lane == 0) {
+                float sim_best = (act > 0) ? (r_sim * s_inv_nk[i]) : -2.0f;
+                if (act > 0 && sim_best >= tau) {
+                    m_ch = r_m;
+                    is_new = 0;
+                    float g_sim = 1.0f / (1.0f + __expf(-8.0f * (sim_best - (tau - 0.15f))));
+                    alpha = beta * g_sim;
+                } else if (act < bank_cap) {
+                    m_ch = act;
+                    act++;
+                    is_new = 1;
+                    alpha = beta;
+                } else {
+                    float new_u = 0.10f + 0.40f * beta;
+                    if (new_u >= r_u) {
+                        m_ch = r_e;
+                        is_new = 1;
+                        alpha = beta;
+                    } else {
+                        m_ch = -1;
+                        is_new = 0;
+                    }
+                }
+                s_act = act;
+            }
+            m_ch   = __shfl_sync(0xffffffff, m_ch, 0);
+            is_new = __shfl_sync(0xffffffff, is_new, 0);
+            alpha  = __shfl_sync(0xffffffff, alpha, 0);
+
+            if (m_ch < 0) {
+                if (lane == 0) my_asg[t] = -1000000;
+            } else {
+                size_t slot0 = (size_t)m_ch * 64 + lane;
+                size_t slot1 = slot0 + 32;
+                size_t old0 = (size_t)t * 64 + lane;
+                size_t old1 = old0 + 32;
+                float old_k0 = my_bk[slot0];
+                float old_k1 = my_bk[slot1];
+                float old_v0 = my_bv[slot0];
+                float old_v1 = my_bv[slot1];
+                my_kold[old0] = __float2bfloat16(old_k0);
+                my_kold[old1] = __float2bfloat16(old_k1);
+                my_vold[old0] = __float2bfloat16(old_v0);
+                my_vold[old1] = __float2bfloat16(old_v1);
+
+                float vt0 = v_in[base_kv + lane];
+                float vt1 = v_in[base_kv + lane + 32];
+                float new_k0, new_k1, new_v0, new_v1;
+                if (is_new) {
+                    new_k0 = kt0;
+                    new_k1 = kt1;
+                    new_v0 = (2.0f * beta) * vt0;
+                    new_v1 = (2.0f * beta) * vt1;
+                } else {
+                    float oma = 1.0f - alpha;
+                    new_k0 = oma * old_k0 + alpha * kt0;
+                    new_k1 = oma * old_k1 + alpha * kt1;
+                    new_v0 = oma * old_v0 + alpha * vt0;
+                    new_v1 = oma * old_v1 + alpha * vt1;
+                }
+                my_bk[slot0] = new_k0;
+                my_bk[slot1] = new_k1;
+                my_bv[slot0] = new_v0;
+                my_bv[slot1] = new_v1;
+                __nv_bfloat16 nk0_16 = __float2bfloat16(new_k0);
+                __nv_bfloat16 nk1_16 = __float2bfloat16(new_k1);
+                s_bk[m_ch * 64 + lane] = nk0_16;
+                s_bk[m_ch * 64 + lane + 32] = nk1_16;
+                my_bk16[slot0] = nk0_16;
+                my_bk16[slot1] = nk1_16;
+                my_bv16[slot0] = __float2bfloat16(new_v0);
+                my_bv16[slot1] = __float2bfloat16(new_v1);
+
+                float nn2 = new_k0 * new_k0 + new_k1 * new_k1;
+                for (int off = 16; off > 0; off >>= 1) nn2 += __shfl_down_sync(0xffffffff, nn2, off);
+                if (lane == 0) {
+                    s_bn[m_ch] = rsqrtf(nn2 + 1e-12f);
+                    float old_mass = s_mass[m_ch];
+                    my_mold[t] = old_mass;
+                    s_bp[m_ch] = (unsigned short)t;
+                    if (is_new) {
+                        s_mass[m_ch] = beta;
+                        my_asg[t] = -(m_ch + 1);
+                        s_util[m_ch] = 0.10f + 0.40f * beta;
+                    } else {
+                        s_mass[m_ch] = (1.0f - alpha) * old_mass + alpha * beta;
+                        my_asg[t] = m_ch;
+                        s_util[m_ch] += 0.10f * alpha;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        act = s_act;
+    }
+
+    // 5. Flush metadata & snapshot hist[c + 1] (my_bk is already updated in GMEM)
+    if (tid == 0) {
+        cur_act[bh] = act;
+        hist_act_out[(size_t)bh * n_chunks + (c + 1)] = act;
+    }
+    size_t dst_base = ((size_t)bh * n_chunks + (c + 1)) * bank_cap;
+    for (int m = tid; m < bank_cap; m += 256) {
+        float sm = s_mass[m];
+        unsigned short bpv = s_bp[m];
+        my_mass[m] = sm;
+        my_util[m] = s_util[m];
+        my_bp[m] = bpv;
+        hist_mass_out[dst_base + m] = sm;
+        hist_bp_out[dst_base + m] = bpv;
+    }
+}
+
 __global__ void k_mes_bwd_p_ds(
     const __nv_bfloat16* __restrict__ s_buf,
     const __nv_bfloat16* __restrict__ dp_buf,
@@ -9907,6 +10237,12 @@ void galois_cuda_mes_kv_fwd_f32(
                     assign_out, (__nv_bfloat16*)k_old_out, (__nv_bfloat16*)v_old_out, mass_old_out,
                     hist_mass_out, hist_bp_out, hist_act_out,
                     batch, seq_len, n_heads, n_chunks, chunk_sz, c, bank_cap, tau);
+            } else if (head_dim == 64 && bank_cap <= 256 && chunk_sz <= 128) {
+                k_mes_update_chunk_smem64<<<bh, 256>>>(
+                    k, v, beta_logit, bk, bv, bk16, bv16, bmass, butil, udelta, bpos, cur_act,
+                    assign_out, (__nv_bfloat16*)k_old_out, (__nv_bfloat16*)v_old_out, mass_old_out,
+                    hist_mass_out, hist_bp_out, hist_act_out,
+                    batch, seq_len, n_heads, n_chunks, chunk_sz, c, bank_cap, tau);
             } else {
                 k_mes_update_chunk<<<bh, 256>>>(
                     k, v, beta_logit, bk, bv, bk16, bv16, bmass, butil, udelta, bpos, cur_act,
@@ -10246,6 +10582,12 @@ void galois_cuda_mes_kv_fwd_shared_f32(
         if (c < n_chunks - 1) {
             if (head_dim == 32 && bank_cap <= 256 && chunk_sz <= 64) {
                 k_mes_update_chunk_smem<<<bh, 256>>>(
+                    k, v, beta_logit, bk, bv, bk16, bv16, bmass, butil, udelta, bpos, cur_act,
+                    assign_out, (__nv_bfloat16*)k_old_out, (__nv_bfloat16*)v_old_out, mass_old_out,
+                    hist_mass_out, hist_bp_out, hist_act_out,
+                    batch, seq_len, n_heads, n_chunks, chunk_sz, c, bank_cap, tau);
+            } else if (head_dim == 64 && bank_cap <= 256 && chunk_sz <= 128) {
+                k_mes_update_chunk_smem64<<<bh, 256>>>(
                     k, v, beta_logit, bk, bv, bk16, bv16, bmass, butil, udelta, bpos, cur_act,
                     assign_out, (__nv_bfloat16*)k_old_out, (__nv_bfloat16*)v_old_out, mass_old_out,
                     hist_mass_out, hist_bp_out, hist_act_out,
