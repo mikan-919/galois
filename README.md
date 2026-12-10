@@ -1,8 +1,10 @@
 # galois-rs — MES-KV: Constant-Memory Explicit Softmax KV with Query-Aligned Key-Shift
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
+
 Zero-dependency Rust + custom CUDA C++ training & inference engine featuring **MES-KV (Memory-Eviction Slot KV)**, **Gated DeltaNet (BF16 Tensor-Core WY)**, **Sliding-Window Attention (SWA)**, and **Full Causal Attention** baselines.
 
-> **Technical Paper:** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex)) · **License:** MIT OR Apache-2.0
+> **Technical Paper:** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605)) · **License:** MIT OR Apache-2.0
 
 All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`) and synthetic associative recall benchmarks.
 
@@ -122,3 +124,18 @@ cargo build --release --features cuda
 ## Related Work Note
 
 Closest to MES-KV is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv.org/abs/2605.09877)), which also pairs sliding-window attention with cosine-similarity KV slot merging. MES-KV differs via online $\tau$-thresholded merge/insert with utility-based dynamic eviction (no fixed attention sinks), EMA slot updates with exact $O(1)$-state snapshot-rewind backpropagation, zero-parameter Shared Query-Aligned Key-Shift with `3:1` sparse hybridization, and zero-shot test-time `C` scaling from fixed-`C` training.
+
+---
+
+## Citation
+
+```bibtex
+@misc{mikan919_2026_meskv,
+  author       = {mikan-919},
+  title        = {MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks},
+  year         = {2026},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25060605},
+  url          = {https://doi.org/10.5281/zenodo.25060605}
+}
+```
