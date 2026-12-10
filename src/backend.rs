@@ -2883,17 +2883,17 @@ pub fn mes_kv_fwd(
 ) -> (MesKvTape, Buf, Buf) {
     let bh = batch * n_heads;
     let n_chunks = (seq_len + chunk_sz - 1) / chunk_sz;
-    let assign = Buf::zeros(bh * seq_len);
-    let k_old = Buf::zeros((bh * seq_len * head_dim + 1) / 2);
-    let v_old = Buf::zeros((bh * seq_len * head_dim + 1) / 2);
-    let mass_old = Buf::zeros(bh * seq_len);
-    let hist_mass = Buf::zeros(bh * n_chunks * bank_cap);
-    let hist_bp = Buf::zeros((bh * n_chunks * bank_cap + 1) / 2);
-    let hist_act = Buf::zeros(bh * n_chunks);
-    let final_bk = Buf::zeros(bh * bank_cap * head_dim);
-    let final_bv = Buf::zeros(bh * bank_cap * head_dim);
-    let mut out = Buf::zeros(batch * seq_len * n_heads * head_dim);
-    let mut lse = Buf::zeros(bh * seq_len);
+    let assign = Buf::uninit(bh * seq_len);
+    let k_old = Buf::uninit((bh * seq_len * head_dim + 1) / 2);
+    let v_old = Buf::uninit((bh * seq_len * head_dim + 1) / 2);
+    let mass_old = Buf::uninit(bh * seq_len);
+    let hist_mass = Buf::uninit(bh * n_chunks * bank_cap);
+    let hist_bp = Buf::uninit((bh * n_chunks * bank_cap + 1) / 2);
+    let hist_act = Buf::uninit(bh * n_chunks);
+    let final_bk = Buf::uninit(bh * bank_cap * head_dim);
+    let final_bv = Buf::uninit(bh * bank_cap * head_dim);
+    let mut out = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut lse = Buf::uninit(bh * seq_len);
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_mes_kv_fwd_f32(
@@ -2928,8 +2928,8 @@ pub fn mes_kv_bwd(
     dk_acc: &mut Buf, dv_acc: &mut Buf,
     batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
 ) -> (Buf, Buf) {
-    let mut dq = Buf::zeros(batch * seq_len * n_heads * head_dim);
-    let mut dbeta_logit = Buf::zeros(batch * seq_len * n_heads);
+    let mut dq = Buf::uninit(batch * seq_len * n_heads * head_dim);
+    let mut dbeta_logit = Buf::uninit(batch * seq_len * n_heads);
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_mes_kv_bwd_f32(
@@ -3001,7 +3001,7 @@ pub fn mes_key_shift_bwd(
     n_heads: usize,
     head_dim: usize,
 ) -> Buf {
-    let mut dshift_logit = Buf::zeros(batch * seq_len * n_heads);
+    let mut dshift_logit = Buf::uninit(batch * seq_len * n_heads);
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_mes_key_shift_bwd_f32(

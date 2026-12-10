@@ -604,6 +604,9 @@ struct GridTape {
     gglb: Option<Buf>,
     mes_beta_logit: Option<Buf>,
     mes_shift_logit: Option<Buf>,
+    mes_q_nope: Option<Buf>,
+    mes_k_nope: Option<Buf>,
+    mes_k_mes: Option<Buf>,
     mes_tape: Option<backend::MesKvTape>,
     attn_out: Buf,
     x1: Buf,
@@ -922,54 +925,58 @@ impl FfnGridTrainer {
                 &q_rot, &k_mes, &v_eff, &beta_logit,
                 batch, seq_len, b.n_heads, b.head_dim, unb_chunk_sz, 256, 0.70,
             );
-            Some((beta_logit, shift_logit, mtape, o_mes, lse_mes))
+            let mut qn_save = Buf::uninit(q_rot.len());
+            qn_save.copy_range_from(0, &q_rot, 0, q_rot.len());
+            let mut kn_save = Buf::uninit(k_rot.len());
+            kn_save.copy_range_from(0, &k_rot, 0, k_rot.len());
+            Some((beta_logit, shift_logit, qn_save, kn_save, k_mes, mtape, o_mes, lse_mes))
         } else {
             None
         };
         backend::rope_inplace_batched(&mut q_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
         backend::rope_inplace_batched(&mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
 
-        let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_tape, attn_out) = match b.attn_kind {
+        let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, attn_out) = match b.attn_kind {
             AttnKind::FullCausal => {
                 let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, None);
                 let mut ao = Buf::uninit(o.len());
                 ao.copy_range_from(0, &o, 0, o.len());
-                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
+                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
             }
             AttnKind::GatedDsca | AttnKind::LiftingDsca | AttnKind::KvMergeDsca | AttnKind::KvMergeUnb | AttnKind::MesKv => {
                 let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, Some(b.swa_window));
                 if b.swa_only {
                     let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
                     let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
-                    (o_swa, lse_swa, None, None, None, None, None, None, None, None, Some(gloc), None, None, None, None, g_swa)
+                    (o_swa, lse_swa, None, None, None, None, None, None, None, None, Some(gloc), None, None, None, None, None, None, None, g_swa)
                 } else {
-                    let (kb, vb, kv_bs, kv_bp, kv_as, pi, o_lm, lse_lm, m_blog, m_slog, m_tape) = if let Some((blog, slog, mtape, o, lse)) = mes_kv_pre {
-                        (None, None, None, None, None, None, o, lse, Some(blog), Some(slog), Some(mtape))
+                    let (kb, vb, kv_bs, kv_bp, kv_as, pi, o_lm, lse_lm, m_blog, m_slog, m_qn, m_kn, m_km, m_tape) = if let Some((blog, slog, qns, kns, kmes, mtape, o, lse)) = mes_kv_pre {
+                        (None, None, None, None, None, None, o, lse, Some(blog), Some(slog), Some(qns), Some(kns), Some(kmes), Some(mtape))
                     } else if let Some((asg, hact, hbp, o, lse)) = kvmerge_unb_pre {
-                        (Some(hact), Some(hbp), None, None, Some(asg), None, o, lse, None, None, None)
+                        (Some(hact), Some(hbp), None, None, Some(asg), None, o, lse, None, None, None, None, None, None)
                     } else if b.attn_kind == AttnKind::KvMergeDsca {
                         let qn = q_nope_opt.as_ref().unwrap();
                         let kn = k_nope_opt.as_ref().unwrap();
                         let (bk, bv, bs, bp, asg, o, lse) = backend::kvmerge_attn_fwd(
                             qn, kn, &v_eff, batch, seq_len, b.n_heads, b.head_dim, 64, 0.50,
                         );
-                        (Some(bk), Some(bv), Some(bs), Some(bp), Some(asg), None, o, lse, None, None, None)
+                        (Some(bk), Some(bv), Some(bs), Some(bp), Some(asg), None, o, lse, None, None, None, None, None, None)
                     } else if b.attn_kind == AttnKind::LiftingDsca {
                         let (kb, vb, pi, o, lse) = backend::lifting_landmark_attn_fwd(
                             &q_rot, &k_rot, &v_eff, &b.lift_w, &b.lift_pos, &b.lift_gamma,
                             batch, seq_len, b.n_heads, b.head_dim, b.blk_sz,
                         );
-                        (Some(kb), Some(vb), None, None, None, Some(pi), o, lse, None, None, None)
+                        (Some(kb), Some(vb), None, None, None, Some(pi), o, lse, None, None, None, None, None, None)
                     } else {
                         let (kb, vb, o, lse) = backend::landmark_attn_fwd(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, b.blk_sz);
-                        (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None)
+                        (Some(kb), Some(vb), None, None, None, None, o, lse, None, None, None, None, None, None)
                     };
                     let gloc = backend::linear(&h1, &b.gate_loc_w, rows, d, b.n_heads);
                     let gglb = backend::linear(&h1, &b.gate_glb_w, rows, d, b.n_heads);
                     let g_swa = backend::head_gate_fwd(&o_swa, &gloc, rows, b.n_heads, b.head_dim);
                     let g_lm = backend::head_gate_fwd(&o_lm, &gglb, rows, b.n_heads, b.head_dim);
                     let attn_out = backend::axpy(&g_swa, &g_lm, 1.0);
-                    (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_tape, attn_out)
+                    (o_swa, lse_swa, kb, vb, kv_bs, kv_bp, kv_as, pi, Some(o_lm), Some(lse_lm), Some(gloc), Some(gglb), m_blog, m_slog, m_qn, m_kn, m_km, m_tape, attn_out)
                 }
             }
         };
@@ -1148,7 +1155,7 @@ impl FfnGridTrainer {
             batch, seq_len, x: xc, h1, q_raw, k_raw, v_raw, v_eff, q_rot, k_rot,
             q_nope: q_nope_opt.as_ref().map(backend::pack_bf16),
             k_nope: None,
-            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_tape, attn_out, x1, h2,
+            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, attn_out, x1, h2,
             dense_u, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
         };
         (x2, tape, v_raw_ret)
@@ -1337,24 +1344,20 @@ impl FfnGridTrainer {
                 let dq_lm = if b.attn_kind == AttnKind::MesKv {
                     backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                     backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                    let mut qn = Buf::uninit(tape.q_rot.len());
-                    qn.copy_range_from(0, &tape.q_rot, 0, tape.q_rot.len());
-                    let mut kn = Buf::uninit(tape.k_rot.len());
-                    kn.copy_range_from(0, &tape.k_rot, 0, tape.k_rot.len());
-                    backend::rope_backward_inplace_batched(&mut qn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                    backend::rope_backward_inplace_batched(&mut kn, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    let qn = tape.mes_q_nope.as_ref().unwrap();
+                    let kn = tape.mes_k_nope.as_ref().unwrap();
+                    let k_mes = tape.mes_k_mes.as_ref().unwrap();
                     let s_logit = tape.mes_shift_logit.as_ref().unwrap();
-                    let k_mes = backend::mes_key_shift_fwd(&kn, &qn, s_logit, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                     let mut dk_mes = Buf::zeros(kn.len());
                     let (mut dq_mes, dbeta_logit) = backend::mes_kv_bwd(
-                        &qn, &k_mes, &tape.v_eff,
+                        qn, k_mes, &tape.v_eff,
                         tape.mes_beta_logit.as_ref().unwrap(),
                         tape.mes_tape.as_ref().unwrap(),
                         o_lm, &do_lm, lse_lm, &mut dk_mes, &mut dv_swa,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                     );
                     let dshift_logit = backend::mes_key_shift_bwd(
-                        &kn, &qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
+                        kn, qn, s_logit, &dk_mes, &mut dk_swa, &mut dq_mes,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                     );
                     let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
