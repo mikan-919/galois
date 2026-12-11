@@ -384,3 +384,40 @@ pub fn mhc_post_bwd_bf16(x_bf16: &Buf, y: &Buf, dx_new_bf16: &Buf, h_and_hp: &[f
     (dx_bf16, dy)
 }
 
+/// GPU-fused strictly causal byte surprisal: s_t = clamp(-log P(x_t | h_{t-1}), 0, 8).
+/// Returns a host Vec<f32> of length batch * seq_len (256x less D2H than copying aux_logits).
+pub fn byte_surprisal_causal(aux_logits: &Buf, tokens: &[usize], batch: usize, seq_len: usize) -> Vec<f32> {
+    let rows = batch * seq_len;
+    #[cfg(feature = "cuda")]
+    {
+        let mut out = Buf::uninit(rows);
+        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        unsafe {
+            ffi::galois_cuda_byte_surprisal_f32(
+                aux_logits.as_ptr(), tok_i32.as_ptr(), out.as_mut_ptr(),
+                batch as i32, seq_len as i32,
+            );
+        }
+        out.to_vec()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let mut out = vec![0.0f32; rows];
+        for bi in 0..batch {
+            let base = bi * seq_len;
+            for t in 1..seq_len {
+                let row = base + t;
+                let off = (row - 1) * 256;
+                let logits = &aux_logits.data[off..off + 256];
+                let mut mx = f32::NEG_INFINITY;
+                for &v in logits { if v > mx { mx = v; } }
+                let mut sum_e = 0.0f32;
+                for &v in logits { sum_e += (v - mx).exp(); }
+                let tgt = tokens[row] & 0xFF;
+                out[row] = (-(logits[tgt] - mx - (sum_e + 1e-12).ln())).clamp(0.0, 8.0);
+            }
+        }
+        out
+    }
+}
+

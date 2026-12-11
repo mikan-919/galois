@@ -2017,5 +2017,73 @@ void galois_cuda_mhc_post_bwd_bf16(const void* X, const float* y, const void* dX
     k_mhc_post_bwd_bf16<<<nb, 256>>>((const __nv_bfloat16*)X, y, (const __nv_bfloat16*)dX_new, d_p, (__nv_bfloat16*)dX, dy, dH_and_dhp_dev, rows, dim);
 }
 
+// ============================================================================
+// GPU-Fused Causal Byte Surprisal: s_t = clamp(-log P(x_t | h_{t-1}), 0, 8)
+// 1 block of 256 threads per row -> 256x less D2H transfer than copying logits!
+// ============================================================================
+static int* g_surp_tok_buf = nullptr;
+static size_t g_surp_tok_cap = 0;
+
+__global__ void k_byte_surprisal_f32(
+    const float* __restrict__ aux_logits, // [batch * seq_len, 256]
+    const int* __restrict__ tokens,       // [batch * seq_len]
+    float* __restrict__ out_surp,         // [batch * seq_len]
+    int seq_len)
+{
+    int row = blockIdx.x;
+    int t = row % seq_len;
+    int tid = threadIdx.x; // 0..255
+    if (t == 0) {
+        if (tid == 0) out_surp[row] = 0.0f;
+        return;
+    }
+    const float* row_logits = aux_logits + (size_t)(row - 1) * 256;
+    float v = row_logits[tid];
+
+    // Warp max
+    float wmax = v;
+    for (int off = 16; off > 0; off >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffff, wmax, off));
+    __shared__ float s_buf[8];
+    int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) s_buf[warp] = wmax;
+    __syncthreads();
+    float bmax = (tid < 8) ? s_buf[tid] : -1e30f;
+    if (warp == 0) {
+        for (int off = 4; off > 0; off >>= 1) bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffff, bmax, off));
+        if (lane == 0) s_buf[0] = bmax;
+    }
+    __syncthreads();
+    float mx = s_buf[0];
+
+    // Warp sum of exp(v - mx)
+    float e = __expf(v - mx);
+    float wsum = e;
+    for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xffffffff, wsum, off);
+    if (lane == 0) s_buf[warp] = wsum;
+    __syncthreads();
+    float bsum = (tid < 8) ? s_buf[tid] : 0.0f;
+    if (warp == 0) {
+        for (int off = 4; off > 0; off >>= 1) bsum += __shfl_xor_sync(0xffffffff, bsum, off);
+        if (lane == 0) {
+            int tgt = tokens[row] & 255;
+            float nll = -(row_logits[tgt] - mx - __logf(bsum + 1e-12f));
+            out_surp[row] = fminf(fmaxf(nll, 0.0f), 8.0f);
+        }
+    }
+}
+
+void galois_cuda_byte_surprisal_f32(
+    const float* aux_logits, const int* tokens_host, float* out_surp, int batch, int seq_len)
+{
+    int rows = batch * seq_len;
+    if ((size_t)rows > g_surp_tok_cap) {
+        if (g_surp_tok_buf) cudaFree(g_surp_tok_buf);
+        g_surp_tok_cap = (size_t)rows * 2;
+        cudaMalloc(&g_surp_tok_buf, g_surp_tok_cap * sizeof(int));
+    }
+    cudaMemcpyAsync(g_surp_tok_buf, tokens_host, (size_t)rows * sizeof(int), cudaMemcpyHostToDevice, 0);
+    k_byte_surprisal_f32<<<rows, 256>>>(aux_logits, g_surp_tok_buf, out_surp, seq_len);
+}
+
 
 } // extern "C"

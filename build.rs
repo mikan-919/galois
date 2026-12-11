@@ -122,6 +122,8 @@ fn main() {
     }
 
     if any_rebuilt || !lib_path.exists() {
+        // Remove stale archive first so removed .cu translation units don't linger inside libgalois_cuda.a
+        let _ = std::fs::remove_file(&lib_path);
         let mut ar_cmd = Command::new("ar");
         ar_cmd.arg("rcs").arg(&lib_path);
         for obj in &obj_paths {

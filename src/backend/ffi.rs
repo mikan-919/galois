@@ -346,4 +346,8 @@
             dgloc_out: *mut f32, dgglb_out: *mut f32,
             batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
         );
+        pub fn galois_cuda_byte_surprisal_f32(
+            aux_logits: *const f32, tokens_host: *const i32, out_surp: *mut f32,
+            batch: i32, seq_len: i32,
+        );
     }

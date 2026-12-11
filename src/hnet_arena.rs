@@ -422,16 +422,16 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
                 rows.push(ArenaRow { name: "ByteHnet-v0 (DSCA)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
-            "hnet_v1" | "galois_hnet" => {
-                // Match GaloisHNet-v1 total params strictly to bpe_target_params (~42M)
-                // Sparse tables + Slim Local ~ 9.2M; each trunk layer ~ 3.15M
-                let v1_layers = ((bpe_target_params.saturating_sub(9_200_000)) / (12 * dim * dim)).max(4);
-                let mut cfg = make_cfg(256, dim, n_heads, v1_layers, 64);
+            "hnet_v1" | "hnet_v2" | "galois_hnet" => {
+                // Match GaloisHNet-v2 total params strictly to bpe_target_params (~42M)
+                // Sparse tables (~10.5M) + 4 Hybrid Local blocks (~3.0M) = ~13.5M; each trunk layer ~ 3.15M
+                let v2_layers = ((bpe_target_params.saturating_sub(13_500_000)) / (12 * dim * dim)).max(4);
+                let mut cfg = make_cfg(256, dim, n_heads, v2_layers, 64);
                 cfg.adaptive_head = 0;
                 let mut tr = GaloisHNetTrainer::new(cfg, 42);
                 let params = tr.num_params();
                 let mut rng = Rng::new(2026);
-                let mut pb = RichProgress::new("GaloisHNet-v1 (LIF+MES)", seconds as usize);
+                let mut pb = RichProgress::new("GaloisHNet-v2 (LIF+MES)", seconds as usize);
                 let t0 = Instant::now();
                 let mut steps = 0usize;
                 let mut mid_done = false;
@@ -473,9 +473,9 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let bpb_final = eval_galois_hnet_bpb(&mut tr, &val_wins);
                 let vram_mb = backend::vram_used_mb();
                 pb.finish();
-                println!("  [GaloisHNet-v1 (LIF+MES)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
+                println!("  [GaloisHNet-v2 (LIF+MES)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, vram_mb);
-                rows.push(ArenaRow { name: "GaloisHNet-v1 (LIF+MES)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+                rows.push(ArenaRow { name: "GaloisHNet-v2 (LIF+MES)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             other => eprintln!("Unknown model in --models: {}", other),
         }

@@ -1,27 +1,35 @@
-//! Galois-HNet v1: Online Surprisal-LIF Router + Slim Canon-4 Local + Two-Tier Engram + MES-KV Trunk
+//! Galois-HNet v2: GPU-Fused Surprisal-LIF Router + Flash-2 SWA(32)/Canon-4 Local
+//! + Context-Gated Two-Tier Engram + Hybrid MES-KV / Shared Key-Shift / V-Residual Trunk
 //!
-//! Upgrades over `byte_hnet.rs` (v0):
-//!   1. **Online Surprisal-LIF Router + PI Control (Internal-BLT)**:
-//!      Ultra-lightweight 256-way auxiliary Next-Byte head computes strictly-causal surprisal
-//!      s_t = -log P_aux(x_t | h_{t-1}), accumulated in a Leaky Integrate-and-Fire (LIF) budget
-//!      with PI-controlled threshold `tau_pi` (eliminates ratio-loss uniform collapse).
-//!   2. **Slim Attention-Free Local Encoder/Decoder (d_local = 192, Canon-4 + ReLU^2 + Byte-Engram)**:
-//!      Removes heavy SWA attention from byte-level layers, cutting Local FLOPs dramatically
-//!      while preserving exact 2/3/4/6-byte lexical lookup via 4-head Byte-Engram v2.
-//!   3. **Two-Tier Chunk-Span Engram**:
-//!      Hashes each completed variable-length byte span (up to 16 bytes) into a 2-head low-rank
-//!      table gated into the Main Trunk input (small linear gate init 0.05 so it opens smoothly).
-//!   4. **Hybrid-MES-KV + Shared Query-Aligned Key-Shift Trunk**:
-//!      Replaces legacy Gated-DSCA with flagship SWA(64) + MES-KV (1/4 stride, bank_cap=256, tau=0.70)
-//!      + Shared Query-Aligned Key-Shift + ReLU^2 FFN with NorMuon optimization.
+//! v2 Upgrades over v1:
+//!   1. **GPU-Fused Causal Byte Surprisal + Uncapped PI Control**:
+//!      Computes s_t = clamp(-log P_aux(x_t | h_{t-1}), 0, 8) on GPU via `byte_surprisal_causal`
+//!      (256x less D2H transfer: 16KB vs 4MB) and tracks `uncapped_fires` across the full sequence
+//!      so PI threshold `tau_pi` never saturates `m_max` or starves the sequence tail.
+//!   2. **Hybrid Local Encoder/Decoder (`d_local = 256, H = 4, hd = 64`)**:
+//!      Fuses FlashAttention-2 Tensor-Core SWA(32) + parallel Canon-4 depthwise conv + 2d ReLU^2 FFN
+//!      + Context-Gated 4-head Byte-Engram (`ctx_gate_add_fwd` + fused `engram4_gather`/`scatter_add`),
+//!      restoring rich 32-byte within-chunk modeling while keeping VRAM low.
+//!   3. **Context-Gated Two-Tier Chunk-Span Engram**:
+//!      Hashes each completed variable-length byte span (up to 16 bytes) into a 2-head low-rank table
+//!      context-gated (`ctx_gate_add_fwd`) into the Main Trunk input to suppress hash collisions.
+//!   4. **Hybrid MES-KV + Shared Key-Shift + V-Residual Trunk**:
+//!      SWA(64) + 1/4-stride MES-KV (bank_cap=256, tau=0.70) + Shared Query-Aligned Key-Shift
+//!      + V-Residual skip from Trunk Layer 0 + 4d ReLU^2 FFN with NorMuon optimization.
 
 use crate::backend::{self, Buf, MesKvTape};
 use crate::model::{ModelConfig, Rng};
 
 const CHUNK_RATIO: usize = 4;
-const MAX_CHUNK_BYTES: usize = 12;
+const MAX_CHUNK_BYTES: usize = 16;
 const AUX_LOSS_WEIGHT: f32 = 0.12;
 const LIF_KAPPA: f32 = 1.5;
+
+fn clone_buf(src: &Buf) -> Buf {
+    let mut dst = Buf::uninit(src.len());
+    dst.copy_range_from(0, src, 0, src.len());
+    dst
+}
 
 struct Opt2D { m: Buf, v: Buf, rows: usize, cols: usize, use_normuon: bool }
 impl Opt2D {
@@ -46,35 +54,34 @@ impl Opt1D {
 }
 
 /// 4-Head Multi-Byte Hash Memory (strictly causal): 2-byte, 3-byte, 4-byte, 6-byte.
-fn hash_byte_engram(tokens: &[usize], batch: usize, seq_len: usize, n_slots: usize) -> Vec<Vec<i32>> {
+/// Returns flat `[4 * rows]` array matching `backend::engram4_gather` layout (`h * rows + r`).
+fn hash_byte_engram_flat(tokens: &[usize], batch: usize, seq_len: usize, n_slots: usize) -> Vec<i32> {
     let rows = batch * seq_len;
     let mask = (n_slots - 1) as u64;
-    let mut h2 = Vec::with_capacity(rows);
-    let mut h3 = Vec::with_capacity(rows);
-    let mut h4 = Vec::with_capacity(rows);
-    let mut h6 = Vec::with_capacity(rows);
+    let mut idx4 = vec![0i32; 4 * rows];
     for b in 0..batch {
         let base = b * seq_len;
         for t in 0..seq_len {
-            let b0 = tokens[base + t] as u64;
-            let b1 = if t >= 1 { tokens[base + t - 1] as u64 } else { 256 };
-            let b2 = if t >= 2 { tokens[base + t - 2] as u64 } else { 257 };
-            let b3 = if t >= 3 { tokens[base + t - 3] as u64 } else { 258 };
-            let b4 = if t >= 4 { tokens[base + t - 4] as u64 } else { 259 };
-            let b5 = if t >= 5 { tokens[base + t - 5] as u64 } else { 260 };
+            let r = base + t;
+            let b0 = tokens[r] as u64;
+            let b1 = if t >= 1 { tokens[r - 1] as u64 } else { 256 };
+            let b2 = if t >= 2 { tokens[r - 2] as u64 } else { 257 };
+            let b3 = if t >= 3 { tokens[r - 3] as u64 } else { 258 };
+            let b4 = if t >= 4 { tokens[r - 4] as u64 } else { 259 };
+            let b5 = if t >= 5 { tokens[r - 5] as u64 } else { 260 };
 
             let v2 = ((b1 & 0xFF) << 8) | (b0 & 0xFF);
             let v3 = (b2.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b1.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ b0.wrapping_mul(0x94D0_49BB_1331_11EB)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
             let v4 = ((b3 << 24) | (b2 << 16) | (b1 << 8) | b0).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             let v6 = (((b5 << 40) | (b4 << 32) | (b3 << 24) | (b2 << 16) | (b1 << 8) | b0).wrapping_mul(0x94D0_49BB_1331_11EB) ^ 0xA076_1D64_78BD_642F).wrapping_mul(0xE703_7ED1_A0B4_28DB);
 
-            h2.push((v2 & mask) as i32);
-            h3.push(((v3 >> 16) & mask) as i32);
-            h4.push(((v4 >> 16) & mask) as i32);
-            h6.push(((v6 >> 16) & mask) as i32);
+            idx4[r] = (v2 & mask) as i32;
+            idx4[rows + r] = ((v3 >> 16) & mask) as i32;
+            idx4[2 * rows + r] = ((v4 >> 16) & mask) as i32;
+            idx4[3 * rows + r] = ((v6 >> 16) & mask) as i32;
         }
     }
-    vec![h2, h3, h4, h6]
+    idx4
 }
 
 fn hash_span_2head(bytes: &[usize], n_slots: usize) -> (i32, i32) {
@@ -92,34 +99,21 @@ fn hash_span_2head(bytes: &[usize], n_slots: usize) -> (i32, i32) {
     (((h1 >> 16) & mask) as i32, ((h2 >> 16) & mask) as i32)
 }
 
-fn gather_engram4(tables: &[Buf], ids: &[Vec<i32>], rows: usize, hd: usize) -> Buf {
-    let e0 = backend::gather_rows(&tables[0], &ids[0], hd);
-    let e1 = backend::gather_rows(&tables[1], &ids[1], hd);
-    let e2 = backend::gather_rows(&tables[2], &ids[2], hd);
-    let e3 = backend::gather_rows(&tables[3], &ids[3], hd);
-    let a = backend::concat_halves(&e0, &e1, rows, hd);
-    let b = backend::concat_halves(&e2, &e3, rows, hd);
-    backend::concat_halves(&a, &b, rows, 2 * hd)
-}
-
-fn scatter_engram4(gtables: &mut [Buf], ids: &[Vec<i32>], de_raw: &Buf, rows: usize, hd: usize) {
-    let (da, db) = backend::split_halves(de_raw, rows, 2 * hd);
-    let (d0, d1) = backend::split_halves(&da, rows, hd);
-    let (d2, d3) = backend::split_halves(&db, rows, hd);
-    backend::scatter_add_rows(&d0, &ids[0], &mut gtables[0], hd);
-    backend::scatter_add_rows(&d1, &ids[1], &mut gtables[1], hd);
-    backend::scatter_add_rows(&d2, &ids[2], &mut gtables[2], hd);
-    backend::scatter_add_rows(&d3, &ids[3], &mut gtables[3], hd);
-}
-
 // =============================================================================
-// 1. Slim Attention-Free Local Block (Canon-4 + 2d ReLU^2 FFN + Byte-Engram v2)
+// 1. Hybrid Local Block (Flash-2 SWA(32) + Canon-4 + 2d ReLU^2 + Ctx-Gated Byte-Engram)
 // =============================================================================
 
-struct SlimLocalBlock {
+struct LocalBlock {
     dim: usize,
+    n_heads: usize,
+    head_dim: usize,
+    swa_window: usize,
     eg_in: usize,
     norm1: Buf,
+    qkv_w: Buf,       // [3*dim, dim]
+    q_norm: Buf,      // [head_dim]
+    k_norm: Buf,      // [head_dim]
+    out_proj_w: Buf,  // [dim, dim]
     canon_w: Buf,     // [4, dim]
     norm2: Buf,
     w1: Buf,          // [2*dim, dim]
@@ -128,63 +122,85 @@ struct SlimLocalBlock {
     engram_gate: Buf, // [dim]
 }
 
-impl SlimLocalBlock {
-    fn new(dim: usize, eg_in: usize, rng: &mut Rng) -> Self {
+impl LocalBlock {
+    fn new(dim: usize, n_heads: usize, swa_window: usize, eg_in: usize, rng: &mut Rng) -> Self {
+        let hd = dim / n_heads;
         let mut canon_init = vec![0.0f32; 4 * dim];
         for d in 0..dim {
-            canon_init[d] = 1.0; // identity tap at lag 0
-            canon_init[dim + d] = 0.25;
+            canon_init[d] = 0.25;
+            canon_init[dim + d] = 0.10;
         }
-        let s_ffn = (2.0 / (dim as f32)).sqrt() * 0.5;
+        let s = (2.0 / dim as f32).sqrt() * 0.5;
         Self {
-            dim,
-            eg_in,
+            dim, n_heads, head_dim: hd, swa_window, eg_in,
             norm1: Buf::from_slice(&vec![1.0; dim]),
+            qkv_w: rng.normal_buf(3 * dim * dim, s),
+            q_norm: Buf::from_slice(&vec![1.0; hd]),
+            k_norm: Buf::from_slice(&vec![1.0; hd]),
+            out_proj_w: rng.normal_buf(dim * dim, s * 0.5),
             canon_w: Buf::from_slice(&canon_init),
             norm2: Buf::from_slice(&vec![1.0; dim]),
-            w1: rng.normal_buf(2 * dim * dim, s_ffn),
-            w2: rng.normal_buf(dim * 2 * dim, s_ffn * 0.5),
+            w1: rng.normal_buf(2 * dim * dim, s),
+            w2: rng.normal_buf(dim * 2 * dim, s * 0.5),
             engram_proj: rng.normal_buf(dim * eg_in, (1.0 / eg_in as f32).sqrt() * 0.5),
-            engram_gate: Buf::from_slice(&vec![0.1; dim]),
+            engram_gate: Buf::from_slice(&vec![0.25; dim]),
         }
     }
     fn num_params(&self) -> usize {
-        self.norm1.len() + self.canon_w.len() + self.norm2.len()
+        self.norm1.len() + self.qkv_w.len() + self.q_norm.len() + self.k_norm.len()
+            + self.out_proj_w.len() + self.canon_w.len() + self.norm2.len()
             + self.w1.len() + self.w2.len() + self.engram_proj.len() + self.engram_gate.len()
     }
 }
 
-struct SlimLocalGrads {
-    norm1: Buf, canon_w: Buf, norm2: Buf, w1: Buf, w2: Buf, engram_proj: Buf, engram_gate: Buf,
+struct LocalGrads {
+    norm1: Buf, qkv_w: Buf, q_norm: Buf, k_norm: Buf, out_proj_w: Buf, canon_w: Buf,
+    norm2: Buf, w1: Buf, w2: Buf, engram_proj: Buf, engram_gate: Buf,
 }
-impl SlimLocalGrads {
-    fn zeros_like(b: &SlimLocalBlock) -> Self {
+impl LocalGrads {
+    fn new(b: &LocalBlock) -> Self {
         Self {
-            norm1: Buf::zeros(b.norm1.len()), canon_w: Buf::zeros(b.canon_w.len()),
+            norm1: Buf::zeros(b.norm1.len()), qkv_w: Buf::zeros(b.qkv_w.len()),
+            q_norm: Buf::zeros(b.q_norm.len()), k_norm: Buf::zeros(b.k_norm.len()),
+            out_proj_w: Buf::zeros(b.out_proj_w.len()), canon_w: Buf::zeros(b.canon_w.len()),
             norm2: Buf::zeros(b.norm2.len()), w1: Buf::zeros(b.w1.len()), w2: Buf::zeros(b.w2.len()),
             engram_proj: Buf::zeros(b.engram_proj.len()), engram_gate: Buf::zeros(b.engram_gate.len()),
         }
     }
     fn zero_fill(&mut self) {
-        self.norm1.zero_fill(); self.canon_w.zero_fill(); self.norm2.zero_fill();
+        self.norm1.zero_fill(); self.qkv_w.zero_fill(); self.q_norm.zero_fill(); self.k_norm.zero_fill();
+        self.out_proj_w.zero_fill(); self.canon_w.zero_fill(); self.norm2.zero_fill();
         self.w1.zero_fill(); self.w2.zero_fill(); self.engram_proj.zero_fill(); self.engram_gate.zero_fill();
     }
 }
 
-struct SlimLocalOpt {
-    norm1: Opt1D, canon_w: Opt1D, norm2: Opt1D, w1: Opt2D, w2: Opt2D, engram_proj: Opt2D, engram_gate: Opt1D,
+struct LocalOpt {
+    norm1: Opt1D, qkv_w: Opt2D, q_norm: Opt1D, k_norm: Opt1D, out_proj_w: Opt2D, canon_w: Opt1D,
+    norm2: Opt1D, w1: Opt2D, w2: Opt2D, engram_proj: Opt2D, engram_gate: Opt1D,
 }
-impl SlimLocalOpt {
-    fn new(b: &SlimLocalBlock, use_nm: bool) -> Self {
+impl LocalOpt {
+    fn new(b: &LocalBlock, use_nm: bool) -> Self {
         let d = b.dim;
         Self {
-            norm1: Opt1D::new(d), canon_w: Opt1D::new(4 * d), norm2: Opt1D::new(d),
-            w1: Opt2D::new(2 * d, d, use_nm), w2: Opt2D::new(d, 2 * d, use_nm),
-            engram_proj: Opt2D::new(d, b.eg_in, use_nm), engram_gate: Opt1D::new(d),
+            norm1: Opt1D::new(d),
+            qkv_w: Opt2D::new(3 * d, d, use_nm),
+            q_norm: Opt1D::new(b.head_dim),
+            k_norm: Opt1D::new(b.head_dim),
+            out_proj_w: Opt2D::new(d, d, use_nm),
+            canon_w: Opt1D::new(4 * d),
+            norm2: Opt1D::new(d),
+            w1: Opt2D::new(2 * d, d, use_nm),
+            w2: Opt2D::new(d, 2 * d, use_nm),
+            engram_proj: Opt2D::new(d, b.eg_in, use_nm),
+            engram_gate: Opt1D::new(d),
         }
     }
-    fn step(&mut self, b: &mut SlimLocalBlock, g: &SlimLocalGrads, lr: f32, wd: f32, s: usize, eff: f32) {
+    fn step(&mut self, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32, s: usize, eff: f32) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
+        self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
+        self.q_norm.step(&mut b.q_norm, &g.q_norm, lr, 0.0, s, eff);
+        self.k_norm.step(&mut b.k_norm, &g.k_norm, lr, 0.0, s, eff);
+        self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff);
         self.canon_w.step(&mut b.canon_w, &g.canon_w, lr, 0.0, s, eff);
         self.norm2.step(&mut b.norm2, &g.norm2, lr, 0.0, s, eff);
         self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff);
@@ -194,12 +210,15 @@ impl SlimLocalOpt {
     }
 }
 
-struct SlimLocalTape {
-    x_in: Buf, h1: Buf, x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Buf, e_proj: Buf, batch: usize, seq_len: usize,
+struct LocalTape {
+    x_in: Buf, h1: Buf,
+    q_raw: Buf, k_raw: Buf, v: Buf, q_rope: Buf, k_rope: Buf, o_swa: Buf, lse_swa: Buf,
+    x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Buf, e_proj: Buf,
+    batch: usize, seq_len: usize,
 }
 
 // =============================================================================
-// 2. Main Trunk Block (Hybrid MES-KV + SWA(64) + Shared Key-Shift + 4d ReLU^2 FFN)
+// 2. Main Trunk Block (Hybrid MES-KV + SWA(64) + Shared Key-Shift + V-Res + 4d ReLU^2)
 // =============================================================================
 
 struct MesTrunkBlock {
@@ -214,10 +233,11 @@ struct MesTrunkBlock {
     qkv_w: Buf,     // [3*d, d]
     q_norm: Buf,    // [hd]
     k_norm: Buf,    // [hd]
-    ks_w: Buf,      // [H, d]  Shared Query-Aligned Key-Shift
-    beta_w: Buf,    // [H, d]  MES-KV write importance (if use_mes)
+    v_res_alpha: Buf, // [d] V-residual skip from Trunk layer 0
+    ks_w: Buf,      // [H, d] Shared Query-Aligned Key-Shift
+    beta_w: Buf,    // [H, d] MES-KV write gate (used when use_mes)
     gate_w: Buf,    // [2*H, d] SWA + MES-KV head gates (or [H, d] if SWA-only)
-    out_proj_w: Buf,
+    out_proj_w: Buf,// [d, d]
     norm2: Buf,
     w1: Buf,        // [4*d, d]
     w2: Buf,        // [d, 4*d]
@@ -234,6 +254,7 @@ impl MesTrunkBlock {
             qkv_w: rng.normal_buf(3 * dim * dim, s),
             q_norm: Buf::from_slice(&vec![1.0; hd]),
             k_norm: Buf::from_slice(&vec![1.0; hd]),
+            v_res_alpha: Buf::zeros(dim),
             ks_w: rng.normal_buf(n_heads * dim, 0.02),
             beta_w: rng.normal_buf(if use_mes { n_heads * dim } else { 1 }, 0.02),
             gate_w: rng.normal_buf(gate_rows * dim, 0.02),
@@ -245,21 +266,22 @@ impl MesTrunkBlock {
     }
     fn num_params(&self) -> usize {
         self.norm1.len() + self.qkv_w.len() + self.q_norm.len() + self.k_norm.len()
-            + self.ks_w.len() + (if self.use_mes { self.beta_w.len() } else { 0 })
+            + self.v_res_alpha.len() + self.ks_w.len() + (if self.use_mes { self.beta_w.len() } else { 0 })
             + self.gate_w.len() + self.out_proj_w.len()
             + self.norm2.len() + self.w1.len() + self.w2.len()
     }
 }
 
 struct MesTrunkGrads {
-    norm1: Buf, qkv_w: Buf, q_norm: Buf, k_norm: Buf, ks_w: Buf, beta_w: Buf, gate_w: Buf,
-    out_proj_w: Buf, norm2: Buf, w1: Buf, w2: Buf,
+    norm1: Buf, qkv_w: Buf, q_norm: Buf, k_norm: Buf, v_res_alpha: Buf,
+    ks_w: Buf, beta_w: Buf, gate_w: Buf, out_proj_w: Buf, norm2: Buf, w1: Buf, w2: Buf,
 }
 impl MesTrunkGrads {
-    fn zeros_like(b: &MesTrunkBlock) -> Self {
+    fn new(b: &MesTrunkBlock) -> Self {
         Self {
             norm1: Buf::zeros(b.norm1.len()), qkv_w: Buf::zeros(b.qkv_w.len()),
             q_norm: Buf::zeros(b.q_norm.len()), k_norm: Buf::zeros(b.k_norm.len()),
+            v_res_alpha: Buf::zeros(b.v_res_alpha.len()),
             ks_w: Buf::zeros(b.ks_w.len()), beta_w: Buf::zeros(b.beta_w.len()),
             gate_w: Buf::zeros(b.gate_w.len()), out_proj_w: Buf::zeros(b.out_proj_w.len()),
             norm2: Buf::zeros(b.norm2.len()), w1: Buf::zeros(b.w1.len()), w2: Buf::zeros(b.w2.len()),
@@ -267,14 +289,14 @@ impl MesTrunkGrads {
     }
     fn zero_fill(&mut self) {
         self.norm1.zero_fill(); self.qkv_w.zero_fill(); self.q_norm.zero_fill(); self.k_norm.zero_fill();
-        self.ks_w.zero_fill(); self.beta_w.zero_fill(); self.gate_w.zero_fill();
+        self.v_res_alpha.zero_fill(); self.ks_w.zero_fill(); self.beta_w.zero_fill(); self.gate_w.zero_fill();
         self.out_proj_w.zero_fill(); self.norm2.zero_fill(); self.w1.zero_fill(); self.w2.zero_fill();
     }
 }
 
 struct MesTrunkOpt {
-    norm1: Opt1D, qkv_w: Opt2D, q_norm: Opt1D, k_norm: Opt1D, ks_w: Opt2D, beta_w: Opt2D, gate_w: Opt2D,
-    out_proj_w: Opt2D, norm2: Opt1D, w1: Opt2D, w2: Opt2D,
+    norm1: Opt1D, qkv_w: Opt2D, q_norm: Opt1D, k_norm: Opt1D, v_res_alpha: Opt1D,
+    ks_w: Opt2D, beta_w: Opt2D, gate_w: Opt2D, out_proj_w: Opt2D, norm2: Opt1D, w1: Opt2D, w2: Opt2D,
 }
 impl MesTrunkOpt {
     fn new(b: &MesTrunkBlock, use_nm: bool) -> Self {
@@ -285,6 +307,7 @@ impl MesTrunkOpt {
             qkv_w: Opt2D::new(3 * d, d, use_nm),
             q_norm: Opt1D::new(b.head_dim),
             k_norm: Opt1D::new(b.head_dim),
+            v_res_alpha: Opt1D::new(d),
             ks_w: Opt2D::new(b.n_heads, d, false),
             beta_w: Opt2D::new(if b.use_mes { b.n_heads } else { 1 }, if b.use_mes { d } else { 1 }, false),
             gate_w: Opt2D::new(gate_rows, d, false),
@@ -299,10 +322,9 @@ impl MesTrunkOpt {
         self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
         self.q_norm.step(&mut b.q_norm, &g.q_norm, lr, 0.0, s, eff);
         self.k_norm.step(&mut b.k_norm, &g.k_norm, lr, 0.0, s, eff);
+        self.v_res_alpha.step(&mut b.v_res_alpha, &g.v_res_alpha, lr, 0.0, s, eff);
         self.ks_w.step(&mut b.ks_w, &g.ks_w, lr, wd, s, eff);
-        if b.use_mes {
-            self.beta_w.step(&mut b.beta_w, &g.beta_w, lr, wd, s, eff);
-        }
+        if b.use_mes { self.beta_w.step(&mut b.beta_w, &g.beta_w, lr, wd, s, eff); }
         self.gate_w.step(&mut b.gate_w, &g.gate_w, lr, wd, s, eff);
         self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff);
         self.norm2.step(&mut b.norm2, &g.norm2, lr, 0.0, s, eff);
@@ -313,7 +335,7 @@ impl MesTrunkOpt {
 
 struct MesTrunkTape {
     x_in: Buf, h1: Buf,
-    q_raw: Buf, k_raw: Buf, q_n: Buf, k_n: Buf, v: Buf,
+    q_raw: Buf, k_raw: Buf, v_raw: Buf, v_eff: Buf, q_n: Buf, k_n: Buf,
     ks_logit: Buf, k_ks: Buf, q_rope: Buf, k_rope: Buf,
     o_swa: Buf, lse_swa: Buf,
     beta_logit: Option<Buf>, mes_tape: Option<MesKvTape>, o_mes: Option<Buf>, lse_mes: Option<Buf>,
@@ -323,10 +345,11 @@ struct MesTrunkTape {
 }
 
 // =============================================================================
-// 3. GaloisHNetTrainer (Full End-to-End Trainer)
+// 3. GaloisHNetTrainer (v2 Full End-to-End Trainer)
 // =============================================================================
 
 pub struct GaloisHNetTrainer {
+    #[allow(dead_code)]
     pub cfg: ModelConfig,
     pub d_local: usize,
     pub d_trunk: usize,
@@ -339,29 +362,30 @@ pub struct GaloisHNetTrainer {
 
     tok_emb: Buf,           // [256, d_local]
     engram_tables: Vec<Buf>,// 4 x [engram_n_slots, engram_hd]
-    enc_blocks: Vec<SlimLocalBlock>,
+    enc_blocks: Vec<LocalBlock>,
 
-    // Online Surprisal-LIF Router
+    // GPU-Fused Online Surprisal-LIF Router
     aux_norm: Buf,          // [d_local]
     w_aux: Buf,             // [256, d_local]
     w_lif_gate: Buf,        // [1, d_local]
 
-    // Two-Tier Chunk-Span Engram + Up/Down Bridge
+    // Two-Tier Chunk-Span Engram (Context-Gated)
     span_tables: Vec<Buf>,  // 2 x [span_n_slots, span_hd]
-    w_span_proj: Buf,       // [d_trunk, 2*span_hd]
-    span_gate: Buf,         // [d_trunk] (init 0.05)
+    w_span_proj: Buf,       // [d_trunk, 2 * span_hd]
+    span_gate: Buf,         // [d_trunk]
+
     w_up: Buf,              // [d_trunk, d_local]
     trunk_blocks: Vec<MesTrunkBlock>,
     w_down: Buf,            // [d_local, d_trunk]
     coarse_scale: Buf,      // [d_local]
 
-    dec_blocks: Vec<SlimLocalBlock>,
+    dec_blocks: Vec<LocalBlock>,
     norm_f: Buf,            // [d_local]
 
     // Grads
     g_emb: Buf,
     g_engram_tables: Vec<Buf>,
-    g_enc: Vec<SlimLocalGrads>,
+    g_enc: Vec<LocalGrads>,
     g_aux_norm: Buf,
     g_w_aux: Buf,
     g_w_lif_gate: Buf,
@@ -372,13 +396,14 @@ pub struct GaloisHNetTrainer {
     g_trunk: Vec<MesTrunkGrads>,
     g_w_down: Buf,
     g_coarse_scale: Buf,
-    g_dec: Vec<SlimLocalGrads>,
+    g_dec: Vec<LocalGrads>,
     g_norm_f: Buf,
 
-    // Optimizers
-    o_emb: Opt2D,
+    // Optimizer
+    step: usize,
+    o_emb: Opt1D,
     o_engram: Vec<Opt1D>,
-    o_enc: Vec<SlimLocalOpt>,
+    o_enc: Vec<LocalOpt>,
     o_aux_norm: Opt1D,
     o_w_aux: Opt2D,
     o_w_lif_gate: Opt1D,
@@ -389,28 +414,30 @@ pub struct GaloisHNetTrainer {
     o_trunk: Vec<MesTrunkOpt>,
     o_w_down: Opt2D,
     o_coarse_scale: Opt1D,
-    o_dec: Vec<SlimLocalOpt>,
+    o_dec: Vec<LocalOpt>,
     o_norm_f: Opt1D,
-
-    pub step: usize,
 }
 
 impl GaloisHNetTrainer {
     pub fn new(cfg: ModelConfig, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let d_trunk = cfg.dim;
-        // Slim local width ~ d/3 (aligned to 64 for fast GEMM / float4!)
-        let d_local = (((d_trunk / 3 + 31) / 64) * 64).max(128);
+        // Hybrid Local: d_local = 256 (H=4, hd=64 -> Flash-2 Tensor-Core SWA(32) + Canon-4)
+        let d_local = (d_trunk / 2).max(128);
+        let h_local = (d_local / 64).max(2);
+        let use_nm = cfg.use_normuon;
+
         let engram_n_slots = 65536usize;
-        let engram_hd = 24usize; // 4 x 65536 x 24 = 6.29M sparse
+        let engram_hd = 32usize; // 4 x 65536 x 32 = 8.39M sparse
         let eg_in = 4 * engram_hd;
+
         let span_n_slots = 32768usize;
         let span_hd = 32usize;   // 2 x 32768 x 32 = 2.10M sparse
         let span_in = 2 * span_hd;
 
         let tok_emb = rng.normal_buf(256 * d_local, 0.02);
         let engram_tables: Vec<Buf> = (0..4).map(|_| rng.normal_buf(engram_n_slots * engram_hd, 0.02)).collect();
-        let enc_blocks: Vec<SlimLocalBlock> = (0..2).map(|_| SlimLocalBlock::new(d_local, eg_in, &mut rng)).collect();
+        let enc_blocks: Vec<LocalBlock> = (0..2).map(|_| LocalBlock::new(d_local, h_local, 32, eg_in, &mut rng)).collect();
 
         let aux_norm = Buf::from_slice(&vec![1.0; d_local]);
         let w_aux = rng.normal_buf(256 * d_local, 0.02);
@@ -418,7 +445,7 @@ impl GaloisHNetTrainer {
 
         let span_tables: Vec<Buf> = (0..2).map(|_| rng.normal_buf(span_n_slots * span_hd, 0.02)).collect();
         let w_span_proj = rng.normal_buf(d_trunk * span_in, (1.0 / span_in as f32).sqrt() * 0.5);
-        let span_gate = Buf::from_slice(&vec![0.05; d_trunk]);
+        let span_gate = Buf::from_slice(&vec![0.10; d_trunk]);
 
         let w_up = rng.normal_buf(d_trunk * d_local, (1.0 / d_local as f32).sqrt());
         let w_down = rng.normal_buf(d_local * d_trunk, (1.0 / d_trunk as f32).sqrt() * 0.5);
@@ -432,55 +459,55 @@ impl GaloisHNetTrainer {
             trunk_blocks.push(MesTrunkBlock::new(d_trunk, cfg.n_heads, 64, use_mes, 256, 0.70, &mut rng));
         }
 
-        let dec_blocks: Vec<SlimLocalBlock> = (0..2).map(|_| SlimLocalBlock::new(d_local, eg_in, &mut rng)).collect();
+        let dec_blocks: Vec<LocalBlock> = (0..2).map(|_| LocalBlock::new(d_local, h_local, 32, eg_in, &mut rng)).collect();
         let norm_f = Buf::from_slice(&vec![1.0; d_local]);
 
         let g_emb = Buf::zeros(tok_emb.len());
         let g_engram_tables: Vec<Buf> = engram_tables.iter().map(|t| Buf::zeros(t.len())).collect();
-        let g_enc: Vec<SlimLocalGrads> = enc_blocks.iter().map(SlimLocalGrads::zeros_like).collect();
-        let g_aux_norm = Buf::zeros(d_local);
+        let g_enc: Vec<LocalGrads> = enc_blocks.iter().map(LocalGrads::new).collect();
+        let g_aux_norm = Buf::zeros(aux_norm.len());
         let g_w_aux = Buf::zeros(w_aux.len());
         let g_w_lif_gate = Buf::zeros(w_lif_gate.len());
         let g_span_tables: Vec<Buf> = span_tables.iter().map(|t| Buf::zeros(t.len())).collect();
         let g_w_span_proj = Buf::zeros(w_span_proj.len());
         let g_span_gate = Buf::zeros(span_gate.len());
         let g_w_up = Buf::zeros(w_up.len());
-        let g_trunk: Vec<MesTrunkGrads> = trunk_blocks.iter().map(MesTrunkGrads::zeros_like).collect();
+        let g_trunk: Vec<MesTrunkGrads> = trunk_blocks.iter().map(MesTrunkGrads::new).collect();
         let g_w_down = Buf::zeros(w_down.len());
         let g_coarse_scale = Buf::zeros(coarse_scale.len());
-        let g_dec: Vec<SlimLocalGrads> = dec_blocks.iter().map(SlimLocalGrads::zeros_like).collect();
-        let g_norm_f = Buf::zeros(d_local);
+        let g_dec: Vec<LocalGrads> = dec_blocks.iter().map(LocalGrads::new).collect();
+        let g_norm_f = Buf::zeros(norm_f.len());
 
-        let nm = cfg.use_normuon;
-        let o_emb = Opt2D::new(256, d_local, false);
+        let o_emb = Opt1D::new(tok_emb.len());
         let o_engram: Vec<Opt1D> = engram_tables.iter().map(|t| Opt1D::new(t.len())).collect();
-        let o_enc: Vec<SlimLocalOpt> = enc_blocks.iter().map(|b| SlimLocalOpt::new(b, nm)).collect();
-        let o_aux_norm = Opt1D::new(d_local);
+        let o_enc: Vec<LocalOpt> = enc_blocks.iter().map(|b| LocalOpt::new(b, use_nm)).collect();
+        let o_aux_norm = Opt1D::new(aux_norm.len());
         let o_w_aux = Opt2D::new(256, d_local, false);
         let o_w_lif_gate = Opt1D::new(d_local);
         let o_span: Vec<Opt1D> = span_tables.iter().map(|t| Opt1D::new(t.len())).collect();
-        let o_w_span_proj = Opt2D::new(d_trunk, span_in, nm);
+        let o_w_span_proj = Opt2D::new(d_trunk, span_in, use_nm);
         let o_span_gate = Opt1D::new(d_trunk);
-        let o_w_up = Opt2D::new(d_trunk, d_local, nm);
-        let o_trunk: Vec<MesTrunkOpt> = trunk_blocks.iter().map(|b| MesTrunkOpt::new(b, nm)).collect();
-        let o_w_down = Opt2D::new(d_local, d_trunk, nm);
+        let o_w_up = Opt2D::new(d_trunk, d_local, use_nm);
+        let o_trunk: Vec<MesTrunkOpt> = trunk_blocks.iter().map(|b| MesTrunkOpt::new(b, use_nm)).collect();
+        let o_w_down = Opt2D::new(d_local, d_trunk, use_nm);
         let o_coarse_scale = Opt1D::new(d_local);
-        let o_dec: Vec<SlimLocalOpt> = dec_blocks.iter().map(|b| SlimLocalOpt::new(b, nm)).collect();
+        let o_dec: Vec<LocalOpt> = dec_blocks.iter().map(|b| LocalOpt::new(b, use_nm)).collect();
         let o_norm_f = Opt1D::new(d_local);
 
         Self {
             cfg, d_local, d_trunk, engram_n_slots, engram_hd, span_n_slots, span_hd,
-            tau_pi: 6.5, last_mean_chunk_len: 4.0,
+            tau_pi: 16.0, // starts calibrated for initial ~4B x ~4-5 nats/byte
+            last_mean_chunk_len: 4.5,
             tok_emb, engram_tables, enc_blocks, aux_norm, w_aux, w_lif_gate,
             span_tables, w_span_proj, span_gate, w_up, trunk_blocks, w_down, coarse_scale,
             dec_blocks, norm_f,
             g_emb, g_engram_tables, g_enc, g_aux_norm, g_w_aux, g_w_lif_gate,
             g_span_tables, g_w_span_proj, g_span_gate, g_w_up, g_trunk, g_w_down, g_coarse_scale,
             g_dec, g_norm_f,
+            step: 0,
             o_emb, o_engram, o_enc, o_aux_norm, o_w_aux, o_w_lif_gate,
             o_span, o_w_span_proj, o_span_gate, o_w_up, o_trunk, o_w_down, o_coarse_scale,
             o_dec, o_norm_f,
-            step: 0,
         }
     }
 
@@ -514,54 +541,7 @@ impl GaloisHNetTrainer {
         self.g_norm_f.zero_fill();
     }
 
-    fn fwd_slim(b: &SlimLocalBlock, eraw: &Buf, x: &Buf, batch: usize, seq_len: usize) -> (Buf, SlimLocalTape) {
-        let rows = batch * seq_len;
-        let d = b.dim;
-        let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
-        let c4 = backend::canon4_fwd_batched(&h1, &b.canon_w, batch, seq_len, d);
-        let x1 = backend::axpy(x, &c4, 1.0);
-
-        let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
-        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
-        let ffn_a = backend::relu2(&ffn_u);
-        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 2 * d, d);
-
-        let e_proj = backend::linear(eraw, &b.engram_proj, rows, b.eg_in, d);
-        let x_plus_ffn = backend::axpy(&x1, &ffn_out, 1.0);
-        // Reuse vec_scale_add_fwd with sigmoid-like gate? Actually vec_scale_add_fwd multiplies by raw scale;
-        // let's apply silu/tanh or direct scale_add (works smoothly with AdamW!).
-        let x_out = backend::vec_scale_add_fwd(&x_plus_ffn, &e_proj, &b.engram_gate, rows, d);
-
-        let tape = SlimLocalTape {
-            x_in: { let mut c = Buf::uninit(x.len()); c.copy_range_from(0, x, 0, x.len()); c },
-            h1, x1, h2, ffn_u, ffn_a, e_proj, batch, seq_len,
-        };
-        (x_out, tape)
-    }
-
-    fn bwd_slim(b: &SlimLocalBlock, eraw: &Buf, t: &SlimLocalTape, dout: &Buf, g: &mut SlimLocalGrads, d_eraw: &mut Buf) -> Buf {
-        let rows = t.batch * t.seq_len;
-        let d = b.dim;
-
-        // Engram residual branch
-        let de_proj = backend::vec_scale_bwd(&t.e_proj, &b.engram_gate, dout, &mut g.engram_gate, rows, d);
-        let de_local = backend::linear_backward(&de_proj, eraw, &b.engram_proj, &mut g.engram_proj, rows, b.eg_in, d);
-        *d_eraw = backend::axpy(d_eraw, &de_local, 1.0);
-
-        // FFN branch
-        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 2 * d, d);
-        let du = backend::relu2_backward(&t.ffn_u, &da);
-        let dh2 = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 2 * d);
-        let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
-        let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
-
-        // Canon-4 branch
-        let dh1 = backend::canon4_bwd_batched(&t.h1, &b.canon_w, &dx1, &mut g.canon_w, t.batch, t.seq_len, d);
-        let dx_c4 = backend::rmsnorm_backward(&t.x_in, &b.norm1, &dh1, &mut g.norm1, rows, d, 1e-6);
-        backend::axpy(&dx1, &dx_c4, 1.0)
-    }
-
-    fn fwd_trunk(b: &MesTrunkBlock, x: &Buf, batch: usize, seq_len: usize) -> (Buf, MesTrunkTape) {
+    fn fwd_local(b: &LocalBlock, eraw: &Buf, x: &Buf, batch: usize, seq_len: usize) -> (Buf, LocalTape) {
         let rows = batch * seq_len;
         let d = b.dim;
         let nh = b.n_heads;
@@ -570,6 +550,87 @@ impl GaloisHNetTrainer {
         let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
         let qkv = backend::linear(&h1, &b.qkv_w, rows, d, 3 * d);
         let (q_raw, k_raw, v) = backend::qkv_split(&qkv, rows, d);
+        let mut q_rope = backend::rmsnorm(&q_raw, &b.q_norm, rows * nh, hd, 1e-6);
+        let mut k_rope = backend::rmsnorm(&k_raw, &b.k_norm, rows * nh, hd, 1e-6);
+        backend::rope_qk_inplace_batched(&mut q_rope, &mut k_rope, batch, seq_len, nh, hd, 0, 10000.0);
+
+        let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rope, &k_rope, &v, batch, seq_len, nh, hd, Some(b.swa_window));
+        let attn_out = backend::linear(&o_swa, &b.out_proj_w, rows, d, d);
+        let c4 = backend::canon4_fwd_batched(&h1, &b.canon_w, batch, seq_len, d);
+        let x1_a = backend::axpy(x, &attn_out, 1.0);
+        let x1 = backend::axpy(&x1_a, &c4, 1.0);
+
+        let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
+        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
+        let ffn_a = backend::relu2(&ffn_u);
+        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 2 * d, d);
+        let x_plus_ffn = backend::axpy(&x1, &ffn_out, 1.0);
+
+        let e_proj = backend::linear(eraw, &b.engram_proj, rows, b.eg_in, d);
+        let x_out = backend::ctx_gate_add_fwd(&x_plus_ffn, &h2, &e_proj, &b.engram_gate, rows, d);
+
+        let tape = LocalTape {
+            x_in: clone_buf(x), h1, q_raw, k_raw, v, q_rope, k_rope, o_swa, lse_swa,
+            x1, h2, ffn_u, ffn_a, e_proj, batch, seq_len,
+        };
+        (x_out, tape)
+    }
+
+    fn bwd_local(b: &LocalBlock, eraw: &Buf, t: &LocalTape, dout: &Buf, g: &mut LocalGrads, d_eraw: &mut Buf) -> Buf {
+        let rows = t.batch * t.seq_len;
+        let d = b.dim;
+        let nh = b.n_heads;
+        let hd = b.head_dim;
+
+        // Context-Gated Engram backward
+        let (dh2_eg, de_proj) = backend::ctx_gate_bwd(&t.h2, &t.e_proj, &b.engram_gate, dout, &mut g.engram_gate, rows, d);
+        let de_local = backend::linear_backward(&de_proj, eraw, &b.engram_proj, &mut g.engram_proj, rows, b.eg_in, d);
+        *d_eraw = backend::axpy(d_eraw, &de_local, 1.0);
+
+        // FFN backward
+        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 2 * d, d);
+        let du = backend::relu2_backward(&t.ffn_u, &da);
+        let dh2_ffn = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 2 * d);
+        let dh2 = backend::axpy(&dh2_ffn, &dh2_eg, 1.0);
+        let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
+        let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
+
+        // Parallel Canon-4 + Flash-2 SWA(32) backward
+        let dh1_c4 = backend::canon4_bwd_batched(&t.h1, &b.canon_w, &dx1, &mut g.canon_w, t.batch, t.seq_len, d);
+        let do_swa = backend::linear_backward(&dx1, &t.o_swa, &b.out_proj_w, &mut g.out_proj_w, rows, d, d);
+        let (mut dq_rope, mut dk_rope, dv) = backend::online_sdpa_backward_batched(
+            &t.q_rope, &t.k_rope, &t.v, &t.o_swa, &do_swa, &t.lse_swa,
+            t.batch, t.seq_len, nh, hd, Some(b.swa_window),
+        );
+        backend::rope_qk_backward_inplace_batched(&mut dq_rope, &mut dk_rope, t.batch, t.seq_len, nh, hd, 0, 10000.0);
+        let dq_raw = backend::rmsnorm_backward(&t.q_raw, &b.q_norm, &dq_rope, &mut g.q_norm, rows * nh, hd, 1e-6);
+        let dk_raw = backend::rmsnorm_backward(&t.k_raw, &b.k_norm, &dk_rope, &mut g.k_norm, rows * nh, hd, 1e-6);
+        let dqkv = backend::qkv_merge(&dq_raw, &dk_raw, &dv, rows, d);
+        let dh1_attn = backend::linear_backward(&dqkv, &t.h1, &b.qkv_w, &mut g.qkv_w, rows, d, 3 * d);
+        let dh1 = backend::axpy(&dh1_c4, &dh1_attn, 1.0);
+
+        let dx_norm = backend::rmsnorm_backward(&t.x_in, &b.norm1, &dh1, &mut g.norm1, rows, d, 1e-6);
+        backend::axpy(&dx1, &dx_norm, 1.0)
+    }
+
+    fn fwd_trunk(b: &MesTrunkBlock, x: &Buf, batch: usize, seq_len: usize, v_first: Option<&Buf>) -> (Buf, MesTrunkTape, Buf) {
+        let rows = batch * seq_len;
+        let d = b.dim;
+        let nh = b.n_heads;
+        let hd = b.head_dim;
+
+        let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
+        let qkv = backend::linear(&h1, &b.qkv_w, rows, d, 3 * d);
+        let (q_raw, k_raw, v_raw) = backend::qkv_split(&qkv, rows, d);
+        let vr_ret = clone_buf(&v_raw);
+
+        let v_eff = if let Some(v1) = v_first {
+            let diff = backend::scaled_diff(v1, &v_raw, &b.v_res_alpha, rows, d);
+            backend::axpy(&v_raw, &diff, 1.0)
+        } else {
+            clone_buf(&v_raw)
+        };
+
         let q_n = backend::rmsnorm(&q_raw, &b.q_norm, rows * nh, hd, 1e-6);
         let k_n = backend::rmsnorm(&k_raw, &b.k_norm, rows * nh, hd, 1e-6);
 
@@ -577,17 +638,15 @@ impl GaloisHNetTrainer {
         let ks_logit = backend::linear(&h1, &b.ks_w, rows, d, nh);
         let k_ks = backend::mes_key_shift_fwd(&k_n, &q_n, &ks_logit, batch, seq_len, nh, hd);
 
-        let mut q_rope = Buf::uninit(q_n.len());
-        q_rope.copy_range_from(0, &q_n, 0, q_n.len());
-        let mut k_rope = Buf::uninit(k_ks.len());
-        k_rope.copy_range_from(0, &k_ks, 0, k_ks.len());
+        let mut q_rope = clone_buf(&q_n);
+        let mut k_rope = clone_buf(&k_ks);
         backend::rope_qk_inplace_batched(&mut q_rope, &mut k_rope, batch, seq_len, nh, hd, 0, 10000.0);
 
-        let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rope, &k_rope, &v, batch, seq_len, nh, hd, Some(b.swa_window));
+        let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rope, &k_rope, &v_eff, batch, seq_len, nh, hd, Some(b.swa_window));
 
         let (beta_logit, mes_tape, o_mes, lse_mes, g_swa, g_mes, attn_comb) = if b.use_mes {
             let bl = backend::linear(&h1, &b.beta_w, rows, d, nh);
-            let (mt, om, lse_m) = backend::mes_kv_fwd(&q_n, &k_ks, &v, &bl, batch, seq_len, nh, hd, 64, b.bank_cap, b.tau);
+            let (mt, om, lse_m) = backend::mes_kv_fwd(&q_n, &k_ks, &v_eff, &bl, batch, seq_len, nh, hd, 64, b.bank_cap, b.tau);
             let gates = backend::linear(&h1, &b.gate_w, rows, d, 2 * nh);
             let (gs, gm) = backend::split_halves(&gates, rows, nh);
             let swa_g = backend::head_gate_fwd(&o_swa, &gs, rows, nh, hd);
@@ -609,18 +668,19 @@ impl GaloisHNetTrainer {
         let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 4 * d, d);
         let x_out = backend::axpy(&x1, &ffn_out, 1.0);
 
-        let mut x_in_copy = Buf::uninit(x.len());
-        x_in_copy.copy_range_from(0, x, 0, x.len());
         let tape = MesTrunkTape {
-            x_in: x_in_copy, h1, q_raw, k_raw, q_n, k_n, v,
+            x_in: clone_buf(x), h1, q_raw, k_raw, v_raw, v_eff, q_n, k_n,
             ks_logit, k_ks, q_rope, k_rope, o_swa, lse_swa,
             beta_logit, mes_tape, o_mes, lse_mes, g_swa, g_mes, attn_comb,
             x1, h2, ffn_u, ffn_a, batch, seq_len,
         };
-        (x_out, tape)
+        (x_out, tape, vr_ret)
     }
 
-    fn bwd_trunk(b: &MesTrunkBlock, t: &MesTrunkTape, dout: &Buf, g: &mut MesTrunkGrads) -> Buf {
+    fn bwd_trunk(
+        b: &MesTrunkBlock, t: &MesTrunkTape, dout: &Buf, g: &mut MesTrunkGrads,
+        v_first: Option<&Buf>, mut dv_acc: Option<&mut Buf>, dv_in: Option<&Buf>,
+    ) -> Buf {
         let rows = t.batch * t.seq_len;
         let d = b.dim;
         let nh = b.n_heads;
@@ -637,8 +697,8 @@ impl GaloisHNetTrainer {
         let d_comb = backend::linear_backward(&dx1, &t.attn_comb, &b.out_proj_w, &mut g.out_proj_w, rows, d, d);
         let (do_swa, dg_swa) = backend::head_gate_bwd(&t.o_swa, &t.g_swa, &d_comb, rows, nh, hd);
 
-        let (mut dq_rope, mut dk_rope, mut dv) = backend::online_sdpa_backward_batched(
-            &t.q_rope, &t.k_rope, &t.v, &t.o_swa, &do_swa, &t.lse_swa,
+        let (mut dq_rope, mut dk_rope, mut dv_eff) = backend::online_sdpa_backward_batched(
+            &t.q_rope, &t.k_rope, &t.v_eff, &t.o_swa, &do_swa, &t.lse_swa,
             t.batch, t.seq_len, nh, hd, Some(b.swa_window),
         );
         backend::rope_qk_backward_inplace_batched(&mut dq_rope, &mut dk_rope, t.batch, t.seq_len, nh, hd, 0, 10000.0);
@@ -659,8 +719,8 @@ impl GaloisHNetTrainer {
             dh1 = backend::axpy(&dh1, &dh1_g, 1.0);
 
             let (dq_m, dbeta_m) = backend::mes_kv_bwd(
-                &t.q_n, &t.k_ks, &t.v, bl, mt, om, &do_mes, lm,
-                &mut dk_ks, &mut dv, t.batch, t.seq_len, nh, hd,
+                &t.q_n, &t.k_ks, &t.v_eff, bl, mt, om, &do_mes, lm,
+                &mut dk_ks, &mut dv_eff, t.batch, t.seq_len, nh, hd,
             );
             dq_n = backend::axpy(&dq_n, &dq_m, 1.0);
             let dh1_b = backend::linear_backward(&dbeta_m, &t.h1, &b.beta_w, &mut g.beta_w, rows, d, nh);
@@ -680,7 +740,16 @@ impl GaloisHNetTrainer {
 
         let dq_raw = backend::rmsnorm_backward(&t.q_raw, &b.q_norm, &dq_n, &mut g.q_norm, rows * nh, hd, 1e-6);
         let dk_raw = backend::rmsnorm_backward(&t.k_raw, &b.k_norm, &dk_n, &mut g.k_norm, rows * nh, hd, 1e-6);
-        let dqkv = backend::qkv_merge(&dq_raw, &dk_raw, &dv, rows, d);
+        let mut dv_raw = if let Some(v1) = v_first {
+            let dv1 = backend::scaled_diff_backward(v1, &t.v_raw, &b.v_res_alpha, &dv_eff, &mut g.v_res_alpha, rows, d);
+            if let Some(acc) = dv_acc.as_deref_mut() { *acc = backend::axpy(acc, &dv1, 1.0); }
+            backend::axpy(&dv_eff, &dv1, -1.0)
+        } else {
+            dv_eff
+        };
+        if let Some(dvi) = dv_in { dv_raw = backend::axpy(&dv_raw, dvi, 1.0); }
+
+        let dqkv = backend::qkv_merge(&dq_raw, &dk_raw, &dv_raw, rows, d);
         let dh1_qkv = backend::linear_backward(&dqkv, &t.h1, &b.qkv_w, &mut g.qkv_w, rows, d, 3 * d);
         dh1 = backend::axpy(&dh1, &dh1_qkv, 1.0);
 
@@ -688,12 +757,11 @@ impl GaloisHNetTrainer {
         backend::axpy(&dx1, &dx_attn, 1.0)
     }
 
-    /// Online Surprisal-LIF Router: strictly causal surprisal + learned gate + PI threshold.
-    /// Returns (sel_idx, p_sel, chunk_of_tok, seq_offs, m_counts, span_h0, span_h1, lif_p_full, actual_rate).
+    /// Online Surprisal-LIF Router using GPU-computed surprisals + uncapped rate PI control.
     fn run_surprisal_lif_router(
         &self,
         tokens: &[usize],
-        aux_logits_cpu: &[f32],
+        surp_cpu: &[f32],
         lif_gate_cpu: &[f32],
         batch: usize,
         seq_len: usize,
@@ -709,7 +777,7 @@ impl GaloisHNetTrainer {
         let mut span_h0 = vec![0i32; total_slots];
         let mut span_h1 = vec![0i32; total_slots];
         let mut lif_p_full = vec![0.0f32; rows];
-        let mut total_fired = 0usize;
+        let mut uncapped_fires = 0usize;
 
         for bi in 0..batch {
             let row_base = bi * seq_len;
@@ -723,22 +791,7 @@ impl GaloisHNetTrainer {
 
             for t in 0..seq_len {
                 let row = row_base + t;
-                // Strictly causal surprisal: P_aux(x_t | h_{t-1})
-                let s_t = if t == 0 {
-                    self.tau_pi
-                } else {
-                    let prev_off = (row - 1) * 256;
-                    let logits = &aux_logits_cpu[prev_off..prev_off + 256];
-                    let mut mx = f32::NEG_INFINITY;
-                    for &v in logits { if v > mx { mx = v; } }
-                    let mut sum_exp = 0.0f32;
-                    for &v in logits { sum_exp += (v - mx).exp(); }
-                    let tgt = tokens[row] & 0xFF;
-                    let nll = -(logits[tgt] - mx - sum_exp.ln());
-                    nll.clamp(0.0, 8.0)
-                };
-
-                // softplus(g_theta)
+                let s_t = if t == 0 { self.tau_pi } else { surp_cpu[row] };
                 let gv = lif_gate_cpu[row];
                 let sp = if gv > 15.0 { gv } else { (1.0 + gv.exp()).ln() };
 
@@ -748,20 +801,24 @@ impl GaloisHNetTrainer {
                 let p_t = 1.0 / (1.0 + (-(accum - self.tau_pi) / LIF_KAPPA).exp());
                 lif_p_full[row] = p_t;
 
-                let fire = (t == 0) || ((accum >= self.tau_pi || run_len >= MAX_CHUNK_BYTES) && m < m_max);
-                if fire && m < m_max {
-                    let slot = slot_base + m;
-                    sel_idx[slot] = row as i32;
-                    p_sel[slot] = if m == 0 { 1.0 } else { p_t.clamp(0.05, 0.995) };
-                    let (sh0, sh1) = hash_span_2head(&tokens[row_base + chunk_start..=row], self.span_n_slots);
-                    span_h0[slot] = sh0;
-                    span_h1[slot] = sh1;
-                    chunk_of_tok[row] = slot as i32;
-                    m += 1;
-                    total_fired += 1;
+                let want_fire = (t == 0) || (accum >= self.tau_pi) || (run_len >= MAX_CHUNK_BYTES);
+                if want_fire {
+                    uncapped_fires += 1;
+                    if m < m_max {
+                        let slot = slot_base + m;
+                        sel_idx[slot] = row as i32;
+                        p_sel[slot] = if m == 0 { 1.0 } else { p_t.clamp(0.05, 0.995) };
+                        let (sh0, sh1) = hash_span_2head(&tokens[row_base + chunk_start..=row], self.span_n_slots);
+                        span_h0[slot] = sh0;
+                        span_h1[slot] = sh1;
+                        chunk_of_tok[row] = slot as i32;
+                        m += 1;
+                        chunk_start = t;
+                    } else {
+                        chunk_of_tok[row] = (slot_base + m_max - 1) as i32;
+                    }
                     accum = 0.0;
                     run_len = 0;
-                    chunk_start = t;
                 } else {
                     chunk_of_tok[row] = (slot_base + m.saturating_sub(1)) as i32;
                 }
@@ -774,8 +831,8 @@ impl GaloisHNetTrainer {
             m_counts.push(m);
         }
         seq_offs.push(total_slots as i32);
-        let actual_rate = (total_fired as f32) / (rows.max(1) as f32);
-        (sel_idx, p_sel, chunk_of_tok, seq_offs, m_counts, span_h0, span_h1, lif_p_full, actual_rate)
+        let uncapped_rate = (uncapped_fires as f32) / (rows.max(1) as f32);
+        (sel_idx, p_sel, chunk_of_tok, seq_offs, m_counts, span_h0, span_h1, lif_p_full, uncapped_rate)
     }
 
     pub fn forward_backward_batched_accum(
@@ -788,47 +845,49 @@ impl GaloisHNetTrainer {
         let total_slots = batch * m_max;
 
         let mut x = backend::embed_lookup(&self.tok_emb, tokens, dl);
-        let eg_ids = hash_byte_engram(tokens, batch, seq_len, self.engram_n_slots);
-        let eraw = gather_engram4(&self.engram_tables, &eg_ids, rows, self.engram_hd);
+        let eg_idx4 = hash_byte_engram_flat(tokens, batch, seq_len, self.engram_n_slots);
+        let eraw = backend::engram4_gather(&self.engram_tables, &eg_idx4, rows, self.engram_hd);
 
-        // 1. Slim Local Encoder (2 layers, Canon-4 + ReLU^2 + Byte-Engram, ZERO Attention!)
+        // 1. Hybrid Local Encoder (2 layers: Flash-2 SWA(32) + Canon-4 + ReLU^2 + Ctx-Gated Byte-Engram)
         let mut enc_tapes = Vec::with_capacity(self.enc_blocks.len());
         for b in &self.enc_blocks {
-            let (nx, tape) = Self::fwd_slim(b, &eraw, &x, batch, seq_len);
+            let (nx, tape) = Self::fwd_local(b, &eraw, &x, batch, seq_len);
             x = nx;
             enc_tapes.push(tape);
         }
         let x_enc = x;
 
-        // 2. Online Surprisal-LIF Router + Auxiliary 256-way Next-Byte Head
+        // 2. GPU-Fused Online Surprisal-LIF Router + Auxiliary 256-way Next-Byte Head
         let h_aux = backend::rmsnorm(&x_enc, &self.aux_norm, rows, dl, 1e-6);
         let aux_logits = backend::linear(&h_aux, &self.w_aux, rows, dl, 256);
-        let aux_logits_cpu = aux_logits.to_vec();
-        let lif_gate_buf = backend::linear(&h_aux, &self.w_lif_gate, rows, dl, 1);
-        let lif_gate_cpu = lif_gate_buf.to_vec();
+        let surp_cpu = backend::byte_surprisal_causal(&aux_logits, tokens, batch, seq_len);
+        let lif_gate_cpu = backend::linear(&h_aux, &self.w_lif_gate, rows, dl, 1).to_vec();
 
-        let (sel_idx, p_sel, chunk_of_tok, seq_offs, m_counts, span_h0, span_h1, lif_p_full, actual_rate) =
-            self.run_surprisal_lif_router(tokens, &aux_logits_cpu, &lif_gate_cpu, batch, seq_len, m_max);
+        let (sel_idx, p_sel, chunk_of_tok, seq_offs, m_counts, span_h0, span_h1, lif_p_full, uncapped_rate) =
+            self.run_surprisal_lif_router(tokens, &surp_cpu, &lif_gate_cpu, batch, seq_len, m_max);
 
-        // PI Controller for tau_pi (target ~92% of M_max => avg chunk len ~4.35 bytes)
-        let target_rate = 0.92f32 / (CHUNK_RATIO as f32);
-        self.tau_pi = (self.tau_pi + 0.45 * (actual_rate - target_rate)).clamp(0.8, 24.0);
-        self.last_mean_chunk_len = 1.0 / actual_rate.max(1e-3);
+        // Uncapped PI Controller: target 85% of m_max (~4.71 B/chunk) so sequence tails never starve!
+        let target_rate = 0.85f32 / (CHUNK_RATIO as f32);
+        let err = uncapped_rate - target_rate;
+        self.tau_pi = (self.tau_pi * (1.0 + 0.15 * err) + 0.8 * err).clamp(1.0, 48.0);
+        self.last_mean_chunk_len = 1.0 / uncapped_rate.max(1e-3);
 
-        // 3. Two-Tier Chunk-Span Engram + Up-Proj -> MES-KV Trunk
+        // 3. Context-Gated Two-Tier Chunk-Span Engram + Up-Proj -> Hybrid MES-KV + V-Res Trunk
         let c_byte = backend::gather_rows(&x_enc, &sel_idx, dl);
         let c_up = backend::linear(&c_byte, &self.w_up, total_slots, dl, dt);
         let s0 = backend::gather_rows(&self.span_tables[0], &span_h0, self.span_hd);
         let s1 = backend::gather_rows(&self.span_tables[1], &span_h1, self.span_hd);
         let s_raw = backend::concat_halves(&s0, &s1, total_slots, self.span_hd);
         let s_proj = backend::linear(&s_raw, &self.w_span_proj, total_slots, 2 * self.span_hd, dt);
-        let mut c = backend::vec_scale_add_fwd(&c_up, &s_proj, &self.span_gate, total_slots, dt);
+        let mut c = backend::ctx_gate_add_fwd(&c_up, &c_up, &s_proj, &self.span_gate, total_slots, dt);
 
         let mut trunk_tapes = Vec::with_capacity(self.trunk_blocks.len());
-        for b in &self.trunk_blocks {
-            let (nc, tape) = Self::fwd_trunk(b, &c, batch, m_max);
+        let mut v_first: Option<Buf> = None;
+        for (l, b) in self.trunk_blocks.iter().enumerate() {
+            let (nc, tape, vr) = Self::fwd_trunk(b, &c, batch, m_max, if l > 0 { v_first.as_ref() } else { None });
             c = nc;
             trunk_tapes.push(tape);
+            if l == 0 { v_first = Some(vr); }
         }
         let c_out = c;
 
@@ -839,10 +898,10 @@ impl GaloisHNetTrainer {
         let c_full = backend::gather_rows(&c_bar_b, &chunk_of_tok, dl);
         let mut x_dec = backend::vec_scale_add_fwd(&x_enc, &c_full, &self.coarse_scale, rows, dl);
 
-        // 5. Slim Local Decoder + 256-way Byte LM Head
+        // 5. Hybrid Local Decoder + 256-way Byte LM Head
         let mut dec_tapes = Vec::with_capacity(self.dec_blocks.len());
         for b in &self.dec_blocks {
-            let (nx, tape) = Self::fwd_slim(b, &eraw, &x_dec, batch, seq_len);
+            let (nx, tape) = Self::fwd_local(b, &eraw, &x_dec, batch, seq_len);
             x_dec = nx;
             dec_tapes.push(tape);
         }
@@ -858,7 +917,7 @@ impl GaloisHNetTrainer {
         let mut d_eraw = Buf::zeros(rows * 4 * self.engram_hd);
 
         for i in (0..self.dec_blocks.len()).rev() {
-            dx = Self::bwd_slim(&self.dec_blocks[i], &eraw, &dec_tapes[i], &dx, &mut self.g_dec[i], &mut d_eraw);
+            dx = Self::bwd_local(&self.dec_blocks[i], &eraw, &dec_tapes[i], &dx, &mut self.g_dec[i], &mut d_eraw);
         }
 
         let dc_full = backend::vec_scale_bwd(&c_full, &self.coarse_scale, &dx, &mut self.g_coarse_scale, rows, dl);
@@ -867,23 +926,35 @@ impl GaloisHNetTrainer {
         let d_cbar = backend::linear_backward(&d_cbar_b, &c_bar, &self.w_down, &mut self.g_w_down, total_slots, dt, dl);
         let (mut dc, dp_sel_buf) = backend::hnet_ema_bwd(&c_out, &c_bar, &p_sel_buf, &seq_offs, &d_cbar, batch, total_slots, dt);
 
+        let mut dv_first_acc = Buf::zeros(total_slots * dt);
         for i in (0..self.trunk_blocks.len()).rev() {
-            dc = Self::bwd_trunk(&self.trunk_blocks[i], &trunk_tapes[i], &dc, &mut self.g_trunk[i]);
+            dc = if i > 0 {
+                Self::bwd_trunk(
+                    &self.trunk_blocks[i], &trunk_tapes[i], &dc, &mut self.g_trunk[i],
+                    v_first.as_ref(), Some(&mut dv_first_acc), None,
+                )
+            } else {
+                Self::bwd_trunk(
+                    &self.trunk_blocks[i], &trunk_tapes[i], &dc, &mut self.g_trunk[i],
+                    None, None, Some(&dv_first_acc),
+                )
+            };
         }
 
-        // Two-Tier Chunk-Span Engram backward
-        let ds_proj = backend::vec_scale_bwd(&s_proj, &self.span_gate, &dc, &mut self.g_span_gate, total_slots, dt);
+        // Context-Gated Two-Tier Chunk-Span Engram backward
+        let (dc_up_ctx, ds_proj) = backend::ctx_gate_bwd(&c_up, &s_proj, &self.span_gate, &dc, &mut self.g_span_gate, total_slots, dt);
         let ds_raw = backend::linear_backward(&ds_proj, &s_raw, &self.w_span_proj, &mut self.g_w_span_proj, total_slots, 2 * self.span_hd, dt);
         let (ds0, ds1) = backend::split_halves(&ds_raw, total_slots, self.span_hd);
         backend::scatter_add_rows(&ds0, &span_h0, &mut self.g_span_tables[0], self.span_hd);
         backend::scatter_add_rows(&ds1, &span_h1, &mut self.g_span_tables[1], self.span_hd);
 
         // Up-Proj backward -> scatter into x_enc grad
-        let dc_byte = backend::linear_backward(&dc, &c_byte, &self.w_up, &mut self.g_w_up, total_slots, dl, dt);
+        let dc_up_tot = backend::axpy(&dc, &dc_up_ctx, 1.0);
+        let dc_byte = backend::linear_backward(&dc_up_tot, &c_byte, &self.w_up, &mut self.g_w_up, total_slots, dl, dt);
         let mut dx_enc = dx;
         backend::scatter_add_rows(&dc_byte, &sel_idx, &mut dx_enc, dl);
 
-        // Auxiliary Next-Byte Head backward (trains surprisal predictor cleanly!)
+        // Auxiliary Next-Byte Head backward
         let (_aux_loss, dh_aux_ce) = backend::lm_head_cross_entropy_backward_accum(
             &h_aux, &self.w_aux, targets, &mut self.g_w_aux, rows, dl, 256, loss_scale * AUX_LOSS_WEIGHT,
         );
@@ -909,9 +980,9 @@ impl GaloisHNetTrainer {
         let mut dx_e = backend::axpy(&dx_enc, &dx_aux, 1.0);
 
         for i in (0..self.enc_blocks.len()).rev() {
-            dx_e = Self::bwd_slim(&self.enc_blocks[i], &eraw, &enc_tapes[i], &dx_e, &mut self.g_enc[i], &mut d_eraw);
+            dx_e = Self::bwd_local(&self.enc_blocks[i], &eraw, &enc_tapes[i], &dx_e, &mut self.g_enc[i], &mut d_eraw);
         }
-        scatter_engram4(&mut self.g_engram_tables, &eg_ids, &d_eraw, rows, self.engram_hd);
+        backend::engram4_scatter_add(&mut self.g_engram_tables, &eg_idx4, &d_eraw, rows, self.engram_hd);
         backend::embed_backward(&dx_e, tokens, &mut self.g_emb, dl);
         loss
     }
@@ -920,12 +991,15 @@ impl GaloisHNetTrainer {
         self.step += 1;
         let s = self.step;
 
-        let mut all_g: Vec<&Buf> = Vec::with_capacity(128);
+        let mut all_g: Vec<&Buf> = Vec::with_capacity(160);
         all_g.push(&self.g_emb);
         for g in &self.g_engram_tables { all_g.push(g); }
         for g in &self.g_span_tables { all_g.push(g); }
         for g in &self.g_enc {
-            all_g.extend([&g.norm1, &g.canon_w, &g.norm2, &g.w1, &g.w2, &g.engram_proj, &g.engram_gate]);
+            all_g.extend([
+                &g.norm1, &g.qkv_w, &g.q_norm, &g.k_norm, &g.out_proj_w, &g.canon_w,
+                &g.norm2, &g.w1, &g.w2, &g.engram_proj, &g.engram_gate,
+            ]);
         }
         all_g.extend([
             &self.g_aux_norm, &self.g_w_aux, &self.g_w_lif_gate,
@@ -934,13 +1008,16 @@ impl GaloisHNetTrainer {
         ]);
         for g in &self.g_trunk {
             all_g.extend([
-                &g.norm1, &g.qkv_w, &g.q_norm, &g.k_norm,
+                &g.norm1, &g.qkv_w, &g.q_norm, &g.k_norm, &g.v_res_alpha,
                 &g.ks_w, &g.beta_w, &g.gate_w,
                 &g.out_proj_w, &g.norm2, &g.w1, &g.w2,
             ]);
         }
         for g in &self.g_dec {
-            all_g.extend([&g.norm1, &g.canon_w, &g.norm2, &g.w1, &g.w2, &g.engram_proj, &g.engram_gate]);
+            all_g.extend([
+                &g.norm1, &g.qkv_w, &g.q_norm, &g.k_norm, &g.out_proj_w, &g.canon_w,
+                &g.norm2, &g.w1, &g.w2, &g.engram_proj, &g.engram_gate,
+            ]);
         }
         all_g.push(&self.g_norm_f);
 
@@ -983,19 +1060,20 @@ impl GaloisHNetTrainer {
         let m_max = (l / CHUNK_RATIO).max(64);
 
         let mut x = backend::embed_lookup(&self.tok_emb, tokens, dl);
-        let eg_ids = hash_byte_engram(tokens, 1, l, self.engram_n_slots);
-        let eraw = gather_engram4(&self.engram_tables, &eg_ids, l, self.engram_hd);
+        let eg_idx4 = hash_byte_engram_flat(tokens, 1, l, self.engram_n_slots);
+        let eraw = backend::engram4_gather(&self.engram_tables, &eg_idx4, l, self.engram_hd);
         for b in &self.enc_blocks {
-            let (nx, _) = Self::fwd_slim(b, &eraw, &x, 1, l);
+            let (nx, _) = Self::fwd_local(b, &eraw, &x, 1, l);
             x = nx;
         }
         let x_enc = x;
 
         let h_aux = backend::rmsnorm(&x_enc, &self.aux_norm, l, dl, 1e-6);
-        let aux_logits_cpu = backend::linear(&h_aux, &self.w_aux, l, dl, 256).to_vec();
+        let aux_logits = backend::linear(&h_aux, &self.w_aux, l, dl, 256);
+        let surp_cpu = backend::byte_surprisal_causal(&aux_logits, tokens, 1, l);
         let lif_gate_cpu = backend::linear(&h_aux, &self.w_lif_gate, l, dl, 1).to_vec();
         let (sel_idx, p_sel, chunk_of_tok, seq_offs, _m_counts, span_h0, span_h1, _, _) =
-            self.run_surprisal_lif_router(tokens, &aux_logits_cpu, &lif_gate_cpu, 1, l, m_max);
+            self.run_surprisal_lif_router(tokens, &surp_cpu, &lif_gate_cpu, 1, l, m_max);
 
         let c_byte = backend::gather_rows(&x_enc, &sel_idx, dl);
         let c_up = backend::linear(&c_byte, &self.w_up, m_max, dl, dt);
@@ -1003,11 +1081,13 @@ impl GaloisHNetTrainer {
         let s1 = backend::gather_rows(&self.span_tables[1], &span_h1, self.span_hd);
         let s_raw = backend::concat_halves(&s0, &s1, m_max, self.span_hd);
         let s_proj = backend::linear(&s_raw, &self.w_span_proj, m_max, 2 * self.span_hd, dt);
-        let mut c = backend::vec_scale_add_fwd(&c_up, &s_proj, &self.span_gate, m_max, dt);
+        let mut c = backend::ctx_gate_add_fwd(&c_up, &c_up, &s_proj, &self.span_gate, m_max, dt);
 
-        for b in &self.trunk_blocks {
-            let (nc, _) = Self::fwd_trunk(b, &c, 1, m_max);
+        let mut v_first: Option<Buf> = None;
+        for (i, b) in self.trunk_blocks.iter().enumerate() {
+            let (nc, _, vr) = Self::fwd_trunk(b, &c, 1, m_max, if i > 0 { v_first.as_ref() } else { None });
             c = nc;
+            if i == 0 { v_first = Some(vr); }
         }
         let p_sel_buf = Buf::from_slice(&p_sel);
         let c_bar = backend::hnet_ema_fwd(&c, &p_sel_buf, &seq_offs, 1, dt);
@@ -1016,7 +1096,7 @@ impl GaloisHNetTrainer {
         let mut x_dec = backend::vec_scale_add_fwd(&x_enc, &c_full, &self.coarse_scale, l, dl);
 
         for b in &self.dec_blocks {
-            let (nx, _) = Self::fwd_slim(b, &eraw, &x_dec, 1, l);
+            let (nx, _) = Self::fwd_local(b, &eraw, &x_dec, 1, l);
             x_dec = nx;
         }
         let h_f = backend::rmsnorm(&x_dec, &self.norm_f, l, dl, 1e-6);
@@ -1048,6 +1128,6 @@ mod tests {
         }
         let val = tr.eval_loss(&x[..seq_len], &y[..seq_len]);
         eprintln!("val_loss={:.4}", val);
-        assert!(val.is_finite(), "val_loss became non-finite: {}", val);
+        assert!(val.is_finite() && val > 0.0, "val_loss invalid: {}", val);
     }
 }
