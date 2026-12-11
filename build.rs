@@ -14,6 +14,7 @@ const CUDA_SOURCES: &[&str] = &[
     "kernels/mes_kv.cu",
     "kernels/infer_kernels.cu",
     "kernels/gga.cu",
+    "kernels/arch_arena.cu",
 ];
 
 fn mtime(p: &Path) -> Option<SystemTime> {

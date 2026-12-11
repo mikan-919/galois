@@ -370,4 +370,69 @@
             d_q: *mut f32, d_k: *mut f32, d_v: *mut f32, d_u_raw: *mut f32,
             b: i32, t: i32, g: i32,
         );
+        pub fn galois_cuda_l2_norm_hd_fwd_f32(
+            x: *const f32, y: *mut f32, inv_norm: *mut f32, n: i32, hd: i32, eps: f32,
+        );
+        pub fn galois_cuda_l2_norm_hd_bwd_f32(
+            y: *const f32, inv_norm: *const f32, dy: *const f32, dx: *mut f32, n: i32, hd: i32,
+        );
+        pub fn galois_cuda_dpb_fa_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, gamma: *const f32,
+            o: *mut f32, o_pos: *mut f32, o_neg: *mut f32, z_pos: *mut f32, z_neg: *mut f32,
+            b: i32, t: i32, h: i32, hd: i32, scale: f32, eps: f32,
+        );
+        pub fn galois_cuda_dpb_fa_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, gamma: *const f32,
+            o_pos: *const f32, o_neg: *const f32, z_pos: *const f32, z_neg: *const f32,
+            do_: *const f32, dq: *mut f32, dk: *mut f32, dv: *mut f32, dgamma: *mut f32,
+            b: i32, t: i32, h: i32, hd: i32, scale: f32,
+        );
+        pub fn galois_cuda_crea_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, b_inj: *const f32, g_raw: *const f32,
+            z: *mut f32, h_tanh: *mut f32, a_mat: *mut f32,
+            b: i32, t: i32, h: i32, hd: i32, scale: f32,
+        );
+        pub fn galois_cuda_crea_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, a_mat: *const f32,
+            z: *const f32, h_tanh: *const f32, g_raw: *const f32, dz: *const f32,
+            dq: *mut f32, dk: *mut f32, dv: *mut f32, db_inj: *mut f32, d_g_raw: *mut f32,
+            b: i32, t: i32, h: i32, hd: i32, scale: f32,
+        );
+        pub fn galois_cuda_masked_sdpa_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, active_mask: *const f32,
+            o: *mut f32, lse: *mut f32, b: i32, t: i32, h: i32, hd: i32, scale: f32,
+        );
+        pub fn galois_cuda_masked_sdpa_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, o: *const f32, lse: *const f32,
+            do_: *const f32, active_mask: *const f32,
+            dq: *mut f32, dk: *mut f32, dv: *mut f32, b: i32, t: i32, h: i32, hd: i32, scale: f32,
+        );
+        pub fn galois_cuda_asqe_update_fwd_f32(
+            s_in: *const f32, cand: *const f32, alpha_raw: *const f32, active_in: *const f32,
+            s_out: *mut f32, active_out: *mut f32, bt: i32, h: i32, hd: i32, tau: f32,
+        );
+        pub fn galois_cuda_asqe_update_bwd_f32(
+            s_in: *const f32, cand: *const f32, alpha_raw: *const f32, active_in: *const f32,
+            ds_out: *const f32, ds_in: *mut f32, dcand: *mut f32, dalpha_raw: *mut f32,
+            bt: i32, h: i32, hd: i32,
+        );
+        pub fn galois_cuda_tri_delta_tpr_fwd_f32(
+            r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
+            gamma: *const f32, beta: *const f32, y: *mut f32, s_ckpt: *mut f32,
+            b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_tri_delta_tpr_bwd_f32(
+            r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
+            gamma: *const f32, beta: *const f32, s_ckpt: *const f32, dy: *const f32,
+            dr1: *mut f32, dr2: *mut f32, dq1: *mut f32, dq2: *mut f32, df: *mut f32,
+            dgamma: *mut f32, dbeta: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_ws_dps_fwd_f32(
+            v: *const f32, gates_raw: *const f32, y: *mut f32, s_ckpt: *mut f32,
+            b: i32, t: i32, h: i32, hd: i32,
+        );
+        pub fn galois_cuda_ws_dps_bwd_f32(
+            v: *const f32, gates_raw: *const f32, s_ckpt: *const f32, dy: *const f32,
+            dv: *mut f32, d_gates_raw: *mut f32, b: i32, t: i32, h: i32, hd: i32,
+        );
     }

@@ -1,0 +1,1139 @@
+//! 5-Architecture Arena: Unified Synthetic Capability & Iso-Param Wall-Clock LM Benchmark
+//!
+//! Contenders (all backed by verified custom CUDA C++ kernels):
+//!   0. Baseline (RoPE + FA2)
+//!   1. Hybrid GGA-50% (SO(8) 2-Householder Gauge-Transport Attention)
+//!   2. DPB-FA (Dual-Polarity Bilinear FlashAttention, ReLU^2 +/- channels, zero exp)
+//!   3. CREA (Causal Resolvent Equilibrium Attention, exact nilpotent fixed-point + IFT)
+//!   4. ASQE (Adaptive Slot-Query Equilibrium, active-token masked SDPA + contractive halting)
+//!   5. Tri-Delta TPR (3rd-Order Kronecker Delta-Rule TPR, hd=16, 16x256 register state)
+//!   6. WS-DPS (Warp-Shift Differentiable Pushdown Scan, D=32 warp-shuffle stack)
+
+use std::time::Instant;
+
+use crate::backend::{self, Buf};
+use crate::data::TokenShard;
+use crate::model::Rng;
+
+fn clone_buf(b: &Buf) -> Buf {
+    let mut out = Buf::uninit(b.len());
+    out.copy_range_from(0, b, 0, b.len());
+    out
+}
+
+// =============================================================================
+// Parameter & Optimizer Helper
+// =============================================================================
+
+struct Param {
+    w: Buf,
+    g: Buf,
+    m: Buf,
+    v: Buf,
+}
+
+impl Param {
+    fn new(w: Buf) -> Self {
+        let n = w.len();
+        Self { w, g: Buf::zeros(n), m: Buf::zeros(n), v: Buf::zeros(n) }
+    }
+    fn zero_grad(&mut self) { self.g.zero_fill(); }
+    fn step(&mut self, lr: f32, wd: f32, step: usize, gscale: f32) {
+        backend::adamw_step(&mut self.w, &self.g, &mut self.m, &mut self.v, lr, 0.9, 0.95, 1e-8, wd, step, gscale);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LayerKind {
+    Baseline,
+    Gga,
+    DpbFa,
+    Crea,
+    Asqe { k_max: usize, tau: f32 },
+    TriDeltaTpr,
+    WsDps,
+}
+
+struct ArenaBlock {
+    kind: LayerKind,
+    use_rope: bool,
+    ffn_d: usize,
+    norm1: Param,
+    w_main: Param,
+    q_norm: Option<Param>,
+    k_norm: Option<Param>,
+    extra1: Option<Param>,
+    extra2: Option<Param>,
+    extra3: Option<Param>,
+    extra4: Option<Param>,
+    o_w: Param,
+    norm2: Param,
+    ffn_w1: Param,
+    ffn_w2: Param,
+}
+
+struct AsqeStepTape {
+    s_in: Buf,
+    q_hat: Buf,
+    q_inv: Buf,
+    q_rope: Buf,
+    r: Buf,
+    lse: Buf,
+    cand: Buf,
+    alpha_raw: Buf,
+    active_in: Buf,
+}
+
+enum MixerTape {
+    Baseline {
+        q_pre: Buf, k_pre: Buf, v_pre: Buf,
+        q_attn: Buf, k_attn: Buf,
+        o_attn: Buf, lse: Buf,
+    },
+    Gga {
+        q_pre: Buf, k_pre: Buf, v_pre: Buf,
+        q_normed: Buf, k_normed: Buf,
+        u_raw: Buf, u_all: Buf,
+        q_attn: Buf, k_attn: Buf, v_attn: Buf,
+        o_attn: Buf, lse: Buf,
+    },
+    DpbFa {
+        q_pre: Buf, k_pre: Buf, v_pre: Buf,
+        q_attn: Buf, k_attn: Buf,
+        o_pos: Buf, o_neg: Buf, z_pos: Buf, z_neg: Buf,
+    },
+    Crea {
+        q_pre: Buf, k_pre: Buf, v_pre: Buf,
+        q_attn: Buf, k_attn: Buf,
+        g_raw: Buf, z: Buf, h_tanh: Buf, a_mat: Buf,
+    },
+    Asqe {
+        k_pre: Buf, v_pre: Buf,
+        k_attn: Buf,
+        steps: Vec<AsqeStepTape>,
+    },
+    TriDeltaTpr {
+        r1: Buf, r1_inv: Buf, r2: Buf, r2_inv: Buf,
+        q1: Buf, q1_inv: Buf, q2: Buf, q2_inv: Buf,
+        f: Buf, gamma: Buf, beta: Buf, s_ckpt: Buf,
+    },
+    WsDps {
+        v: Buf, gates_raw: Buf, s_ckpt: Buf,
+    },
+}
+
+struct ArenaTape {
+    x_in: Buf,
+    h1: Buf,
+    mixer: MixerTape,
+    o_post: Buf,
+    x_mid: Buf,
+    h2: Buf,
+    f1: Buf,
+    f_act: Buf,
+}
+
+struct ArenaLM {
+    out_vocab: usize,
+    dim: usize,
+    n_heads: usize,
+    head_dim: usize,
+    emb: Param,
+    blocks: Vec<ArenaBlock>,
+    norm_f: Param,
+    head_w: Param,
+}
+
+fn layer_mixer_params(kind: LayerKind, d: usize, h: usize) -> usize {
+    let hd = d / h;
+    match kind {
+        LayerKind::Baseline => 3 * d * d + 2 * hd + d * d,
+        LayerKind::Gga => 3 * d * d + 2 * hd + 2 * d * d + d * d,
+        LayerKind::DpbFa => 3 * d * d + 2 * hd + h * hd + d * d,
+        LayerKind::Crea => 3 * d * d + 2 * hd + d * d + d * h + d * d,
+        LayerKind::Asqe { .. } => 3 * d * d + 2 * hd + 2 * d * d + 2 * d * h + d * d,
+        LayerKind::TriDeltaTpr => 5 * d * d + d * (2 * (d / 16)) + d * d,
+        LayerKind::WsDps => d * d + d * (3 * h) + d * d,
+    }
+}
+
+fn iso_ffn_d(kind: LayerKind, d: usize, h: usize, target_ffn_mult: usize) -> usize {
+    let base_total = layer_mixer_params(LayerKind::Baseline, d, h) + 2 * d * (target_ffn_mult * d);
+    let my_mix = layer_mixer_params(kind, d, h);
+    let rem = base_total.saturating_sub(my_mix);
+    let raw = rem / (2 * d);
+    ((raw + 15) / 16 * 16).max(d)
+}
+
+impl ArenaLM {
+    fn new(
+        in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize,
+        layers: &[(LayerKind, bool, usize)], seed: u64,
+    ) -> Self {
+        assert_eq!(dim % n_heads, 0);
+        let head_dim = dim / n_heads;
+        let n_layers = layers.len();
+        let mut rng = Rng::new(seed);
+        let std_d = 1.0 / (dim as f32).sqrt();
+        let std_out = std_d / (2.0 * n_layers as f32).sqrt();
+
+        let emb = Param::new(rng.normal_buf(in_vocab * dim, 0.05));
+        let mut blocks = Vec::with_capacity(n_layers);
+
+        for &(kind, use_rope, ffn_d) in layers {
+            let norm1 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+            let (w_main, q_norm, k_norm, extra1, extra2, extra3, extra4) = match kind {
+                LayerKind::Baseline => (
+                    Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    None, None, None, None,
+                ),
+                LayerKind::Gga => (
+                    Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(rng.normal_buf(dim * 2 * dim, 0.05 * std_d))),
+                    None, None, None,
+                ),
+                LayerKind::DpbFa => (
+                    Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![0.1f32; dim]))),
+                    None, None, None,
+                ),
+                LayerKind::Crea => (
+                    Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(rng.normal_buf(dim * dim, 0.2 * std_d))),
+                    Some(Param::new(rng.normal_buf(dim * n_heads, 0.1 * std_d))),
+                    None, None,
+                ),
+                LayerKind::Asqe { .. } => (
+                    Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(Buf::from_slice(&vec![1.0f32; head_dim]))),
+                    Some(Param::new(rng.normal_buf(dim * dim, 0.5 * std_d))),
+                    Some(Param::new(rng.normal_buf(dim * dim, 0.5 * std_d))),
+                    Some(Param::new(rng.normal_buf(dim * n_heads, 0.1 * std_d))),
+                    Some(Param::new(rng.normal_buf(dim * n_heads, 0.1 * std_d))),
+                ),
+                LayerKind::TriDeltaTpr => {
+                    let h_tpr = dim / 16;
+                    (
+                        Param::new(rng.normal_buf(dim * 5 * dim, std_d)),
+                        None, None,
+                        Some(Param::new(rng.normal_buf(dim * 2 * h_tpr, 0.1 * std_d))),
+                        None, None, None,
+                    )
+                }
+                LayerKind::WsDps => (
+                    Param::new(rng.normal_buf(dim * dim, std_d)),
+                    None, None,
+                    Some(Param::new(rng.normal_buf(dim * 3 * n_heads, 0.1 * std_d))),
+                    None, None, None,
+                ),
+            };
+            let o_w = Param::new(rng.normal_buf(dim * dim, std_out));
+            let norm2 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+            let ffn_w1 = Param::new(rng.normal_buf(dim * ffn_d, std_d));
+            let ffn_w2 = Param::new(rng.normal_buf(ffn_d * dim, 1.0 / (ffn_d as f32 * 2.0 * n_layers as f32).sqrt()));
+            blocks.push(ArenaBlock {
+                kind, use_rope, ffn_d, norm1, w_main, q_norm, k_norm,
+                extra1, extra2, extra3, extra4, o_w, norm2, ffn_w1, ffn_w2,
+            });
+        }
+        let norm_f = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+        let head_w = Param::new(rng.normal_buf(dim * out_vocab, std_d));
+        Self { out_vocab, dim, n_heads, head_dim, emb, blocks, norm_f, head_w }
+    }
+
+    fn param_count(&self) -> usize {
+        let mut n = self.emb.w.len() + self.norm_f.w.len() + self.head_w.w.len();
+        for b in &self.blocks {
+            n += b.norm1.w.len() + b.w_main.w.len() + b.o_w.w.len()
+                + b.norm2.w.len() + b.ffn_w1.w.len() + b.ffn_w2.w.len();
+            if let Some(ref p) = b.q_norm { n += p.w.len(); }
+            if let Some(ref p) = b.k_norm { n += p.w.len(); }
+            if let Some(ref p) = b.extra1 { n += p.w.len(); }
+            if let Some(ref p) = b.extra2 { n += p.w.len(); }
+            if let Some(ref p) = b.extra3 { n += p.w.len(); }
+            if let Some(ref p) = b.extra4 { n += p.w.len(); }
+        }
+        n
+    }
+
+    fn zero_grad(&mut self) {
+        self.emb.zero_grad();
+        for b in &mut self.blocks {
+            b.norm1.zero_grad();
+            b.w_main.zero_grad();
+            if let Some(ref mut p) = b.q_norm { p.zero_grad(); }
+            if let Some(ref mut p) = b.k_norm { p.zero_grad(); }
+            if let Some(ref mut p) = b.extra1 { p.zero_grad(); }
+            if let Some(ref mut p) = b.extra2 { p.zero_grad(); }
+            if let Some(ref mut p) = b.extra3 { p.zero_grad(); }
+            if let Some(ref mut p) = b.extra4 { p.zero_grad(); }
+            b.o_w.zero_grad();
+            b.norm2.zero_grad();
+            b.ffn_w1.zero_grad();
+            b.ffn_w2.zero_grad();
+        }
+        self.norm_f.zero_grad();
+        self.head_w.zero_grad();
+    }
+
+    fn forward_logits(&self, tokens: &[usize], batch: usize, seq_len: usize) -> (Buf, Buf, Buf, Vec<ArenaTape>, f32) {
+        let rows = batch * seq_len;
+        let d = self.dim;
+        let h = self.n_heads;
+        let hd = self.head_dim;
+        let mut x = backend::embed_lookup(&self.emb.w, tokens, d);
+        let mut tapes = Vec::with_capacity(self.blocks.len());
+        let mut asqe_depth_sum = 0.0f32;
+        let mut asqe_layers = 0usize;
+
+        for blk in &self.blocks {
+            let x_in = clone_buf(&x);
+            let h1 = backend::rmsnorm(&x_in, &blk.norm1.w, rows, d, 1e-6);
+
+            let (o_post, mixer) = match blk.kind {
+                LayerKind::Baseline => {
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let mut q_attn = backend::rmsnorm(&q_pre, &blk.q_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    let mut k_attn = backend::rmsnorm(&k_pre, &blk.k_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    if blk.use_rope {
+                        backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(&q_attn, &k_attn, &v_pre, batch, seq_len, h, hd, None);
+                    let o_post = clone_buf(&o_attn);
+                    (o_post, MixerTape::Baseline { q_pre, k_pre, v_pre, q_attn, k_attn, o_attn, lse })
+                }
+                LayerKind::Gga => {
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let q_normed = backend::rmsnorm(&q_pre, &blk.q_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    let k_normed = backend::rmsnorm(&k_pre, &blk.k_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    let u_raw = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * d);
+                    let (q_attn, k_attn, v_attn, u_all) = backend::gga_fwd(&q_normed, &k_normed, &v_pre, &u_raw, batch, seq_len, d);
+                    let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(&q_attn, &k_attn, &v_attn, batch, seq_len, h, hd, None);
+                    let o_post = backend::gga_push_fwd(&u_raw, &u_all, &o_attn, batch, seq_len, d);
+                    (o_post, MixerTape::Gga { q_pre, k_pre, v_pre, q_normed, k_normed, u_raw, u_all, q_attn, k_attn, v_attn, o_attn, lse })
+                }
+                LayerKind::DpbFa => {
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let mut q_attn = backend::rmsnorm(&q_pre, &blk.q_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    let mut k_attn = backend::rmsnorm(&k_pre, &blk.k_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    if blk.use_rope {
+                        backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let (o_post, o_pos, o_neg, z_pos, z_neg) =
+                        backend::dpb_fa_fwd(&q_attn, &k_attn, &v_pre, &blk.extra1.as_ref().unwrap().w, batch, seq_len, h, hd, 1e-4);
+                    (o_post, MixerTape::DpbFa { q_pre, k_pre, v_pre, q_attn, k_attn, o_pos, o_neg, z_pos, z_neg })
+                }
+                LayerKind::Crea => {
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let mut q_attn = backend::rmsnorm(&q_pre, &blk.q_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    let mut k_attn = backend::rmsnorm(&k_pre, &blk.k_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    if blk.use_rope {
+                        backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let b_inj = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, d);
+                    let g_raw = backend::linear(&h1, &blk.extra2.as_ref().unwrap().w, rows, d, h);
+                    let (z, h_tanh, a_mat) = backend::crea_fwd(&q_attn, &k_attn, &v_pre, &b_inj, &g_raw, batch, seq_len, h, hd);
+                    let o_post = clone_buf(&z);
+                    (o_post, MixerTape::Crea { q_pre, k_pre, v_pre, q_attn, k_attn, g_raw, z, h_tanh, a_mat })
+                }
+                LayerKind::Asqe { k_max, tau } => {
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q0_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let mut k_attn = backend::rmsnorm(&k_pre, &blk.k_norm.as_ref().unwrap().w, rows * h, hd, 1e-6);
+                    if blk.use_rope {
+                        let mut dummy = Buf::zeros(k_attn.len());
+                        backend::rope_qk_inplace_batched(&mut dummy, &mut k_attn, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let wr_w = &blk.extra1.as_ref().unwrap().w;
+                    let ws_w = &blk.extra2.as_ref().unwrap().w;
+                    let wa_s = &blk.extra3.as_ref().unwrap().w;
+                    let wa_r = &blk.extra4.as_ref().unwrap().w;
+
+                    let mut s_cur = clone_buf(&q0_pre);
+                    let mut active = Buf::from_slice(&vec![1.0f32; rows]);
+                    let mut steps = Vec::with_capacity(k_max);
+                    let mut active_sum = 0.0f32;
+
+                    for _k in 0..k_max {
+                        let (q_hat, q_inv) = backend::l2_norm_hd_fwd(&s_cur, rows * h, hd, 1e-6);
+                        let mut q_rope = clone_buf(&q_hat);
+                        if blk.use_rope {
+                            let mut dummy = Buf::zeros(q_rope.len());
+                            backend::rope_qk_inplace_batched(&mut q_rope, &mut dummy, batch, seq_len, h, hd, 0, 10000.0);
+                        }
+                        let (r, lse) = backend::masked_sdpa_fwd(&q_rope, &k_attn, &v_pre, &active, batch, seq_len, h, hd);
+                        let wr_r = backend::linear(&r, wr_w, rows, d, d);
+                        let ws_s = backend::linear(&s_cur, ws_w, rows, d, d);
+                        let cand1 = backend::axpy(&wr_r, &ws_s, 1.0);
+                        let cand = backend::axpy(&cand1, &q0_pre, 1.0);
+
+                        let ar_s = backend::linear(&s_cur, wa_s, rows, d, h);
+                        let ar_r = backend::linear(&r, wa_r, rows, d, h);
+                        let alpha_raw = backend::axpy(&ar_s, &ar_r, 1.0);
+
+                        let (s_next, active_next) = backend::asqe_update_fwd(&s_cur, &cand, &alpha_raw, &active, rows, h, hd, tau);
+                        if tau > 0.0 {
+                            let av = active.to_vec();
+                            active_sum += av.iter().sum::<f32>() / (rows as f32);
+                        } else {
+                            active_sum += 1.0;
+                        }
+                        steps.push(AsqeStepTape {
+                            s_in: s_cur, q_hat, q_inv, q_rope, r, lse, cand, alpha_raw, active_in: active,
+                        });
+                        s_cur = s_next;
+                        active = active_next;
+                    }
+                    asqe_depth_sum += active_sum;
+                    asqe_layers += 1;
+                    (s_cur, MixerTape::Asqe { k_pre, v_pre, k_attn, steps })
+                }
+                LayerKind::TriDeltaTpr => {
+                    let h_tpr = d / 16;
+                    let proj = backend::linear(&h1, &blk.w_main.w, rows, d, 5 * d);
+                    let p_vec = proj.to_vec();
+                    let mut r1_v = vec![0.0f32; rows * d];
+                    let mut r2_v = vec![0.0f32; rows * d];
+                    let mut q1_v = vec![0.0f32; rows * d];
+                    let mut q2_v = vec![0.0f32; rows * d];
+                    let mut f_v = vec![0.0f32; rows * d];
+                    for row in 0..rows {
+                        let base = row * 5 * d;
+                        r1_v[row * d..(row + 1) * d].copy_from_slice(&p_vec[base..base + d]);
+                        r2_v[row * d..(row + 1) * d].copy_from_slice(&p_vec[base + d..base + 2 * d]);
+                        q1_v[row * d..(row + 1) * d].copy_from_slice(&p_vec[base + 2 * d..base + 3 * d]);
+                        q2_v[row * d..(row + 1) * d].copy_from_slice(&p_vec[base + 3 * d..base + 4 * d]);
+                        f_v[row * d..(row + 1) * d].copy_from_slice(&p_vec[base + 4 * d..base + 5 * d]);
+                    }
+                    let (r1, r1_inv) = backend::l2_norm_hd_fwd(&Buf::from_slice(&r1_v), rows * h_tpr, 16, 1e-6);
+                    let (r2, r2_inv) = backend::l2_norm_hd_fwd(&Buf::from_slice(&r2_v), rows * h_tpr, 16, 1e-6);
+                    let (q1, q1_inv) = backend::l2_norm_hd_fwd(&Buf::from_slice(&q1_v), rows * h_tpr, 16, 1e-6);
+                    let (q2, q2_inv) = backend::l2_norm_hd_fwd(&Buf::from_slice(&q2_v), rows * h_tpr, 16, 1e-6);
+                    let f = Buf::from_slice(&f_v);
+
+                    let gates = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr).to_vec();
+                    let mut gam_v = vec![0.0f32; rows * h_tpr];
+                    let mut bet_v = vec![0.0f32; rows * h_tpr];
+                    for row in 0..rows {
+                        for hh in 0..h_tpr {
+                            let gr = gates[row * 2 * h_tpr + hh];
+                            let br = gates[row * 2 * h_tpr + h_tpr + hh];
+                            gam_v[row * h_tpr + hh] = 1.0 / (1.0 + (-(gr + 2.0)).exp());
+                            bet_v[row * h_tpr + hh] = 2.0 / (1.0 + (-br).exp());
+                        }
+                    }
+                    let gamma = Buf::from_slice(&gam_v);
+                    let beta = Buf::from_slice(&bet_v);
+                    let (y, s_ckpt) = backend::tri_delta_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr);
+                    (y, MixerTape::TriDeltaTpr { r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt })
+                }
+                LayerKind::WsDps => {
+                    let v = backend::linear(&h1, &blk.w_main.w, rows, d, d);
+                    let gates_raw = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 3 * h);
+                    let (y, s_ckpt) = backend::ws_dps_fwd(&v, &gates_raw, batch, seq_len, h, hd);
+                    (y, MixerTape::WsDps { v, gates_raw, s_ckpt })
+                }
+            };
+
+            let o_proj = backend::linear(&o_post, &blk.o_w.w, rows, d, d);
+            let x_mid = backend::axpy(&x_in, &o_proj, 1.0);
+
+            let h2 = backend::rmsnorm(&x_mid, &blk.norm2.w, rows, d, 1e-6);
+            let f1 = backend::linear(&h2, &blk.ffn_w1.w, rows, d, blk.ffn_d);
+            let f_act = backend::relu2(&f1);
+            let f2 = backend::linear(&f_act, &blk.ffn_w2.w, rows, blk.ffn_d, d);
+            let x_out = backend::axpy(&x_mid, &f2, 1.0);
+
+            tapes.push(ArenaTape { x_in, h1, mixer, o_post, x_mid, h2, f1, f_act });
+            x = x_out;
+        }
+
+        let x_f = backend::rmsnorm(&x, &self.norm_f.w, rows, d, 1e-6);
+        let logits = backend::linear(&x_f, &self.head_w.w, rows, d, self.out_vocab);
+        let avg_depth = if asqe_layers > 0 { asqe_depth_sum / asqe_layers as f32 } else { 1.0 };
+        (logits, x, x_f, tapes, avg_depth)
+    }
+
+    fn backward(&mut self, tokens: &[usize], batch: usize, seq_len: usize, dlogits: &Buf, x_pre_nf: &Buf, x_f: &Buf, tapes: &[ArenaTape]) {
+        let rows = batch * seq_len;
+        let d = self.dim;
+        let h = self.n_heads;
+        let hd = self.head_dim;
+
+        let dx_f = backend::linear_backward(dlogits, x_f, &self.head_w.w, &mut self.head_w.g, rows, d, self.out_vocab);
+        let mut dx = backend::rmsnorm_backward(x_pre_nf, &self.norm_f.w, &dx_f, &mut self.norm_f.g, rows, d, 1e-6);
+
+        for l in (0..self.blocks.len()).rev() {
+            let blk = &mut self.blocks[l];
+            let tp = &tapes[l];
+
+            let df_act = backend::linear_backward(&dx, &tp.f_act, &blk.ffn_w2.w, &mut blk.ffn_w2.g, rows, blk.ffn_d, d);
+            let df1 = backend::relu2_backward(&tp.f1, &df_act);
+            let dh2 = backend::linear_backward(&df1, &tp.h2, &blk.ffn_w1.w, &mut blk.ffn_w1.g, rows, d, blk.ffn_d);
+            let dx_mid_norm = backend::rmsnorm_backward(&tp.x_mid, &blk.norm2.w, &dh2, &mut blk.norm2.g, rows, d, 1e-6);
+            let dx_mid = backend::axpy(&dx, &dx_mid_norm, 1.0);
+
+            let do_post = backend::linear_backward(&dx_mid, &tp.o_post, &blk.o_w.w, &mut blk.o_w.g, rows, d, d);
+
+            let dh1 = match (&blk.kind, &tp.mixer) {
+                (LayerKind::Baseline, MixerTape::Baseline { q_pre, k_pre, v_pre, q_attn, k_attn, o_attn, lse }) => {
+                    let (mut dq, mut dk, dv) = backend::online_sdpa_backward_batched(q_attn, k_attn, v_pre, o_attn, &do_post, lse, batch, seq_len, h, hd, None);
+                    if blk.use_rope {
+                        backend::rope_qk_backward_inplace_batched(&mut dq, &mut dk, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let qn = blk.q_norm.as_mut().unwrap();
+                    let kn = blk.k_norm.as_mut().unwrap();
+                    let dq_pre = backend::rmsnorm_backward(q_pre, &qn.w, &dq, &mut qn.g, rows * h, hd, 1e-6);
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &kn.w, &dk, &mut kn.g, rows * h, hd, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv, rows, d);
+                    backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d)
+                }
+                (LayerKind::Gga, MixerTape::Gga { q_pre, k_pre, v_pre, q_normed, k_normed, u_raw, u_all, q_attn, k_attn, v_attn, o_attn, lse }) => {
+                    let do_tilde = backend::gga_push_bwd(u_raw, u_all, &do_post, batch, seq_len, d);
+                    let (dq_t, dk_t, dv_t) = backend::online_sdpa_backward_batched(q_attn, k_attn, v_attn, o_attn, &do_tilde, lse, batch, seq_len, h, hd, None);
+                    let (dq, dk, dv, du_raw) = backend::gga_bwd(q_normed, k_normed, v_pre, o_attn, u_raw, u_all, &do_post, &dq_t, &dk_t, &dv_t, batch, seq_len, d);
+                    let qn = blk.q_norm.as_mut().unwrap();
+                    let kn = blk.k_norm.as_mut().unwrap();
+                    let dq_pre = backend::rmsnorm_backward(q_pre, &qn.w, &dq, &mut qn.g, rows * h, hd, 1e-6);
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &kn.w, &dk, &mut kn.g, rows * h, hd, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv, rows, d);
+                    let dh1 = backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d);
+                    let uw = blk.extra1.as_mut().unwrap();
+                    let dh1_u = backend::linear_backward(&du_raw, &tp.h1, &uw.w, &mut uw.g, rows, d, 2 * d);
+                    backend::axpy(&dh1, &dh1_u, 1.0)
+                }
+                (LayerKind::DpbFa, MixerTape::DpbFa { q_pre, k_pre, v_pre, q_attn, k_attn, o_pos, o_neg, z_pos, z_neg }) => {
+                    let gam = blk.extra1.as_mut().unwrap();
+                    let (mut dq, mut dk, dv) = backend::dpb_fa_bwd(
+                        q_attn, k_attn, v_pre, &gam.w, o_pos, o_neg, z_pos, z_neg, &do_post, &mut gam.g, batch, seq_len, h, hd,
+                    );
+                    if blk.use_rope {
+                        backend::rope_qk_backward_inplace_batched(&mut dq, &mut dk, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let qn = blk.q_norm.as_mut().unwrap();
+                    let kn = blk.k_norm.as_mut().unwrap();
+                    let dq_pre = backend::rmsnorm_backward(q_pre, &qn.w, &dq, &mut qn.g, rows * h, hd, 1e-6);
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &kn.w, &dk, &mut kn.g, rows * h, hd, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv, rows, d);
+                    backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d)
+                }
+                (LayerKind::Crea, MixerTape::Crea { q_pre, k_pre, v_pre, q_attn, k_attn, g_raw, z, h_tanh, a_mat }) => {
+                    let (mut dq, mut dk, dv, db_inj, d_g_raw) =
+                        backend::crea_bwd(q_attn, k_attn, v_pre, a_mat, z, h_tanh, g_raw, &do_post, batch, seq_len, h, hd);
+                    if blk.use_rope {
+                        backend::rope_qk_backward_inplace_batched(&mut dq, &mut dk, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let qn = blk.q_norm.as_mut().unwrap();
+                    let kn = blk.k_norm.as_mut().unwrap();
+                    let dq_pre = backend::rmsnorm_backward(q_pre, &qn.w, &dq, &mut qn.g, rows * h, hd, 1e-6);
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &kn.w, &dk, &mut kn.g, rows * h, hd, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv, rows, d);
+                    let dh1 = backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d);
+                    let bw = blk.extra1.as_mut().unwrap();
+                    let dh1_b = backend::linear_backward(&db_inj, &tp.h1, &bw.w, &mut bw.g, rows, d, d);
+                    let gw = blk.extra2.as_mut().unwrap();
+                    let dh1_g = backend::linear_backward(&d_g_raw, &tp.h1, &gw.w, &mut gw.g, rows, d, h);
+                    let dh1 = backend::axpy(&dh1, &dh1_b, 1.0);
+                    backend::axpy(&dh1, &dh1_g, 1.0)
+                }
+                (LayerKind::Asqe { .. }, MixerTape::Asqe { k_pre, v_pre, k_attn, steps }) => {
+                    let mut ds_cur = do_post;
+                    let mut dq0 = Buf::zeros(rows * d);
+                    let mut dk_attn = Buf::zeros(rows * d);
+                    let mut dv = Buf::zeros(rows * d);
+                    let wr_w = blk.extra1.as_mut().unwrap();
+                    let ws_w = blk.extra2.as_mut().unwrap();
+                    let wa_s = blk.extra3.as_mut().unwrap();
+                    let wa_r = blk.extra4.as_mut().unwrap();
+
+                    for st in steps.iter().rev() {
+                        let (mut ds_in, dcand, dalpha_raw) =
+                            backend::asqe_update_bwd(&st.s_in, &st.cand, &st.alpha_raw, &st.active_in, &ds_cur, rows, h, hd);
+                        dq0 = backend::axpy(&dq0, &dcand, 1.0);
+                        let dr1 = backend::linear_backward(&dcand, &st.r, &wr_w.w, &mut wr_w.g, rows, d, d);
+                        let ds_ws = backend::linear_backward(&dcand, &st.s_in, &ws_w.w, &mut ws_w.g, rows, d, d);
+                        ds_in = backend::axpy(&ds_in, &ds_ws, 1.0);
+                        let ds_wa = backend::linear_backward(&dalpha_raw, &st.s_in, &wa_s.w, &mut wa_s.g, rows, d, h);
+                        let dr_wa = backend::linear_backward(&dalpha_raw, &st.r, &wa_r.w, &mut wa_r.g, rows, d, h);
+                        ds_in = backend::axpy(&ds_in, &ds_wa, 1.0);
+                        let dr = backend::axpy(&dr1, &dr_wa, 1.0);
+
+                        let mut dq_rope = backend::masked_sdpa_bwd_accum_kv(
+                            &st.q_rope, k_attn, v_pre, &st.r, &st.lse, &dr, &st.active_in,
+                            &mut dk_attn, &mut dv, batch, seq_len, h, hd,
+                        );
+                        if blk.use_rope {
+                            let mut dummy = Buf::zeros(dq_rope.len());
+                            backend::rope_qk_backward_inplace_batched(&mut dq_rope, &mut dummy, batch, seq_len, h, hd, 0, 10000.0);
+                        }
+                        let ds_q = backend::l2_norm_hd_bwd(&st.q_hat, &st.q_inv, &dq_rope, rows * h, hd);
+                        ds_cur = backend::axpy(&ds_in, &ds_q, 1.0);
+                    }
+                    dq0 = backend::axpy(&dq0, &ds_cur, 1.0);
+                    if blk.use_rope {
+                        let mut dummy = Buf::zeros(dk_attn.len());
+                        backend::rope_qk_backward_inplace_batched(&mut dummy, &mut dk_attn, batch, seq_len, h, hd, 0, 10000.0);
+                    }
+                    let kn = blk.k_norm.as_mut().unwrap();
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &kn.w, &dk_attn, &mut kn.g, rows * h, hd, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq0, &dk_pre, &dv, rows, d);
+                    backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d)
+                }
+                (LayerKind::TriDeltaTpr, MixerTape::TriDeltaTpr { r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt }) => {
+                    let h_tpr = d / 16;
+                    let (dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet) =
+                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, &do_post, batch, seq_len, h_tpr);
+                    let dr1 = backend::l2_norm_hd_bwd(r1, r1_inv, &dr1_n, rows * h_tpr, 16).to_vec();
+                    let dr2 = backend::l2_norm_hd_bwd(r2, r2_inv, &dr2_n, rows * h_tpr, 16).to_vec();
+                    let dq1 = backend::l2_norm_hd_bwd(q1, q1_inv, &dq1_n, rows * h_tpr, 16).to_vec();
+                    let dq2 = backend::l2_norm_hd_bwd(q2, q2_inv, &dq2_n, rows * h_tpr, 16).to_vec();
+                    let df_v = df.to_vec();
+                    let mut dproj = vec![0.0f32; rows * 5 * d];
+                    for row in 0..rows {
+                        let base = row * 5 * d;
+                        dproj[base..base + d].copy_from_slice(&dr1[row * d..(row + 1) * d]);
+                        dproj[base + d..base + 2 * d].copy_from_slice(&dr2[row * d..(row + 1) * d]);
+                        dproj[base + 2 * d..base + 3 * d].copy_from_slice(&dq1[row * d..(row + 1) * d]);
+                        dproj[base + 3 * d..base + 4 * d].copy_from_slice(&dq2[row * d..(row + 1) * d]);
+                        dproj[base + 4 * d..base + 5 * d].copy_from_slice(&df_v[row * d..(row + 1) * d]);
+                    }
+                    let dh1 = backend::linear_backward(&Buf::from_slice(&dproj), &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 5 * d);
+
+                    let gam_v = gamma.to_vec();
+                    let bet_v = beta.to_vec();
+                    let dg_v = dgam.to_vec();
+                    let db_v = dbet.to_vec();
+                    let mut dgates = vec![0.0f32; rows * 2 * h_tpr];
+                    for row in 0..rows {
+                        for hh in 0..h_tpr {
+                            let g = gam_v[row * h_tpr + hh];
+                            let s = bet_v[row * h_tpr + hh] * 0.5;
+                            dgates[row * 2 * h_tpr + hh] = dg_v[row * h_tpr + hh] * g * (1.0 - g);
+                            dgates[row * 2 * h_tpr + h_tpr + hh] = db_v[row * h_tpr + hh] * 2.0 * s * (1.0 - s);
+                        }
+                    }
+                    let gw = blk.extra1.as_mut().unwrap();
+                    let dh1_g = backend::linear_backward(&Buf::from_slice(&dgates), &tp.h1, &gw.w, &mut gw.g, rows, d, 2 * h_tpr);
+                    backend::axpy(&dh1, &dh1_g, 1.0)
+                }
+                (LayerKind::WsDps, MixerTape::WsDps { v, gates_raw, s_ckpt }) => {
+                    let (dv, dgates) = backend::ws_dps_bwd(v, gates_raw, s_ckpt, &do_post, batch, seq_len, h, hd);
+                    let dh1 = backend::linear_backward(&dv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, d);
+                    let gw = blk.extra1.as_mut().unwrap();
+                    let dh1_g = backend::linear_backward(&dgates, &tp.h1, &gw.w, &mut gw.g, rows, d, 3 * h);
+                    backend::axpy(&dh1, &dh1_g, 1.0)
+                }
+                _ => unreachable!(),
+            };
+
+            let dx_in_norm = backend::rmsnorm_backward(&tp.x_in, &blk.norm1.w, &dh1, &mut blk.norm1.g, rows, d, 1e-6);
+            dx = backend::axpy(&dx_mid, &dx_in_norm, 1.0);
+        }
+
+        backend::embed_backward(&dx, tokens, &mut self.emb.g, d);
+    }
+
+    fn step(&mut self, lr: f32, wd: f32, step: usize) {
+        let mut grad_refs: Vec<&Buf> = Vec::new();
+        grad_refs.push(&self.emb.g);
+        for b in &self.blocks {
+            grad_refs.push(&b.norm1.g);
+            grad_refs.push(&b.w_main.g);
+            if let Some(ref p) = b.q_norm { grad_refs.push(&p.g); }
+            if let Some(ref p) = b.k_norm { grad_refs.push(&p.g); }
+            if let Some(ref p) = b.extra1 { grad_refs.push(&p.g); }
+            if let Some(ref p) = b.extra2 { grad_refs.push(&p.g); }
+            if let Some(ref p) = b.extra3 { grad_refs.push(&p.g); }
+            if let Some(ref p) = b.extra4 { grad_refs.push(&p.g); }
+            grad_refs.push(&b.o_w.g);
+            grad_refs.push(&b.norm2.g);
+            grad_refs.push(&b.ffn_w1.g);
+            grad_refs.push(&b.ffn_w2.g);
+        }
+        grad_refs.push(&self.norm_f.g);
+        grad_refs.push(&self.head_w.g);
+        let gnorm = backend::global_grad_norm(&grad_refs, 1.0);
+        let gscale = if gnorm > 1.0 { 1.0 / gnorm } else { 1.0 };
+
+        self.emb.step(lr, wd, step, gscale);
+        for b in &mut self.blocks {
+            b.norm1.step(lr, 0.0, step, gscale);
+            b.w_main.step(lr, wd, step, gscale);
+            if let Some(ref mut p) = b.q_norm { p.step(lr, 0.0, step, gscale); }
+            if let Some(ref mut p) = b.k_norm { p.step(lr, 0.0, step, gscale); }
+            if let Some(ref mut p) = b.extra1 { p.step(lr, wd, step, gscale); }
+            if let Some(ref mut p) = b.extra2 { p.step(lr, wd, step, gscale); }
+            if let Some(ref mut p) = b.extra3 { p.step(lr, wd, step, gscale); }
+            if let Some(ref mut p) = b.extra4 { p.step(lr, wd, step, gscale); }
+            b.o_w.step(lr, wd, step, gscale);
+            b.norm2.step(lr, 0.0, step, gscale);
+            b.ffn_w1.step(lr, wd, step, gscale);
+            b.ffn_w2.step(lr, wd, step, gscale);
+        }
+        self.norm_f.step(lr, 0.0, step, gscale);
+        self.head_w.step(lr, wd, step, gscale);
+    }
+
+    fn train_step_masked(&mut self, tokens: &[usize], targets: &[Option<usize>], batch: usize, seq_len: usize, lr: f32, step: usize) -> (f32, f32, f32) {
+        self.zero_grad();
+        let (logits, x_pre, x_f, tapes, avg_depth) = self.forward_logits(tokens, batch, seq_len);
+        let lv = logits.to_vec();
+        let v = self.out_vocab;
+        let rows = batch * seq_len;
+        let mut dlogits = vec![0.0f32; rows * v];
+        let mut loss = 0.0f32;
+        let mut correct = 0usize;
+        let mut count = 0usize;
+        for i in 0..rows {
+            if let Some(tgt) = targets[i] {
+                let row = &lv[i * v..(i + 1) * v];
+                let mut mx = f32::NEG_INFINITY;
+                let mut argm = 0usize;
+                for (c, &val) in row.iter().enumerate() {
+                    if val > mx { mx = val; argm = c; }
+                }
+                if argm == tgt { correct += 1; }
+                let mut sum_e = 0.0f32;
+                for &val in row { sum_e += (val - mx).exp(); }
+                let log_z = mx + sum_e.ln();
+                loss += log_z - row[tgt];
+                count += 1;
+                for c in 0..v {
+                    let p = (row[c] - log_z).exp();
+                    dlogits[i * v + c] = p - if c == tgt { 1.0 } else { 0.0 };
+                }
+            }
+        }
+        let inv = 1.0 / (count.max(1) as f32);
+        for val in &mut dlogits { *val *= inv; }
+        let dlogits_buf = Buf::from_slice(&dlogits);
+        self.backward(tokens, batch, seq_len, &dlogits_buf, &x_pre, &x_f, &tapes);
+        self.step(lr, 0.01, step);
+        (loss * inv, correct as f32 / count.max(1) as f32, avg_depth)
+    }
+
+    fn eval_masked(&self, tokens: &[usize], targets: &[Option<usize>], batch: usize, seq_len: usize) -> (f32, f32) {
+        let (logits, _, _, _, avg_depth) = self.forward_logits(tokens, batch, seq_len);
+        let lv = logits.to_vec();
+        let v = self.out_vocab;
+        let mut correct = 0usize;
+        let mut count = 0usize;
+        for (i, tgt_opt) in targets.iter().enumerate() {
+            if let Some(tgt) = *tgt_opt {
+                let row = &lv[i * v..(i + 1) * v];
+                let mut mx = f32::NEG_INFINITY;
+                let mut argm = 0usize;
+                for (c, &val) in row.iter().enumerate() {
+                    if val > mx { mx = val; argm = c; }
+                }
+                if argm == tgt { correct += 1; }
+                count += 1;
+            }
+        }
+        (correct as f32 / count.max(1) as f32, avg_depth)
+    }
+}
+
+// =============================================================================
+// PART 1: Targeted Synthetic Capability Benchmarks (1-Layer Separation Tests)
+// =============================================================================
+
+/// Task 1 (DPB-FA): 1-Layer Relational XOR
+/// Single-token (Key in 0..8, Val in 0..2) -> vocab 0..16, query (Key_A, Key_B) -> vocab 16..80
+fn gen_relational_xor_batch(rng: &mut Rng, batch: usize, n_pairs: usize) -> (Vec<usize>, Vec<Option<usize>>, usize) {
+    let seq_len = n_pairs + 1;
+    let mut toks = Vec::with_capacity(batch * seq_len);
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let mut keys: Vec<usize> = (0..8).collect();
+        for i in 0..n_pairs {
+            let j = i + (rng.next_u64() as usize % (8 - i));
+            keys.swap(i, j);
+        }
+        let mut vals = Vec::with_capacity(n_pairs);
+        for i in 0..n_pairs {
+            let v = (rng.next_u64() as usize) & 1;
+            vals.push(v);
+            toks.push(keys[i] * 2 + v);
+        }
+        let ia = (rng.next_u64() as usize) % n_pairs;
+        let mut ib = (rng.next_u64() as usize) % (n_pairs - 1);
+        if ib >= ia { ib += 1; }
+        toks.push(16 + keys[ia] * 8 + keys[ib]);
+        tgts[b * seq_len + seq_len - 1] = Some(vals[ia] ^ vals[ib]);
+    }
+    (toks, tgts, seq_len)
+}
+
+/// Task 2 & 3 (CREA & ASQE): 1-Layer Multi-Hop Pointer Chasing with 2 Interleaved Chains (no positional cheat!)
+/// Nodes 0..12, Terminal Values 12..16 (4 classes). Edge token = u * 16 + dst (0..192), Query token = 192 + start_node (192..204).
+fn gen_pointer_chasing_batch(rng: &mut Rng, batch: usize, hops: usize, reverse: bool) -> (Vec<usize>, Vec<Option<usize>>, usize) {
+    let seq_len = hops * 2 + 1;
+    let mut toks = Vec::with_capacity(batch * seq_len);
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let mut nodes: Vec<usize> = (0..12).collect();
+        for i in 0..(2 * hops).min(12) {
+            let j = i + (rng.next_u64() as usize % (12 - i));
+            nodes.swap(i, j);
+        }
+        let val0 = (rng.next_u64() as usize) % 4;
+        let val1 = (rng.next_u64() as usize) % 4;
+        let mut c0 = Vec::with_capacity(hops);
+        let mut c1 = Vec::with_capacity(hops);
+        for h in 0..hops {
+            let d0 = if h + 1 == hops { 12 + val0 } else { nodes[h + 1] };
+            let d1 = if h + 1 == hops { 12 + val1 } else { nodes[hops + h + 1] };
+            c0.push(nodes[h] * 16 + d0);
+            c1.push(nodes[hops + h] * 16 + d1);
+        }
+        if reverse {
+            c0.reverse();
+            c1.reverse();
+        }
+        // Randomly interleave c0 and c1 while preserving each chain's internal order
+        let (mut i0, mut i1) = (0usize, 0usize);
+        while i0 < hops || i1 < hops {
+            let take0 = if i0 == hops {
+                false
+            } else if i1 == hops {
+                true
+            } else {
+                (rng.next_u64() & 1) == 0
+            };
+            if take0 { toks.push(c0[i0]); i0 += 1; } else { toks.push(c1[i1]); i1 += 1; }
+        }
+        let pick = (rng.next_u64() as usize) & 1;
+        if pick == 0 {
+            toks.push(192 + nodes[0]);
+            tgts[b * seq_len + seq_len - 1] = Some(val0);
+        } else {
+            toks.push(192 + nodes[hops]);
+            tgts[b * seq_len + seq_len - 1] = Some(val1);
+        }
+    }
+    (toks, tgts, seq_len)
+}
+
+/// Task 4 (Tri-Delta TPR): 2D Mutable Relational State Tracking ((E in 0..4, A in 0..4) -> V in 0..4)
+/// Single-token write = (E*4 + A)*4 + V (0..64), query = 64 + E*4 + A (64..80)
+fn gen_2d_mutable_state_batch(rng: &mut Rng, batch: usize, n_writes: usize) -> (Vec<usize>, Vec<Option<usize>>, usize) {
+    let seq_len = n_writes + 1;
+    let mut toks = Vec::with_capacity(batch * seq_len);
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let mut table = [[None::<usize>; 4]; 4];
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        for w in 0..n_writes {
+            let (e, a) = if w >= 4 && (rng.next_u64() & 1) == 0 {
+                written[(rng.next_u64() as usize) % written.len()]
+            } else {
+                let e = (rng.next_u64() as usize) % 4;
+                let a = (rng.next_u64() as usize) % 4;
+                if table[e][a].is_none() { written.push((e, a)); }
+                (e, a)
+            };
+            let v = (rng.next_u64() as usize) % 4;
+            table[e][a] = Some(v);
+            toks.push((e * 4 + a) * 4 + v);
+        }
+        let (qe, qa) = written[(rng.next_u64() as usize) % written.len()];
+        toks.push(64 + qe * 4 + qa);
+        tgts[b * seq_len + seq_len - 1] = table[qe][qa];
+    }
+    (toks, tgts, seq_len)
+}
+
+fn gen_dyck4_batch(rng: &mut Rng, batch: usize, seq_len: usize, min_peak: usize, max_depth: usize) -> (Vec<usize>, Vec<Option<usize>>, usize) {
+    let mut toks = Vec::with_capacity(batch * seq_len);
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let mut stack: Vec<usize> = Vec::new();
+        let mut seq = Vec::with_capacity(seq_len);
+        let mut peak_reached = false;
+        for t in 0..seq_len {
+            let rem = seq_len - t;
+            let must_close = stack.len() >= rem || stack.len() >= max_depth;
+            let must_open = stack.is_empty() || (!peak_reached && stack.len() < min_peak && rem > min_peak);
+            let do_open = if must_close {
+                false
+            } else if must_open {
+                true
+            } else {
+                (rng.next_u64() & 1) == 0
+            };
+            if do_open {
+                let br = (rng.next_u64() as usize) % 4;
+                stack.push(br);
+                if stack.len() >= min_peak { peak_reached = true; }
+                seq.push(br);
+            } else {
+                let br = stack.pop().unwrap();
+                if t > 0 {
+                    tgts[b * seq_len + t - 1] = Some(br);
+                }
+                seq.push(4 + br);
+            }
+        }
+        toks.extend_from_slice(&seq);
+    }
+    (toks, tgts, seq_len)
+}
+
+fn run_synth_suite() {
+    println!("==========================================================================================");
+    println!("  PART 1: TARGETED SYNTHETIC CAPABILITY SHOWDOWN (1-Layer Head-to-Head vs RoPE+FA2)");
+    println!("==========================================================================================");
+
+    println!("\n[Task 1] 1-Layer Relational XOR (6 KV pairs -> predict Val_A XOR Val_B, L=1, d=64, H=2)");
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("DPB-FA (Zero-exp)", LayerKind::DpbFa)] {
+        let mut m = ArenaLM::new(80, 2, 64, 2, &[(kind, false, 128)], 42);
+        let mut rng = Rng::new(1001);
+        for step in 1..=800 {
+            let (toks, tgts, sl) = gen_relational_xor_batch(&mut rng, 32, 6);
+            let lr = 4e-3 * (0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 800.0).cos())).max(0.1);
+            m.train_step_masked(&toks, &tgts, 32, sl, lr, step);
+        }
+        let mut erng = Rng::new(9001);
+        let (et, eg, sl) = gen_relational_xor_batch(&mut erng, 256, 6);
+        let (acc, _) = m.eval_masked(&et, &eg, 256, sl);
+        println!("  {:<26} | Eval Acc = {:6.2}% (random=50.0%)", label, acc * 100.0);
+    }
+
+    println!("\n[Task 2] 1-Layer Causal-Order 4-Hop Pointer Chasing (2 interleaved chains, train H=4, OOD H=6, L=1, d=64)");
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("CREA (Nilpotent IFT)", LayerKind::Crea)] {
+        let mut m = ArenaLM::new(204, 4, 64, 2, &[(kind, false, 128)], 42);
+        let mut rng = Rng::new(2002);
+        for step in 1..=900 {
+            let (toks, tgts, sl) = gen_pointer_chasing_batch(&mut rng, 32, 4, false);
+            let lr = 4e-3 * (0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 900.0).cos())).max(0.1);
+            m.train_step_masked(&toks, &tgts, 32, sl, lr, step);
+        }
+        let mut erng = Rng::new(9002);
+        let (et4, eg4, sl4) = gen_pointer_chasing_batch(&mut erng, 256, 4, false);
+        let (acc4, _) = m.eval_masked(&et4, &eg4, 256, sl4);
+        let (et6, eg6, sl6) = gen_pointer_chasing_batch(&mut erng, 256, 6, false);
+        let (acc6, _) = m.eval_masked(&et6, &eg6, 256, sl6);
+        println!("  {:<26} | H=4 Acc = {:6.2}% | Zero-Shot H=6 = {:6.2}% (random=25.0%)", label, acc4 * 100.0, acc6 * 100.0);
+    }
+
+    println!("\n[Task 3] 1-Layer Reverse-Order 3-Hop Pointer Chasing (2 interleaved chains, L=1, d=64, H=2)");
+    for &(label, kind) in &[
+        ("Baseline (RoPE+FA2)", LayerKind::Baseline),
+        ("CREA (Causal-only)", LayerKind::Crea),
+        ("ASQE (K=5, tau=0.05)", LayerKind::Asqe { k_max: 5, tau: 0.05 }),
+    ] {
+        let mut m = ArenaLM::new(204, 4, 64, 2, &[(kind, false, 128)], 42);
+        let mut rng = Rng::new(3003);
+        for step in 1..=900 {
+            let (toks, tgts, sl) = gen_pointer_chasing_batch(&mut rng, 32, 3, true);
+            let lr = 4e-3 * (0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 900.0).cos())).max(0.1);
+            m.train_step_masked(&toks, &tgts, 32, sl, lr, step);
+        }
+        let mut erng = Rng::new(9003);
+        let (et, eg, sl) = gen_pointer_chasing_batch(&mut erng, 256, 3, true);
+        let (acc, depth) = m.eval_masked(&et, &eg, 256, sl);
+        println!("  {:<26} | Rev H=3 Acc = {:6.2}% | Avg K = {:.2} (random=25.0%)", label, acc * 100.0, depth);
+    }
+
+    println!("\n[Task 4] 1-Layer 2D Mutable Relational State Tracking (4x4 cells, 24 overwrites, OOD W=48, L=1, d=64)");
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("Tri-Delta TPR (hd=16)", LayerKind::TriDeltaTpr)] {
+        let mut m = ArenaLM::new(80, 4, 64, 4, &[(kind, true, 128)], 42);
+        let mut rng = Rng::new(4004);
+        for step in 1..=800 {
+            let (toks, tgts, sl) = gen_2d_mutable_state_batch(&mut rng, 32, 24);
+            let lr = 4e-3 * (0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 800.0).cos())).max(0.1);
+            m.train_step_masked(&toks, &tgts, 32, sl, lr, step);
+        }
+        let mut erng = Rng::new(9004);
+        let (et, eg, sl) = gen_2d_mutable_state_batch(&mut erng, 256, 24);
+        let (acc24, _) = m.eval_masked(&et, &eg, 256, sl);
+        let (et48, eg48, sl48) = gen_2d_mutable_state_batch(&mut erng, 256, 48);
+        let (acc48, _) = m.eval_masked(&et48, &eg48, 256, sl48);
+        println!("  {:<26} | W=24 Acc = {:6.2}% | Zero-Shot W=48 = {:6.2}% (random=25.0%)", label, acc24 * 100.0, acc48 * 100.0);
+    }
+
+    println!("\n[Task 5] 1-Layer Dyck-4 Bracket Depth Extrapolation (train D<=6, zero-shot D=14..20, L=1, d=64, H=2)");
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("WS-DPS (D=32 Stack)", LayerKind::WsDps)] {
+        let mut m = ArenaLM::new(8, 4, 64, 2, &[(kind, true, 128)], 42);
+        let mut rng = Rng::new(5005);
+        for step in 1..=500 {
+            let (toks, tgts, sl) = gen_dyck4_batch(&mut rng, 32, 32, 3, 6);
+            let lr = 3e-3 * (0.5 * (1.0 + (std::f32::consts::PI * step as f32 / 500.0).cos())).max(0.1);
+            m.train_step_masked(&toks, &tgts, 32, sl, lr, step);
+        }
+        let mut erng = Rng::new(9005);
+        let (et_id, eg_id, sl_id) = gen_dyck4_batch(&mut erng, 128, 32, 3, 6);
+        let (acc_id, _) = m.eval_masked(&et_id, &eg_id, 128, sl_id);
+        let (et_ood, eg_ood, sl_ood) = gen_dyck4_batch(&mut erng, 128, 64, 14, 20);
+        let (acc_ood, _) = m.eval_masked(&et_ood, &eg_ood, 128, sl_ood);
+        println!("  {:<26} | ID (D<=6) = {:6.2}% | OOD (D=14..20) = {:6.2}% (random=25.0%)", label, acc_id * 100.0, acc_ood * 100.0);
+    }
+}
+
+// =============================================================================
+// PART 2: Unified Iso-Param Equal Wall-Clock Natural Language BPB Arena
+// =============================================================================
+
+fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Option<usize>, dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize) {
+    let mut train_shard = TokenShard::open_u8(train_path).expect("Failed to open train.bin");
+    let mut val_shard = TokenShard::open_u8(val_path).expect("Failed to open val.bin");
+
+    let n_val_batches = 8;
+    let mut val_batches = Vec::with_capacity(n_val_batches);
+    let mut vrng = Rng::new(77777);
+    for _ in 0..n_val_batches {
+        let mut in_t = Vec::with_capacity(batch * seq_len);
+        let mut tg_t = Vec::with_capacity(batch * seq_len);
+        for _ in 0..batch {
+            let max_off = val_shard.num_tokens - (seq_len as u64 + 1);
+            let off = vrng.next_u64() % max_off;
+            let (seq, tgt) = val_shard.read_window(off, seq_len).unwrap();
+            in_t.extend_from_slice(&seq);
+            tg_t.extend_from_slice(&tgt);
+        }
+        val_batches.push((in_t, tg_t));
+    }
+
+    let make_full = |k: LayerKind, rope: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, rope, fd)).collect()
+    };
+    let make_hyb50 = |k: LayerKind, rope_k: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd_b = iso_ffn_d(LayerKind::Baseline, dim, n_heads, 4);
+        let fd_k = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|l| if l % 2 == 1 { (k, rope_k, fd_k) } else { (LayerKind::Baseline, true, fd_b) }).collect()
+    };
+
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = vec![
+        ("Baseline (RoPE + FA2)", make_full(LayerKind::Baseline, true)),
+        ("Hybrid GGA-50% (SO8)",  make_hyb50(LayerKind::Gga, false)),
+        ("DPB-FA (Full, 0-exp)",  make_full(LayerKind::DpbFa, true)),
+        ("CREA (Hybrid-50%)",     make_hyb50(LayerKind::Crea, true)),
+        ("ASQE (Hyb-50%, K=3)",   make_hyb50(LayerKind::Asqe { k_max: 3, tau: 0.08 }, true)),
+        ("Tri-Delta TPR (Full)",  make_full(LayerKind::TriDeltaTpr, false)),
+        ("Tri-Delta TPR (Hyb50)", make_hyb50(LayerKind::TriDeltaTpr, false)),
+        ("WS-DPS (Full, D=32)",   make_full(LayerKind::WsDps, false)),
+        ("WS-DPS (Hyb-50%)",      make_hyb50(LayerKind::WsDps, false)),
+    ];
+
+    if let Some(st) = fixed_steps {
+        println!("\n==========================================================================================================");
+        println!("  PART 2B: ISO-PARAM EQUAL-STEP NATURAL LANGUAGE BPB ({} steps/model, d={}, H={}, L={}, T={}, B={})",
+            st, dim, n_heads, n_layers, seq_len, batch);
+        println!("==========================================================================================================");
+    } else {
+        println!("\n==========================================================================================================");
+        println!("  PART 2: ISO-PARAM EQUAL WALL-CLOCK NATURAL LANGUAGE BPB ARENA ({:.0}s/model, d={}, H={}, L={}, T={}, B={})",
+            seconds, dim, n_heads, n_layers, seq_len, batch);
+        println!("==========================================================================================================");
+    }
+    println!("{:<24} | {:>6} | {:>7} | {:>9} | {:>8} | {:>8} | {:>8}",
+        "Architecture", "Params", "Steps", "Bytes/s", "Val BPB", "Delta", "Note");
+    println!("{}", "-".repeat(106));
+
+    let mut base_bpb = 0.0f32;
+    let lr_max = 3e-3f32;
+
+    for (idx, (label, layer_cfg)) in configs.iter().enumerate() {
+        let mut model = ArenaLM::new(256, 256, dim, n_heads, layer_cfg, 42);
+        let n_params = model.param_count();
+        let mut trng = Rng::new(12345);
+
+        let t0 = Instant::now();
+        let mut step = 0usize;
+        let mut depth_acc = 0.0f32;
+        let mut depth_cnt = 0usize;
+
+        while if let Some(max_st) = fixed_steps { step < max_st } else { t0.elapsed().as_secs_f64() < seconds } {
+            step += 1;
+            let frac = if let Some(max_st) = fixed_steps {
+                (step as f32 / max_st as f32).min(1.0)
+            } else {
+                (t0.elapsed().as_secs_f64() / seconds).min(1.0) as f32
+            };
+            let lr = if frac < 0.05 {
+                lr_max * (frac / 0.05).max(0.05)
+            } else {
+                let p = (frac - 0.05) / 0.95;
+                lr_max * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+
+            let mut in_t = Vec::with_capacity(batch * seq_len);
+            let mut tg_t = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let max_off = train_shard.num_tokens - (seq_len as u64 + 1);
+                let off = trng.next_u64() % max_off;
+                let (seq, tgt) = train_shard.read_window(off, seq_len).unwrap();
+                in_t.extend_from_slice(&seq);
+                tg_t.extend_from_slice(&tgt);
+            }
+
+            model.zero_grad();
+            let (logits, x_pre, x_f, tapes, avg_d) = model.forward_logits(&in_t, batch, seq_len);
+            depth_acc += avg_d;
+            depth_cnt += 1;
+            let (_loss, dlogits) = backend::cross_entropy(&logits, &tg_t, batch * seq_len, 256);
+            model.backward(&in_t, batch, seq_len, &dlogits, &x_pre, &x_f, &tapes);
+            model.step(lr, 0.01, step);
+        }
+        backend::sync();
+        let elapsed = t0.elapsed().as_secs_f64();
+        let bps = (step * batch * seq_len) as f64 / elapsed;
+
+        let mut val_loss = 0.0f32;
+        for (in_t, tg_t) in &val_batches {
+            let (logits, _, _, _, _) = model.forward_logits(in_t, batch, seq_len);
+            let (l, _) = backend::cross_entropy(&logits, tg_t, batch * seq_len, 256);
+            val_loss += l;
+        }
+        val_loss /= val_batches.len() as f32;
+        let val_bpb = val_loss / std::f32::consts::LN_2;
+        if idx == 0 { base_bpb = val_bpb; }
+        let delta = val_bpb - base_bpb;
+        let note = if label.contains("ASQE") {
+            format!("avgK={:.2}", depth_acc / depth_cnt.max(1) as f32)
+        } else {
+            String::new()
+        };
+        println!("{:<24} | {:>5.2}M | {:>7} | {:>9.0} | {:>8.4} | {:>+8.4} | {}",
+            label, n_params as f64 / 1e6, step, bps, val_bpb, delta, note);
+    }
+}
+
+pub fn run_arch_arena_cli(args: &[String]) {
+    let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
+    let mut seconds = 30.0f64;
+    let mut fixed_steps: Option<usize> = None;
+    let mut train_path = "/home/nixos/.hyph/data/train.bin".to_string();
+    let mut val_path = "/home/nixos/.hyph/data/val.bin".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" if i + 1 < args.len() => { seconds = args[i + 1].parse().unwrap(); i += 2; }
+            "--steps" if i + 1 < args.len() => { fixed_steps = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--train" if i + 1 < args.len() => { train_path = args[i + 1].clone(); i += 2; }
+            "--val" if i + 1 < args.len() => { val_path = args[i + 1].clone(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    if mode == "synth" || mode == "all" {
+        run_synth_suite();
+    }
+    if mode == "lm" || mode == "all" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, 512, 8);
+    }
+}

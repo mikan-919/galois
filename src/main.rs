@@ -1,4 +1,5 @@
 mod arena;
+mod arch_arena;
 mod backend;
 mod bench_cli;
 mod bpe;
@@ -1263,6 +1264,10 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "hnet-arena" {
         hnet_arena::run_hnet_arena_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "arch-arena" {
+        arch_arena::run_arch_arena_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "probe-merge" {

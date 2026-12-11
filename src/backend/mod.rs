@@ -4,6 +4,7 @@
 mod ffi;
 
 mod buf;
+mod ops_arena;
 mod ops_core;
 mod ops_experimental;
 mod ops_gdn;
@@ -11,11 +12,14 @@ mod ops_gga;
 mod ops_mes;
 
 #[cfg(all(test, feature = "cuda"))]
+mod arena_tests;
+#[cfg(all(test, feature = "cuda"))]
 mod gga_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod mes_kv_tests;
 
 pub use buf::*;
+pub use ops_arena::*;
 pub use ops_core::*;
 pub use ops_experimental::*;
 pub use ops_gdn::*;

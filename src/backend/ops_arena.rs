@@ -1,0 +1,320 @@
+use super::buf::Buf;
+#[cfg(feature = "cuda")]
+use super::ffi;
+
+pub const TPR_CHUNK: usize = 16;
+pub const DPS_CHUNK: usize = 32;
+pub const DPS_DEPTH: usize = 32;
+
+// =============================================================================
+// Per-Head L2 Normalization
+// =============================================================================
+
+pub fn l2_norm_hd_fwd(x: &Buf, n_rows: usize, hd: usize, eps: f32) -> (Buf, Buf) {
+    let mut y = Buf::uninit(n_rows * hd);
+    let mut inv = Buf::uninit(n_rows);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_l2_norm_hd_fwd_f32(
+            x.as_ptr(), y.as_mut_ptr(), inv.as_mut_ptr(), n_rows as i32, hd as i32, eps,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x, &mut y, &mut inv, eps); }
+    (y, inv)
+}
+
+pub fn l2_norm_hd_bwd(y: &Buf, inv: &Buf, dy: &Buf, n_rows: usize, hd: usize) -> Buf {
+    let mut dx = Buf::uninit(n_rows * hd);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_l2_norm_hd_bwd_f32(
+            y.as_ptr(), inv.as_ptr(), dy.as_ptr(), dx.as_mut_ptr(), n_rows as i32, hd as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (y, inv, dy, &mut dx); }
+    dx
+}
+
+// =============================================================================
+// 1. DPB-FA: Dual-Polarity Bilinear FlashAttention
+// =============================================================================
+
+pub fn dpb_fa_fwd(
+    q: &Buf, k: &Buf, v: &Buf, gamma: &Buf,
+    b: usize, t: usize, h: usize, hd: usize, eps: f32,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let total = b * t * h * hd;
+    let mut o = Buf::uninit(total);
+    let mut o_pos = Buf::uninit(total);
+    let mut o_neg = Buf::uninit(total);
+    let mut z_pos = Buf::uninit(b * h * t);
+    let mut z_neg = Buf::uninit(b * h * t);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_dpb_fa_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), gamma.as_ptr(),
+            o.as_mut_ptr(), o_pos.as_mut_ptr(), o_neg.as_mut_ptr(),
+            z_pos.as_mut_ptr(), z_neg.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32, scale, eps,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, gamma, &mut o, &mut o_pos, &mut o_neg, &mut z_pos, &mut z_neg, scale, eps); }
+    (o, o_pos, o_neg, z_pos, z_neg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dpb_fa_bwd(
+    q: &Buf, k: &Buf, v: &Buf, gamma: &Buf,
+    o_pos: &Buf, o_neg: &Buf, z_pos: &Buf, z_neg: &Buf,
+    do_: &Buf, dgamma: &mut Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> (Buf, Buf, Buf) {
+    let total = b * t * h * hd;
+    let mut dq = Buf::uninit(total);
+    let mut dk = Buf::uninit(total);
+    let mut dv = Buf::uninit(total);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_dpb_fa_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), gamma.as_ptr(),
+            o_pos.as_ptr(), o_neg.as_ptr(), z_pos.as_ptr(), z_neg.as_ptr(),
+            do_.as_ptr(), dq.as_mut_ptr(), dk.as_mut_ptr(), dv.as_mut_ptr(), dgamma.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32, scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, gamma, o_pos, o_neg, z_pos, z_neg, do_, dgamma, &mut dq, &mut dk, &mut dv, scale); }
+    (dq, dk, dv)
+}
+
+// =============================================================================
+// 2. CREA: Causal Resolvent Equilibrium Attention
+// =============================================================================
+
+pub fn crea_fwd(
+    q: &Buf, k: &Buf, v: &Buf, b_inj: &Buf, g_raw: &Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> (Buf, Buf, Buf) {
+    let total = b * t * h * hd;
+    let mut z = Buf::uninit(total);
+    let mut h_tanh = Buf::uninit(total);
+    let mut a_mat = Buf::uninit(b * h * t * t);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_crea_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), b_inj.as_ptr(), g_raw.as_ptr(),
+            z.as_mut_ptr(), h_tanh.as_mut_ptr(), a_mat.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32, scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, b_inj, g_raw, &mut z, &mut h_tanh, &mut a_mat, scale); }
+    (z, h_tanh, a_mat)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn crea_bwd(
+    q: &Buf, k: &Buf, v: &Buf, a_mat: &Buf, z: &Buf, h_tanh: &Buf, g_raw: &Buf, dz: &Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let total = b * t * h * hd;
+    let mut dq = Buf::uninit(total);
+    let mut dk = Buf::uninit(total);
+    let mut dv = Buf::uninit(total);
+    let mut db_inj = Buf::uninit(total);
+    let mut d_g_raw = Buf::uninit(b * t * h);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_crea_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), a_mat.as_ptr(),
+            z.as_ptr(), h_tanh.as_ptr(), g_raw.as_ptr(), dz.as_ptr(),
+            dq.as_mut_ptr(), dk.as_mut_ptr(), dv.as_mut_ptr(), db_inj.as_mut_ptr(), d_g_raw.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32, scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, a_mat, z, h_tanh, g_raw, dz, &mut dq, &mut dk, &mut dv, &mut db_inj, &mut d_g_raw, scale); }
+    (dq, dk, dv, db_inj, d_g_raw)
+}
+
+// =============================================================================
+// 3. ASQE: Active-Token Masked SDPA + Contractive Update + Residual-Norm Halting
+// =============================================================================
+
+pub fn masked_sdpa_fwd(
+    q: &Buf, k: &Buf, v: &Buf, active_mask: &Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> (Buf, Buf) {
+    let mut o = Buf::uninit(b * t * h * hd);
+    let mut lse = Buf::uninit(b * h * t);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_masked_sdpa_fwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), active_mask.as_ptr(),
+            o.as_mut_ptr(), lse.as_mut_ptr(), b as i32, t as i32, h as i32, hd as i32, scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, active_mask, &mut o, &mut lse, scale); }
+    (o, lse)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn masked_sdpa_bwd_accum_kv(
+    q: &Buf, k: &Buf, v: &Buf, o: &Buf, lse: &Buf, do_: &Buf, active_mask: &Buf,
+    dk: &mut Buf, dv: &mut Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> Buf {
+    let mut dq = Buf::uninit(b * t * h * hd);
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_masked_sdpa_bwd_f32(
+            q.as_ptr(), k.as_ptr(), v.as_ptr(), o.as_ptr(), lse.as_ptr(),
+            do_.as_ptr(), active_mask.as_ptr(),
+            dq.as_mut_ptr(), dk.as_mut_ptr(), dv.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32, scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (q, k, v, o, lse, do_, active_mask, dk, dv, &mut dq, scale); }
+    dq
+}
+
+pub fn asqe_update_fwd(
+    s_in: &Buf, cand: &Buf, alpha_raw: &Buf, active_in: &Buf,
+    bt: usize, h: usize, hd: usize, tau: f32,
+) -> (Buf, Buf) {
+    let mut s_out = Buf::uninit(bt * h * hd);
+    let mut active_out = Buf::uninit(bt);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_asqe_update_fwd_f32(
+            s_in.as_ptr(), cand.as_ptr(), alpha_raw.as_ptr(), active_in.as_ptr(),
+            s_out.as_mut_ptr(), active_out.as_mut_ptr(), bt as i32, h as i32, hd as i32, tau,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (s_in, cand, alpha_raw, active_in, &mut s_out, &mut active_out, tau); }
+    (s_out, active_out)
+}
+
+pub fn asqe_update_bwd(
+    s_in: &Buf, cand: &Buf, alpha_raw: &Buf, active_in: &Buf, ds_out: &Buf,
+    bt: usize, h: usize, hd: usize,
+) -> (Buf, Buf, Buf) {
+    let mut ds_in = Buf::uninit(bt * h * hd);
+    let mut dcand = Buf::uninit(bt * h * hd);
+    let mut dalpha_raw = Buf::uninit(bt * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_asqe_update_bwd_f32(
+            s_in.as_ptr(), cand.as_ptr(), alpha_raw.as_ptr(), active_in.as_ptr(), ds_out.as_ptr(),
+            ds_in.as_mut_ptr(), dcand.as_mut_ptr(), dalpha_raw.as_mut_ptr(),
+            bt as i32, h as i32, hd as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (s_in, cand, alpha_raw, active_in, ds_out, &mut ds_in, &mut dcand, &mut dalpha_raw); }
+    (ds_in, dcand, dalpha_raw)
+}
+
+// =============================================================================
+// 4. Tri-Delta TPR: 3rd-Order Kronecker Delta-Rule TPR (hd=16)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn tri_delta_tpr_fwd(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
+    b: usize, t: usize, h: usize,
+) -> (Buf, Buf) {
+    let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
+    let mut y = Buf::uninit(b * t * h * 16);
+    let mut s_ckpt = Buf::uninit(b * h * n_c * 256 * 16);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_tri_delta_tpr_fwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(), y.as_mut_ptr(), s_ckpt.as_mut_ptr(),
+            b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, gamma, beta, &mut y, &mut s_ckpt); }
+    (y, s_ckpt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tri_delta_tpr_bwd(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
+    s_ckpt: &Buf, dy: &Buf, b: usize, t: usize, h: usize,
+) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
+    let total = b * t * h * 16;
+    let mut dr1 = Buf::uninit(total);
+    let mut dr2 = Buf::uninit(total);
+    let mut dq1 = Buf::uninit(total);
+    let mut dq2 = Buf::uninit(total);
+    let mut df = Buf::uninit(total);
+    let mut dgamma = Buf::uninit(b * t * h);
+    let mut dbeta = Buf::uninit(b * t * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_tri_delta_tpr_bwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(), s_ckpt.as_ptr(), dy.as_ptr(),
+            dr1.as_mut_ptr(), dr2.as_mut_ptr(), dq1.as_mut_ptr(), dq2.as_mut_ptr(),
+            df.as_mut_ptr(), dgamma.as_mut_ptr(), dbeta.as_mut_ptr(),
+            b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy, &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, &mut dgamma, &mut dbeta); }
+    (dr1, dr2, dq1, dq2, df, dgamma, dbeta)
+}
+
+// =============================================================================
+// 5. WS-DPS: Warp-Shift Differentiable Pushdown Scan (D=32)
+// =============================================================================
+
+pub fn ws_dps_fwd(v: &Buf, gates_raw: &Buf, b: usize, t: usize, h: usize, hd: usize) -> (Buf, Buf) {
+    let n_c = (t + DPS_CHUNK - 1) / DPS_CHUNK;
+    let mut y = Buf::uninit(b * t * h * hd);
+    let mut s_ckpt = Buf::uninit(b * h * n_c * DPS_DEPTH * hd);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_ws_dps_fwd_f32(
+            v.as_ptr(), gates_raw.as_ptr(), y.as_mut_ptr(), s_ckpt.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (v, gates_raw, &mut y, &mut s_ckpt); }
+    (y, s_ckpt)
+}
+
+pub fn ws_dps_bwd(
+    v: &Buf, gates_raw: &Buf, s_ckpt: &Buf, dy: &Buf,
+    b: usize, t: usize, h: usize, hd: usize,
+) -> (Buf, Buf) {
+    let mut dv = Buf::uninit(b * t * h * hd);
+    let mut d_gates_raw = Buf::uninit(b * t * h * 3);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_ws_dps_bwd_f32(
+            v.as_ptr(), gates_raw.as_ptr(), s_ckpt.as_ptr(), dy.as_ptr(),
+            dv.as_mut_ptr(), d_gates_raw.as_mut_ptr(),
+            b as i32, t as i32, h as i32, hd as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (v, gates_raw, s_ckpt, dy, &mut dv, &mut d_gates_raw); }
+    (dv, d_gates_raw)
+}
