@@ -492,7 +492,8 @@ impl GaloisHNetTrainer {
             trunk_blocks.push(MesTrunkBlock::new(d_trunk, cfg.n_heads, trunk_swa, use_mes, 256, 0.70, &mut rng));
         }
 
-        let dec_blocks: Vec<LocalBlock> = (0..1).map(|_| LocalBlock::new(d_local, h_local, 64, eg_in, &mut rng)).collect();
+        // Pure O(T) Conv Local Decoder (Canon-4 + 2d FFN + Engram, zero T=1024 attention!)
+        let dec_blocks: Vec<LocalBlock> = (0..1).map(|_| LocalBlock::new(d_local, h_local, 0, eg_in, &mut rng)).collect();
         let out_engram_proj = rng.normal_buf(d_local * eg_in, (1.0 / eg_in as f32).sqrt() * 0.5);
         let out_engram_gate = Buf::from_slice(&vec![0.50; d_local]);
         let norm_f = Buf::from_slice(&vec![1.0; d_local]);
