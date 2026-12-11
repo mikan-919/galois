@@ -1176,7 +1176,8 @@ Galois Architecture & Submodule Verification:
                          bench | looped | s1..s4 | ks | v29 | delta | 38m |
                          prof | ratio | extrap | merge | plan-a..c |
                          probe-merge | probe-1m | eval-stateful
-  mla [SUB]            Multi-Head Latent Attention (MLA) module (planned)
+  mla <SUB>            Multi-Head Latent Attention (MLA) & TPR+MES-KV+MLA verification
+                         arena | speed
   arena <MODE>         Unified architecture arena (alias for `arch-arena`)
 
 Other Research Benchmarks:
@@ -1226,16 +1227,34 @@ Examples:
     }
 }
 
-fn run_mla_cli(_args: &[String]) {
-    println!(
-        r#"galois mla — Multi-Head Latent Attention (MLA) submodule
+fn run_mla_cli(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "arena" | "lm" => {
+            let mut forwarded = vec!["mla".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        "speed" => {
+            let mut forwarded = vec!["mla-speed".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        _ => {
+            println!(
+                r#"Usage: galois mla <SUBCOMMAND> [OPTIONS]
 
-Status: Planned / not yet implemented.
-Target role in Galois: Low-rank latent KV compression alongside Tri-Delta TPR and MES-KV.
-Planned subcommands:
-  galois mla speed   Latent KV projection & RoPE-decoupled attention throughput
-  galois mla arena   Iso-param Wall-Clock comparison (TPR + MES-KV + MLA)"#
-    );
+Subcommands:
+  arena | lm    Run Iso-Param MLA & Galois (TPR + MES-KV + MLA) LM Wall-Clock / Equal-Step arena
+  speed         Measure forward / forward+backward throughput without training
+
+Examples:
+  galois mla speed --seq-len 16000 --batch 2
+  galois mla arena --seq-len 16000 --batch 2 --seconds 45 --curve-every 9
+  galois mla arena --seq-len 512 --batch 8 --seconds 30"#
+            );
+        }
+    }
 }
 
 fn run_meskv_cli(args: &[String]) {
