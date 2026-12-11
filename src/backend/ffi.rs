@@ -356,11 +356,11 @@
             b: i32, t: i32, g: i32,
         );
         pub fn galois_cuda_gga_push_fwd_f32(
-            u_all: *const f32, o_tilde: *const f32, o: *mut f32,
+            u_raw: *const f32, u_chunk: *const f32, o_tilde: *const f32, o: *mut f32,
             b: i32, t: i32, g: i32,
         );
         pub fn galois_cuda_gga_push_bwd_f32(
-            u_all: *const f32, d_o: *const f32, d_o_tilde: *mut f32,
+            u_raw: *const f32, u_chunk: *const f32, d_o: *const f32, d_o_tilde: *mut f32,
             b: i32, t: i32, g: i32,
         );
         pub fn galois_cuda_gga_bwd_f32(

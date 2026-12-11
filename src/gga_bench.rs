@@ -109,6 +109,8 @@ impl Param {
 }
 
 struct Block {
+    use_rope: bool,
+    ffn_d: usize,
     norm1: Param,
     qkv_w: Param,
     q_norm: Param,
@@ -145,10 +147,8 @@ struct BlockTape {
 struct MiniLM {
     out_vocab: usize,
     dim: usize,
-    ffn_d: usize,
     n_heads: usize,
     head_dim: usize,
-    use_rope: bool,
     emb: Param,
     blocks: Vec<Block>,
     norm_f: Param,
@@ -157,6 +157,12 @@ struct MiniLM {
 
 impl MiniLM {
     fn new(in_vocab: usize, out_vocab: usize, dim: usize, ffn_d: usize, n_heads: usize, n_layers: usize, use_gga: bool, use_rope: bool, seed: u64) -> Self {
+        let layer_cfg: Vec<(bool, bool, usize)> = (0..n_layers).map(|_| (use_gga, use_rope, ffn_d)).collect();
+        Self::new_custom(in_vocab, out_vocab, dim, n_heads, &layer_cfg, seed)
+    }
+
+    fn new_custom(in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize, layer_cfg: &[(bool, bool, usize)], seed: u64) -> Self {
+        let n_layers = layer_cfg.len();
         assert_eq!(dim % n_heads, 0);
         let head_dim = dim / n_heads;
         assert_eq!(dim % 8, 0);
@@ -165,7 +171,7 @@ impl MiniLM {
 
         let emb = Param::new(rng.normal_buf(in_vocab * dim, 0.05));
         let mut blocks = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
+        for &(use_gga, use_rope, ffn_d) in layer_cfg {
             let norm1 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
             let qkv_w = Param::new(rng.normal_buf(dim * 3 * dim, std_d));
             let q_norm = Param::new(Buf::from_slice(&vec![1.0f32; head_dim]));
@@ -180,12 +186,12 @@ impl MiniLM {
             let norm2 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
             let ffn_w1 = Param::new(rng.normal_buf(dim * ffn_d, std_d));
             let ffn_w2 = Param::new(rng.normal_buf(ffn_d * dim, 1.0 / (ffn_d as f32 * 2.0 * n_layers as f32).sqrt()));
-            blocks.push(Block { norm1, qkv_w, q_norm, k_norm, u_w, o_w, norm2, ffn_w1, ffn_w2 });
+            blocks.push(Block { use_rope, ffn_d, norm1, qkv_w, q_norm, k_norm, u_w, o_w, norm2, ffn_w1, ffn_w2 });
         }
         let norm_f = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
         let head_w = Param::new(rng.normal_buf(dim * out_vocab, std_d));
 
-        Self { out_vocab, dim, ffn_d, n_heads, head_dim, use_rope, emb, blocks, norm_f, head_w }
+        Self { out_vocab, dim, n_heads, head_dim, emb, blocks, norm_f, head_w }
     }
 
     fn param_count(&self) -> usize {
@@ -218,11 +224,11 @@ impl MiniLM {
     fn forward_logits(&self, tokens: &[usize], batch: usize, seq_len: usize) -> (Buf, Buf, Buf, Vec<BlockTape>) {
         let rows = batch * seq_len;
         let d = self.dim;
-        let ffn_d = self.ffn_d;
         let mut x = backend::embed_lookup(&self.emb.w, tokens, d);
         let mut tapes = Vec::with_capacity(self.blocks.len());
 
         for blk in &self.blocks {
+            let ffn_d = blk.ffn_d;
             let mut x_in = Buf::uninit(x.len());
             x_in.copy_range_from(0, &x, 0, x.len());
 
@@ -246,7 +252,7 @@ impl MiniLM {
                 vr.copy_range_from(0, &v_pre, 0, v_pre.len());
                 (None, None, qr, kr, vr)
             };
-            if self.use_rope {
+            if blk.use_rope {
                 backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
             }
 
@@ -254,8 +260,8 @@ impl MiniLM {
                 &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, None,
             );
 
-            let o_post = if let Some(ref ua) = u_all {
-                backend::gga_push_fwd(ua, &o_attn, batch, seq_len, d)
+            let o_post = if let (Some(ref ur), Some(ref ua)) = (&u_raw, &u_all) {
+                backend::gga_push_fwd(ur, ua, &o_attn, batch, seq_len, d)
             } else {
                 let mut op = Buf::uninit(o_attn.len());
                 op.copy_range_from(0, &o_attn, 0, o_attn.len());
@@ -289,7 +295,6 @@ impl MiniLM {
     ) -> f32 {
         let rows = batch * seq_len;
         let d = self.dim;
-        let ffn_d = self.ffn_d;
 
         self.zero_grad();
         let (logits, x_last, h_f, tapes) = self.forward_logits(tokens, batch, seq_len);
@@ -332,6 +337,7 @@ impl MiniLM {
         let mut dx = backend::rmsnorm_backward(&x_last, &self.norm_f.w, &dh_f, &mut self.norm_f.g, rows, d, 1e-6);
 
         for (blk, tape) in self.blocks.iter_mut().zip(tapes.iter()).rev() {
+            let ffn_d = blk.ffn_d;
             let df_act = backend::linear_backward(&dx, &tape.f_act, &blk.ffn_w2.w, &mut blk.ffn_w2.g, rows, ffn_d, d);
             let df1 = backend::relu2_backward(&tape.f1, &df_act);
             let dh2 = backend::linear_backward(&df1, &tape.h2, &blk.ffn_w1.w, &mut blk.ffn_w1.g, rows, d, ffn_d);
@@ -340,8 +346,8 @@ impl MiniLM {
 
             let do_post = backend::linear_backward(&dx_mid, &tape.o_post, &blk.o_w.w, &mut blk.o_w.g, rows, d, d);
 
-            let do_attn = if let Some(ref ua) = tape.u_all {
-                backend::gga_push_bwd(ua, &do_post, batch, seq_len, d)
+            let do_attn = if let (Some(ref ur), Some(ref ua)) = (&tape.u_raw, &tape.u_all) {
+                backend::gga_push_bwd(ur, ua, &do_post, batch, seq_len, d)
             } else {
                 let mut d_a = Buf::uninit(do_post.len());
                 d_a.copy_range_from(0, &do_post, 0, do_post.len());
@@ -352,7 +358,7 @@ impl MiniLM {
                 &tape.q_attn, &tape.k_attn, &tape.v_attn, &tape.o_attn, &do_attn, &tape.lse,
                 batch, seq_len, self.n_heads, self.head_dim, None,
             );
-            if self.use_rope {
+            if blk.use_rope {
                 backend::rope_qk_backward_inplace_batched(&mut dq_attn, &mut dk_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
             }
 
@@ -656,8 +662,8 @@ fn run_throughput_bench() {
         for _ in 0..3 {
             let (qt, kt, vt, ua) = backend::gga_fwd(&q, &k, &v, &u_raw, b, t, d);
             let (ot, lse) = backend::online_sdpa_fwd_lse_batched(&qt, &kt, &vt, b, t, h, hd, None);
-            let _o = backend::gga_push_fwd(&ua, &ot, b, t, d);
-            let dot = backend::gga_push_bwd(&ua, &do_buf, b, t, d);
+            let _o = backend::gga_push_fwd(&u_raw, &ua, &ot, b, t, d);
+            let dot = backend::gga_push_bwd(&u_raw, &ua, &do_buf, b, t, d);
             let (dqt, dkt, dvt) = backend::online_sdpa_backward_batched(&qt, &kt, &vt, &ot, &dot, &lse, b, t, h, hd, None);
             let _ = backend::gga_bwd(&q, &k, &v, &ot, &u_raw, &ua, &do_buf, &dqt, &dkt, &dvt, b, t, d);
         }
@@ -667,8 +673,8 @@ fn run_throughput_bench() {
         for _ in 0..reps {
             let (qt, kt, vt, ua) = backend::gga_fwd(&q, &k, &v, &u_raw, b, t, d);
             let (ot, lse) = backend::online_sdpa_fwd_lse_batched(&qt, &kt, &vt, b, t, h, hd, None);
-            let _o = backend::gga_push_fwd(&ua, &ot, b, t, d);
-            let dot = backend::gga_push_bwd(&ua, &do_buf, b, t, d);
+            let _o = backend::gga_push_fwd(&u_raw, &ua, &ot, b, t, d);
+            let dot = backend::gga_push_bwd(&u_raw, &ua, &do_buf, b, t, d);
             let (dqt, dkt, dvt) = backend::online_sdpa_backward_batched(&qt, &kt, &vt, &ot, &dot, &lse, b, t, h, hd, None);
             let _ = backend::gga_bwd(&q, &k, &v, &ot, &u_raw, &ua, &do_buf, &dqt, &dkt, &dvt, b, t, d);
         }
@@ -687,6 +693,7 @@ pub fn run_gga_bench_cli(args: &[String]) {
     let mut n_layers = 1usize;
     let mut dim = 128usize;
     let mut n_heads = 2usize;
+    let mut only_throughput = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -694,13 +701,16 @@ pub fn run_gga_bench_cli(args: &[String]) {
             "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
             "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
             "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
+            "--only-throughput" => { only_throughput = true; i += 1; }
             _ => { i += 1; }
         }
     }
     println!("Project Galois — Galois-Gauge Attention (GGA: Non-Abelian SO(8)) Benchmark");
     println!("Backend: {}", backend::backend_name());
-    run_s5_benchmark(steps, n_layers, dim, n_heads);
-    run_perm_mqar_benchmark(steps, n_layers, dim, n_heads);
+    if !only_throughput {
+        run_s5_benchmark(steps, n_layers, dim, n_heads);
+        run_perm_mqar_benchmark(steps, n_layers, dim, n_heads);
+    }
     run_throughput_bench();
 }
 
@@ -708,8 +718,8 @@ pub fn run_gga_bench_cli(args: &[String]) {
 // Benchmark 4: Natural Language Byte-Level BPB Showdown (Strictly Iso-Param)
 // =============================================================================
 
-fn eval_lm_bpb(model: &MiniLM, val_wins: &[(Vec<usize>, Vec<usize>)], seq_len: usize) -> (f64, f64) {
-    let batch = 8usize;
+fn eval_lm_bpb(model: &MiniLM, val_wins: &[(Vec<usize>, Vec<usize>)], seq_len: usize, eval_batch: usize) -> (f64, f64) {
+    let batch = eval_batch.max(1).min(val_wins.len());
     let mut total_loss = 0.0f64;
     let mut n_chunks = 0usize;
     let mut idx = 0usize;
@@ -732,22 +742,26 @@ fn eval_lm_bpb(model: &MiniLM, val_wins: &[(Vec<usize>, Vec<usize>)], seq_len: u
 
 pub fn run_gga_lm_cli(args: &[String]) {
     let mut steps = 1000usize;
+    let mut seconds = 0.0f64;
     let mut dim = 256usize;
     let mut n_heads = 4usize;
     let mut n_layers = 6usize;
     let mut seq_len = 512usize;
     let mut batch = 8usize;
     let mut lr_max = 3e-3f32;
+    let mut skip_rope_gga = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+            "--seconds" if i + 1 < args.len() => { seconds = args[i + 1].parse().unwrap(); i += 2; }
             "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
             "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
             "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
             "--seq" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
             "--batch" if i + 1 < args.len() => { batch = args[i + 1].parse().unwrap(); i += 2; }
             "--lr" if i + 1 < args.len() => { lr_max = args[i + 1].parse().unwrap(); i += 2; }
+            "--skip-rope-gga" => { skip_rope_gga = true; i += 1; }
             _ => { i += 1; }
         }
     }
@@ -762,29 +776,40 @@ pub fn run_gga_lm_cli(args: &[String]) {
         val_wins.push(val_shard.read_window(w as u64 * val_stride, seq_len).expect("read val window"));
     }
 
-    println!("==========================================================================================");
-    println!("GGA Natural Language Byte-Level BPB Showdown (Strictly Iso-Param: 12*d^2 / layer)");
-    println!("  Config: d={}, H={}, L={}, seq={}, B={}, steps={} ({:.2}M fresh UTF-8 bytes)",
-        dim, n_heads, n_layers, seq_len, batch, steps, (steps * batch * seq_len) as f64 / 1e6);
+    let wall_clock = seconds > 0.0;
+    println!("===================================================================================================");
+    if wall_clock {
+        println!("GGA Natural Language Byte-Level BPB Showdown — EQUAL WALL-CLOCK ({:.1}s, Strictly Iso-Param: 12*d^2/layer)", seconds);
+        println!("  Config: d={}, H={}, L={}, seq={}, B={}, lr={:.1e}, budget={:.1}s",
+            dim, n_heads, n_layers, seq_len, batch, lr_max, seconds);
+    } else {
+        println!("GGA Natural Language Byte-Level BPB Showdown (Strictly Iso-Param: 12*d^2 / layer)");
+        println!("  Config: d={}, H={}, L={}, seq={}, B={}, steps={} ({:.2}M fresh UTF-8 bytes)",
+            dim, n_heads, n_layers, seq_len, batch, steps, (steps * batch * seq_len) as f64 / 1e6);
+    }
     println!("  Corpus: /home/nixos/.hyph/data/train.bin & val.bin (32 val windows = {} bytes)", 32 * seq_len);
-    println!("==========================================================================================");
+    println!("===================================================================================================");
 
-    let specs = [
-        ("Baseline (RoPE + 4d FFN)    ", false, true,  4 * dim),
-        ("GGA-NoPE (SO8 + 3d FFN)     ", true,  false, 3 * dim),
-        ("GGA+RoPE (SO8+RoPE + 3d FFN)", true,  true,  3 * dim),
+    let mut specs: Vec<(&str, Vec<(bool, bool, usize)>)> = vec![
+        ("Baseline (RoPE + 4d FFN)    ", (0..n_layers).map(|_| (false, true, 4 * dim)).collect()),
+        ("Hybrid GGA-25% (1/4 SO8)    ", (0..n_layers).map(|l| if l % 4 == 0 { (true, false, 3 * dim) } else { (false, true, 4 * dim) }).collect()),
+        ("Hybrid GGA-50% (1/2 SO8)    ", (0..n_layers).map(|l| if l % 2 == 0 { (true, false, 3 * dim) } else { (false, true, 4 * dim) }).collect()),
+        ("Full GGA-NoPE (SO8 + 3d FFN)", (0..n_layers).map(|_| (true, false, 3 * dim)).collect()),
     ];
+    if !skip_rope_gga {
+        specs.push(("Full GGA+RoPE (SO8+RoPE)    ", (0..n_layers).map(|_| (true, true, 3 * dim)).collect()));
+    }
 
     let max_start = train_shard.num_tokens.saturating_sub(seq_len as u64 + 2);
     let mut base_bpb = 0.0f64;
 
-    for (s_idx, &(label, use_gga, use_rope, ffn_d)) in specs.iter().enumerate() {
-        let mut model = MiniLM::new(256, 256, dim, ffn_d, n_heads, n_layers, use_gga, use_rope, 2026);
+    for (s_idx, (label, layer_cfg)) in specs.iter().enumerate() {
+        let mut model = MiniLM::new_custom(256, 256, dim, n_heads, layer_cfg, 2026);
         let params_m = model.param_count() as f64 / 1e6;
         let mut rng = Rng::new(424242);
-        let t0 = Instant::now();
-        let mut mid_bpb = 0.0f64;
-        for step in 1..=steps {
+
+        // Warmup 3 steps (not counted in wall clock) so JIT/allocator/cuBLAS are hot
+        for _ in 0..3 {
             let mut toks = Vec::with_capacity(batch * seq_len);
             let mut tgts = Vec::with_capacity(batch * seq_len);
             for _ in 0..batch {
@@ -793,26 +818,76 @@ pub fn run_gga_lm_cli(args: &[String]) {
                 toks.extend_from_slice(&x);
                 tgts.extend_from_slice(&y);
             }
-            let lr = if step <= 50 {
-                lr_max * (step as f32 / 50.0)
+            let _ = model.forward_logits(&toks, batch, seq_len);
+        }
+        backend::sync();
+
+        let mut rng = Rng::new(424242);
+        let mut train_secs = 0.0f64;
+        let mut t_seg = Instant::now();
+        let mut mid_bpb = 0.0f64;
+        let mut mid_done = false;
+        let mut done_steps = 0usize;
+
+        loop {
+            if !wall_clock && done_steps >= steps { break; }
+            if wall_clock {
+                let elapsed = train_secs + t_seg.elapsed().as_secs_f64();
+                if elapsed >= seconds { break; }
+            }
+            done_steps += 1;
+
+            let mut toks = Vec::with_capacity(batch * seq_len);
+            let mut tgts = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let pos = rng.next_u64() % max_start;
+                let (x, y) = train_shard.read_window(pos, seq_len).expect("read train window");
+                toks.extend_from_slice(&x);
+                tgts.extend_from_slice(&y);
+            }
+
+            let lr = if wall_clock {
+                let elapsed = train_secs + t_seg.elapsed().as_secs_f64();
+                let frac = (elapsed / seconds).clamp(0.0, 1.0) as f32;
+                if frac < 0.05 {
+                    lr_max * (frac / 0.05).max(0.05)
+                } else {
+                    let p = ((frac - 0.05) / 0.95).clamp(0.0, 1.0);
+                    lr_max * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+                }
+            } else if done_steps <= 50 {
+                lr_max * (done_steps as f32 / 50.0)
             } else {
-                let p = (step - 50) as f32 / (steps.saturating_sub(50).max(1)) as f32;
+                let p = (done_steps - 50) as f32 / (steps.saturating_sub(50).max(1)) as f32;
                 lr_max * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
             };
-            let _ = model.train_step(&toks, &tgts, None, batch, seq_len, lr, 0.01, step);
-            if step == steps / 2 {
-                let (_, bpb) = eval_lm_bpb(&model, &val_wins, seq_len);
+
+            let _ = model.train_step(&toks, &tgts, None, batch, seq_len, lr, 0.01, done_steps);
+
+            let do_mid = if wall_clock {
+                !mid_done && (train_secs + t_seg.elapsed().as_secs_f64()) >= seconds * 0.5
+            } else {
+                done_steps == steps / 2
+            };
+            if do_mid {
+                backend::sync();
+                train_secs += t_seg.elapsed().as_secs_f64();
+                let (_, bpb) = eval_lm_bpb(&model, &val_wins, seq_len, batch.min(8));
                 mid_bpb = bpb;
+                mid_done = true;
+                backend::sync();
+                t_seg = Instant::now();
             }
         }
         backend::sync();
-        let secs = t0.elapsed().as_secs_f64();
-        let tok_s = (steps * batch * seq_len) as f64 / secs;
-        let (val_loss, val_bpb) = eval_lm_bpb(&model, &val_wins, seq_len);
+        train_secs += t_seg.elapsed().as_secs_f64();
+        let bytes_m = (done_steps * batch * seq_len) as f64 / 1e6;
+        let tok_s = (done_steps * batch * seq_len) as f64 / train_secs;
+        let (val_loss, val_bpb) = eval_lm_bpb(&model, &val_wins, seq_len, batch.min(8));
         if s_idx == 0 { base_bpb = val_bpb; }
         println!(
-            "{} | {:5.2}M | {:6.1}s ({:7.0} B/s) | BPB@50%={:.4} | ValLoss={:.4} | ValBPB={:.4} ({:+.4})",
-            label, params_m, secs, tok_s, mid_bpb, val_loss, val_bpb, val_bpb - base_bpb
+            "{} | {:5.2}M | {:4} steps ({:5.2}MB) | {:5.1}s ({:7.0} B/s) | BPB@50%={:.4} | ValLoss={:.4} | ValBPB={:.4} ({:+.4})",
+            label, params_m, done_steps, bytes_m, train_secs, tok_s, mid_bpb, val_loss, val_bpb, val_bpb - base_bpb
         );
     }
 }
