@@ -1972,13 +1972,15 @@ pub fn run_plan_b_cli(args: &[String]) {
 
 pub fn run_plan_c_cli(args: &[String]) {
     let steps: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(500);
+    let long_mode = args.iter().any(|a| a == "long");
     let seq_len = 4096usize;
     let batch = 1usize;
     let lr = 1.5e-3f32;
     println!("==========================================================================================");
     println!("PLAN C: ~114M SCALE-UP SHOWDOWN (d=768, H=12 [hd=64], 16L, W=128)");
-    println!("  Train: seq={}, B={} ({} tok/step), {} steps | Winner config from Plan A+B (4/16, tau=0.70)", seq_len, batch, batch * seq_len, steps);
-    println!("  Eval : 1x (4096), 2x (8192), 4x (16384) + WC@90s | All +KS");
+    println!("  Train: seq={}, B={} ({} tok/step), {} steps ({:.2}M tok) | Winner config from Plan A+B (4/16, tau=0.70)",
+             seq_len, batch, batch * seq_len, steps, (steps * batch * seq_len) as f64 / 1e6);
+    println!("  Eval : 1x (4096), 2x (8192), 4x (16384) + checkpoints every 500 steps | All +KS");
     println!("==========================================================================================");
 
     let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
@@ -1987,11 +1989,18 @@ pub fn run_plan_c_cli(args: &[String]) {
     let val_8k  = load_fixed_windows(&mut val_shard, 4, 8192);
     let val_16k = load_fixed_windows(&mut val_shard, 2, 16384);
 
-    let specs: [(&str, AttnKind, usize, Option<usize>, f32); 3] = [
-        ("FullCausal-114M (+KS)",            AttnKind::FullCausal, 0,  None,    0.70),
-        ("SWA-Only-114M (+KS)",              AttnKind::MesKv,      16, None,    0.70),
-        ("MES-KV-114M (4/16, tau=0.70,+KS)", AttnKind::MesKv,      0,  Some(4), 0.70),
-    ];
+    let specs: Vec<(&str, AttnKind, usize, Option<usize>, f32)> = if long_mode {
+        vec![
+            ("FullCausal-114M (+KS)",            AttnKind::FullCausal, 0,  None,    0.70),
+            ("MES-KV-114M (4/16, tau=0.70,+KS)", AttnKind::MesKv,      0,  Some(4), 0.70),
+        ]
+    } else {
+        vec![
+            ("FullCausal-114M (+KS)",            AttnKind::FullCausal, 0,  None,    0.70),
+            ("SWA-Only-114M (+KS)",              AttnKind::MesKv,      16, None,    0.70),
+            ("MES-KV-114M (4/16, tau=0.70,+KS)", AttnKind::MesKv,      0,  Some(4), 0.70),
+        ]
+    };
 
     let mut summary = Vec::new();
     let n_specs = specs.len();
@@ -2040,6 +2049,11 @@ pub fn run_plan_c_cli(args: &[String]) {
             if wc90.is_none() && train_secs >= 90.0 {
                 pb.status("eval @WC90s...");
                 wc90 = Some((step + 1, eval_windows(&mut tr, &val_4k)));
+            }
+            if long_mode && (step + 1) % 500 == 0 && (step + 1) < steps {
+                pb.status(&format!("eval @step {}...", step + 1));
+                let v = eval_windows(&mut tr, &val_4k);
+                println!("    [{}] step={:4}/{} ({:6.0} t/s, {:5.1}s) | val@4K={:.4}", name, step + 1, steps, cur_tps, train_secs, v);
             }
         }
         pb.status("eval 4K/8K/16K...");
