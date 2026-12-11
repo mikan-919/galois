@@ -1,5 +1,6 @@
 mod arena;
 mod backend;
+mod bench_cli;
 mod bpe;
 mod byte_hnet;
 mod cache;
@@ -1242,7 +1243,7 @@ fn main() {
         return;
     }
     if args.len() > 1 && args[1] == "bench" {
-        mes_paper_bench::run_generic_bench_cli(&args[2..]);
+        bench_cli::run_generic_bench_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "probe-merge" {

@@ -1,0 +1,19 @@
+//! Tensor compute backend (pure-Rust CPU reference & custom CUDA C++ FFI dispatch).
+
+#[cfg(feature = "cuda")]
+mod ffi;
+
+mod buf;
+mod ops_core;
+mod ops_experimental;
+mod ops_gdn;
+mod ops_mes;
+
+#[cfg(all(test, feature = "cuda"))]
+mod mes_kv_tests;
+
+pub use buf::*;
+pub use ops_core::*;
+pub use ops_experimental::*;
+pub use ops_gdn::*;
+pub use ops_mes::*;
