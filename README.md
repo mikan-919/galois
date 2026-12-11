@@ -119,6 +119,31 @@ cargo build --release --features cuda
 ./target/release/galois-rs mes-paper-merge 38m
 ```
 
+### Custom & Large-Scale Benchmarking (`bench`, 38M–3B+)
+
+Use `bench` to benchmark **FullCausal**, **SWA-Only**, and **Hybrid-MES-KV** on any raw little-endian binary token shard (`u8`, `u16`, or `u32`). Built-in presets (`38m`, `114m`, `500m`, `1b`, `3b`) keep `head_dim = 64` so the custom SMEM64 / Flash-style kernels run at full speed; override any architecture or optimizer flag via CLI (`--help` for all options). If `--val` is omitted, the last 5% of `--train` is held out automatically.
+
+```bash
+# Show all flags and presets
+./target/release/galois-rs bench --help
+
+# 114M byte-level (u8, auto 5% validation split) on a 16 GB GPU
+./target/release/galois-rs bench \
+  --preset 114m --train /path/to/train.bin --steps 500 --eval-every 250
+
+# 1B BPE (u16, vocab=50257) on an 80 GB GPU
+./target/release/galois-rs bench \
+  --preset 1b --train /path/to/train.u16 --val /path/to/val.u16 \
+  --dtype u16 --vocab 50257 --steps 2000 --eval-every 500
+
+# 3B BPE (u16, vocab=50257) with gradient accumulation on an 80 GB GPU
+./target/release/galois-rs bench \
+  --preset 3b --train /path/to/train.u16 --val /path/to/val.u16 \
+  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 2000 --eval-every 500
+```
+
+> **Note for non-native GPU builds:** `build.rs` compiles with `-arch=native` by default. To target a specific compute capability (e.g., H100 `sm_90` or A100 `sm_80`), pass `CUDA_ARCH=sm_90 cargo build --release --features cuda`.
+
 ---
 
 ## Related Work Note

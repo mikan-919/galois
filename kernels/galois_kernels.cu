@@ -339,26 +339,28 @@ __global__ void k_rmsnorm_bwd_fused_d64(const float* __restrict__ x, const float
     }
 }
 
-// Fused 1-pass 100%-coalesced RMSNorm Backward for dim <= 1024 (e.g. dim == 512)
+// Fused 1-pass 100%-coalesced RMSNorm Backward for dim <= 256 * MAX_K (supports up to dim=4096)
+template <int MAX_K>
 __global__ void k_rmsnorm_bwd_fused_blk(const float* __restrict__ x, const float* __restrict__ w,
                                         const float* __restrict__ dy, float* __restrict__ dx,
                                         float* __restrict__ dw, int rows, int dim, float eps) {
     int tid = threadIdx.x; // 0..255
-    float wv[4], dwa[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float wv[MAX_K], dwa[MAX_K];
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < MAX_K; ++k) {
         int c = tid + k * 256;
         wv[k] = (c < dim) ? w[c] : 0.0f;
+        dwa[k] = 0.0f;
     }
     float inv_dim = 1.0f / (float)dim;
     __shared__ float s_inv, s_coeff;
 
     for (int r = blockIdx.x; r < rows; r += gridDim.x) {
         size_t base = (size_t)r * dim;
-        float xv[4], dyv[4];
+        float xv[MAX_K], dyv[MAX_K];
         float ss = 0.0f, dt = 0.0f;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX_K; ++k) {
             int c = tid + k * 256;
             if (c < dim) {
                 float xk = x[base + c];
@@ -379,7 +381,7 @@ __global__ void k_rmsnorm_bwd_fused_blk(const float* __restrict__ x, const float
         __syncthreads();
         float inv = s_inv, coeff = s_coeff;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < MAX_K; ++k) {
             int c = tid + k * 256;
             if (c < dim) {
                 dx[base + c] = inv * (dyv[k] * wv[k] - xv[k] * coeff);
@@ -388,7 +390,7 @@ __global__ void k_rmsnorm_bwd_fused_blk(const float* __restrict__ x, const float
         }
     }
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < MAX_K; ++k) {
         int c = tid + k * 256;
         if (c < dim) atomicAdd(&dw[c], dwa[k]);
     }
@@ -2047,10 +2049,16 @@ void galois_cuda_rmsnorm_bwd_f32(const float* x, const float* w, const float* dy
         k_rmsnorm_bwd_fused_d64<<<nb, 128>>>(x, w, dy, dx, dw, rows, eps);
         return;
     }
-    if (dim <= 1024 && rows >= 64) {
+    if (dim <= 4096 && rows >= 64) {
         int nb = rows;
         if (nb > 144) nb = 144;
-        k_rmsnorm_bwd_fused_blk<<<nb, 256>>>(x, w, dy, dx, dw, rows, dim, eps);
+        if (dim <= 1024) {
+            k_rmsnorm_bwd_fused_blk<4><<<nb, 256>>>(x, w, dy, dx, dw, rows, dim, eps);
+        } else if (dim <= 2048) {
+            k_rmsnorm_bwd_fused_blk<8><<<nb, 256>>>(x, w, dy, dx, dw, rows, dim, eps);
+        } else {
+            k_rmsnorm_bwd_fused_blk<16><<<nb, 256>>>(x, w, dy, dx, dw, rows, dim, eps);
+        }
         return;
     }
     float* inv_buf = ensure_buf(g_rms_inv_buf, g_rms_inv_cap, (size_t)rows);

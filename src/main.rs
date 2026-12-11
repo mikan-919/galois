@@ -1241,6 +1241,10 @@ fn main() {
         mes_paper_bench::run_plan_c_cli(&args[2..]);
         return;
     }
+    if args.len() > 1 && args[1] == "bench" {
+        mes_paper_bench::run_generic_bench_cli(&args[2..]);
+        return;
+    }
     if args.len() > 1 && args[1] == "probe-merge" {
         let ckpt = &args[2];
         let val_path = &args[3];

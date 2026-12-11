@@ -9,7 +9,7 @@ use std::path::Path;
 pub struct TokenShard {
     file: File,
     pub num_tokens: u64,
-    is_u8: bool,
+    elem_bytes: usize, // 1 = u8, 2 = u16, 4 = u32
 }
 
 impl TokenShard {
@@ -20,7 +20,7 @@ impl TokenShard {
         Ok(Self {
             file,
             num_tokens: len_bytes / 2,
-            is_u8: false,
+            elem_bytes: 2,
         })
     }
 
@@ -30,7 +30,18 @@ impl TokenShard {
         Ok(Self {
             file,
             num_tokens: len_bytes,
-            is_u8: true,
+            elem_bytes: 1,
+        })
+    }
+
+    pub fn open_u32<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let len_bytes = file.metadata()?.len();
+        assert!(len_bytes % 4 == 0, "u32 token shard size must be a multiple of 4");
+        Ok(Self {
+            file,
+            num_tokens: len_bytes / 4,
+            elem_bytes: 4,
         })
     }
 
@@ -38,12 +49,24 @@ impl TokenShard {
     pub fn read_window(&mut self, start_tok: u64, seq_len: usize) -> std::io::Result<(Vec<usize>, Vec<usize>)> {
         let n = seq_len + 1;
         assert!(start_tok + (n as u64) <= self.num_tokens, "TokenShard read out of bounds");
-        if self.is_u8 {
+        if self.elem_bytes == 1 {
             self.file.seek(SeekFrom::Start(start_tok))?;
             let mut raw = vec![0u8; n];
             self.file.read_exact(&mut raw)?;
             let x: Vec<usize> = raw[..seq_len].iter().map(|&b| b as usize).collect();
             let y: Vec<usize> = raw[1..seq_len + 1].iter().map(|&b| b as usize).collect();
+            return Ok((x, y));
+        }
+        if self.elem_bytes == 4 {
+            self.file.seek(SeekFrom::Start(start_tok * 4))?;
+            let mut raw = vec![0u8; n * 4];
+            self.file.read_exact(&mut raw)?;
+            let mut ids = Vec::with_capacity(n);
+            for chunk in raw.chunks_exact(4) {
+                ids.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize);
+            }
+            let x = ids[..seq_len].to_vec();
+            let y = ids[1..seq_len + 1].to_vec();
             return Ok((x, y));
         }
         self.file.seek(SeekFrom::Start(start_tok * 2))?;
