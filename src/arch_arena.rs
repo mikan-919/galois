@@ -52,7 +52,7 @@ enum LayerKind {
     Crea,
     Asqe { k_max: usize, tau: f32 },
     TriDeltaTpr { r2_act: u8, out_gate: bool, use_conv: bool, topk: u8, freeze: bool },
-    MesTpr { topk: u8, tau: f32, cap: usize },
+    MesTpr { topk: u8, tau: f32, cap: usize, attn_mode: u8, merge_tau: f32 },
     WsDps,
     Mla { kv_rank: usize },
 }
@@ -138,8 +138,8 @@ enum MixerTape {
         r1: Buf, r1_inv: Buf, r2: Buf, r2_inv: Buf,
         q1: Buf, q1_inv: Buf, q2: Buf, q2_inv: Buf,
         f: Buf, gamma: Buf, beta: Buf, s_ckpt: Buf,
-        alpha_raw: Buf, o_bank: Buf, lse: Buf,
-        bank_pos: Buf, prefix_cnt: Buf, bank_len: Buf,
+        alpha_raw: Buf,
+        bank_tape: backend::KronBankV2Tape,
     },
     WsDps {
         v: Buf, gates_raw: Buf, s_ckpt: Buf,
@@ -527,7 +527,7 @@ impl ArenaLM {
                         })
                     }
                 }
-                LayerKind::MesTpr { topk, tau, cap } => {
+                LayerKind::MesTpr { topk, tau, cap, attn_mode, merge_tau } => {
                     let h_tpr = d / 16;
                     let proj = backend::linear(&h1, &blk.w_main.w, rows, d, 5 * d);
                     let gates_raw = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr);
@@ -536,14 +536,13 @@ impl ArenaLM {
                         backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr, 1, topk);
                     let (y_base, s_ckpt, surp) =
                         backend::tri_delta_tpr_fwd_surp(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr);
-                    let (y_out, o_bank, lse, bank_pos, prefix_cnt, bank_len) = backend::kron_overflow_fwd(
+                    let (y_out, bank_tape) = backend::kron_overflow_v2_fwd(
                         &r1, &r2, &q1, &q2, &f, &y_base, &alpha_raw, &surp,
-                        tau, -2.0, cap, batch, seq_len, h_tpr,
+                        tau, merge_tau, -2.0, cap, attn_mode, batch, seq_len, h_tpr,
                     );
                     (y_out, MixerTape::MesTpr {
                         r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv,
-                        f, gamma, beta, s_ckpt,
-                        alpha_raw, o_bank, lse, bank_pos, prefix_cnt, bank_len,
+                        f, gamma, beta, s_ckpt, alpha_raw, bank_tape,
                     })
                 }
                 LayerKind::WsDps => {
@@ -788,18 +787,17 @@ impl ArenaLM {
                     }
                     dh1
                 }
-                (LayerKind::MesTpr { topk, cap, .. }, MixerTape::MesTpr {
+                (LayerKind::MesTpr { topk, attn_mode, .. }, MixerTape::MesTpr {
                     r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv,
-                    f, gamma, beta, s_ckpt,
-                    alpha_raw, o_bank, lse, bank_pos, prefix_cnt, ..
+                    f, gamma, beta, s_ckpt, alpha_raw, bank_tape,
                 }) => {
                     let h_tpr = d / 16;
                     let (mut dr1_n, mut dr2_n, mut dq1_n, mut dq2_n, mut df, dgam, dbet) =
                         backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, &do_post, batch, seq_len, h_tpr);
-                    let dalpha_raw = backend::kron_overflow_bwd_accum(
-                        r1, r2, q1, q2, f, alpha_raw, o_bank, lse, bank_pos, prefix_cnt, &do_post,
+                    let dalpha_raw = backend::kron_overflow_v2_bwd_accum(
+                        bank_tape, q1, q2, alpha_raw, &do_post,
                         &mut dr1_n, &mut dr2_n, &mut dq1_n, &mut dq2_n, &mut df,
-                        -2.0, *cap, batch, seq_len, h_tpr,
+                        -2.0, *attn_mode, batch, seq_len, h_tpr,
                     );
                     let (dproj, dgates) = backend::tpr_prep_bwd(
                         r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
@@ -967,8 +965,8 @@ impl ArenaLM {
         let mut bank_frac_sum = 0.0f64;
         let mut bank_layers = 0usize;
         for (blk, tp) in self.blocks.iter().zip(tapes.iter()) {
-            if let (LayerKind::MesTpr { cap, .. }, MixerTape::MesTpr { bank_len, .. }) = (blk.kind, &tp.mixer) {
-                let raw = bank_len.to_vec();
+            if let (LayerKind::MesTpr { cap, .. }, MixerTape::MesTpr { bank_tape, .. }) = (blk.kind, &tp.mixer) {
+                let raw = bank_tape.bank_len.to_vec();
                 let mut eff_sum = 0.0f64;
                 for &bits_f in &raw {
                     let bl = bits_f.to_bits() as i32;
@@ -1327,13 +1325,30 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         ]
     } else if suite == "mes-tpr" {
         let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
-        let mes_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64 };
-        let mes_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64 };
+        let mes_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 };
+        let mes_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 };
         vec![
             ("TD-TPR Dense (O1)",         make_full(TPR_DEFAULT, false)),
             ("BiSparse WY (k=4, O1)",     make_full(bs_k4, false)),
             ("MES-TPR Dense (c=64)",      make_full(mes_dense, false)),
             ("MES-TPR BiSparse (k=4)",    make_full(mes_k4, false)),
+        ]
+    } else if suite == "mes-v2-lm" {
+        let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let sm1_nm   = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 };
+        let r2_nm    = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 1, merge_tau: 2.0 };
+        let r3_nm    = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 2, merge_tau: 2.0 };
+        let sm1_m3d  = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 0.70 };
+        let r2_m3d   = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 1, merge_tau: 0.70 };
+        let r3_m3d   = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 2, merge_tau: 0.70 };
+        vec![
+            ("BiSparse WY (k=4, O1)",     make_full(bs_k4, false)),
+            ("v2 Softmax-1 (NoMerge)",    make_full(sm1_nm, false)),
+            ("v2 ReLU^2 (NoMerge)",       make_full(r2_nm, false)),
+            ("v2 ReLU^3 (NoMerge)",       make_full(r3_nm, false)),
+            ("v2 Softmax-1 + 3D-Merge",   make_full(sm1_m3d, false)),
+            ("v2 ReLU^2 + 3D-Merge",      make_full(r2_m3d, false)),
+            ("v2 ReLU^3 + 3D-Merge",      make_full(r3_m3d, false)),
         ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
@@ -1924,8 +1939,8 @@ fn run_hard_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize
     let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
     let mla = LayerKind::Mla { kv_rank: mla_rank };
     let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
-    let mes_tpr_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64 };
-    let mes_tpr_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64 };
+    let mes_tpr_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 };
+    let mes_tpr_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 };
 
     let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>, bool)> = vec![
         ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true), false),
@@ -2050,6 +2065,125 @@ fn run_hard_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize
     }
 }
 
+fn run_mes_v2_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+    let n_kv_train = 64usize;
+    let n_q_train = 32usize;
+    let head_dim = dim / n_heads;
+    let make_full = |k: LayerKind| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, false, fd)).collect()
+    };
+
+    let configs: Vec<(&str, LayerKind)> = vec![
+        ("Softmax-1 | NoMerge",   LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 2.0 }),
+        ("ReLU^2    | NoMerge",   LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 1, merge_tau: 2.0 }),
+        ("ReLU^3    | NoMerge",   LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 2, merge_tau: 2.0 }),
+        ("Softmax-1 | 3D-Merge",  LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 0, merge_tau: 0.70 }),
+        ("ReLU^2    | 3D-Merge",  LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 1, merge_tau: 0.70 }),
+        ("ReLU^3    | 3D-Merge",  LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64, attn_mode: 2, merge_tau: 0.70 }),
+    ];
+
+    let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
+        ("ID 512/64",   train_len, 64,  32, 16, 2, true),
+        ("OOD 2K/128",  2048,      128, 32,  4, 4, false),
+        ("OOD 4K/192",  4096,      192, 32,  2, 4, false),
+        ("OOD 8K/256*", 8192,      256, 32,  1, 8, false),
+    ];
+
+    println!("\n========================================================================================================================");
+    println!("  MES-TPR v2 2x3 FACTORIAL HARD-MQAR (Zero-Softmax x 3D Kronecker Merge, BiSparse k=4)");
+    println!("  d={}, H={}, hd={}, L={}, train L={}, KV={}, Q={}, B={}, {} steps | merge_tau=0.70 | Random = 12.50%",
+        dim, n_heads, head_dim, n_layers, train_len, n_kv_train, n_q_train, batch, steps);
+    println!("========================================================================================================================");
+
+    let mut summary: Vec<(String, f64, Vec<(f32, f32)>)> = Vec::new();
+    let mut sweep_rows: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
+
+    for (label, kind) in &configs {
+        let layer_cfg = make_full(*kind);
+        let mut model = ArenaLM::new(2320, 8, dim, n_heads, &layer_cfg, 42);
+        let mut rng = Rng::new(20261211);
+        let t0 = Instant::now();
+        let warmup = (steps / 20).clamp(20, 60);
+        for step in 1..=steps {
+            let (toks, tgts) = gen_hard_mqar_batch(&mut rng, batch, train_len, n_kv_train, n_q_train, true);
+            let lr = if step <= warmup {
+                2.0e-3 * (step as f32 / warmup as f32)
+            } else {
+                let p = (step - warmup) as f32 / (steps - warmup).max(1) as f32;
+                2.0e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let (loss, acc, _) = model.train_step_masked(&toks, &tgts, batch, train_len, lr, step);
+            if step % (steps / 4).max(1) == 0 || step == steps {
+                println!("  [{:<22}] step {:>4}/{} | loss={:.4} | train_acc={:6.2}% | {:.1}s",
+                    label, step, steps, loss, acc * 100.0, t0.elapsed().as_secs_f64());
+            }
+        }
+        backend::sync();
+        let train_secs = t0.elapsed().as_secs_f64();
+
+        let eval_all = |m: &ArenaLM| -> Vec<(f32, f32)> {
+            let mut out = Vec::with_capacity(eval_cases.len());
+            for &(_cname, elen, nkv, nq, eb, nb, scatter) in &eval_cases {
+                backend::clear_pool();
+                let mut erng = Rng::new(77700 + elen as u64 + nkv as u64);
+                let mut acc_sum = 0.0f32;
+                let mut bf_sum = 0.0f32;
+                for _ in 0..nb {
+                    let (et, eg) = gen_hard_mqar_batch(&mut erng, eb, elen, nkv, nq, scatter);
+                    let (acc, _, bf) = m.eval_masked_with_bank(&et, &eg, eb, elen);
+                    acc_sum += acc;
+                    bf_sum += bf;
+                }
+                out.push((acc_sum / nb as f32 * 100.0, bf_sum / nb as f32 * 100.0));
+            }
+            out
+        };
+
+        let res = eval_all(&model);
+        println!("  => {:<22} | {:5.1}s | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+            label, train_secs, res[0].0, res[0].1, res[1].0, res[1].1, res[2].0, res[2].1, res[3].0, res[3].1);
+        summary.push((label.to_string(), train_secs, res));
+
+        let knobs: Vec<(&str, f32, usize)> = vec![
+            ("O(1) Pure TPR (tau=1e9)",       1e9, 0),
+            ("O(1) Bounded (tau=0.5, c=64)",  0.5, 64),
+            ("O(1) Expanded (tau=0.5, c=256)",0.5, 256),
+            ("O(L) Adaptive (tau=0.5, c=0)",  0.5, 0),
+            ("O(L) Full Exact (tau=0.0, c=0)",0.0, 0),
+        ];
+        println!("  --- Elastic Sweep ({}) ---", label);
+        for (klabel, tau, cap) in knobs {
+            model.set_mes_tpr_knobs(tau, cap);
+            let k_res = eval_all(&model);
+            println!("     {:<32} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+                klabel,
+                k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
+                k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
+            );
+            sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+        }
+        println!();
+        drop(model);
+        backend::clear_pool();
+    }
+
+    println!("========================================================================================================================");
+    println!("  MES-TPR v2 FACTORIAL SUMMARY (Default train knob tau=0.5, c=64 | Acc% and Active Bank % of L)");
+    println!("========================================================================================================================");
+    for (label, secs, r) in &summary {
+        println!("  {:<22} | {:5.1}s | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+            label, secs, r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1);
+    }
+    println!("\n========================================================================================================================");
+    println!("  MES-TPR v2 FULL ELASTICITY MATRIX (All 6 Models x 5 Inference Knobs)");
+    println!("========================================================================================================================");
+    for (name, r) in &sweep_rows {
+        println!("  {:<56} | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%)",
+            name, r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1);
+    }
+}
+
 pub fn run_arch_arena_cli(args: &[String]) {
     let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
     let mut seconds = 30.0f64;
@@ -2097,6 +2231,14 @@ pub fn run_arch_arena_cli(args: &[String]) {
     }
     if mode == "mes-tpr" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mes-tpr", curve_every, &eval_lens);
+    }
+    if mode == "mes-v2-lm" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mes-v2-lm", curve_every, &eval_lens);
+    }
+    if mode == "mes-v2-mqar" {
+        let steps = fixed_steps.unwrap_or(1200);
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_mes_v2_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch);
     }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
