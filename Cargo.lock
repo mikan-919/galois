@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "galois-rs"
+name = "galois"
 version = "0.1.0"

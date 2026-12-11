@@ -1,4 +1,4 @@
-//! Gate 0: Fair Apples-to-Apples BPE vs Byte vs H-Net Arena (`galois-rs hnet-arena`)
+//! Gate 0: Fair Apples-to-Apples BPE vs Byte vs H-Net Arena (`galois hnet-arena`)
 //!
 //! Compares models on the EXACT SAME raw UTF-8 byte windows, strict total-parameter budget
 //! (including BPE's embedding/LM-head table), and equal GPU wall-clock time.
@@ -199,7 +199,7 @@ pub fn run_hnet_arena_cli(args: &[String]) {
             "--pretok-mb" if i + 1 < args.len() => { pretok_mb = args[i + 1].parse().unwrap_or(16); i += 2; }
             "-h" | "--help" => {
                 println!(
-                    "Usage: galois-rs hnet-arena [--seconds 60] [--dim 512] [--heads 8] [--batch 4] [--byte-seq 1024]\n\
+                    "Usage: galois hnet-arena [--seconds 60] [--dim 512] [--heads 8] [--batch 4] [--byte-seq 1024]\n\
                      \x20 [--train /home/nixos/.hyph/data/train.bin] [--val /home/nixos/.hyph/data/val.bin]\n\
                      \x20 [--tokenizer data/tokenizer_ja.json] [--models bpe,byte,hnet] [--lr 6e-4] [--pretok-mb 16]"
                 );

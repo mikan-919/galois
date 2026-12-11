@@ -1,5 +1,5 @@
 //! Zero-dependency real-time training dashboard HTTP server (pure Rust std::net::TcpListener).
-//! Usage: galois-rs serve --csv galois_125m.csv,llama_125m.csv --port 8080
+//! Usage: galois serve --csv galois_125m.csv,llama_125m.csv --port 8080
 
 use std::fs;
 use std::io::{Read, Write};

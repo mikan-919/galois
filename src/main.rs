@@ -1156,212 +1156,245 @@ fn run_generate_cli(args: &[String]) {
     run_gen_with!(ffn_grid::FfnGridTrainer::new(cfg, 42, lut, attn_kind, ffn_kind));
 }
 
+fn print_galois_help() {
+    println!(
+        r#"Project Galois (galois) — TPR + MES-KV + MLA Architecture Workspace
+
+Usage: galois <COMMAND> [ARGS...]
+
+Core Model & Training:
+  train                Train Galois / baseline language model
+  infer                Run inference with a trained checkpoint
+  generate             Generate text from a checkpoint
+  bench                Generic configurable benchmark (`galois bench --help`)
+  serve                Serve training CSV metrics over HTTP
+
+Galois Architecture & Submodule Verification:
+  tpr <SUB>            Tri-Delta TPR (3rd-order Kronecker Delta-Rule TPR)
+                         arena | speed | synth
+  meskv <SUB>          MES-KV (O(1) SWA + Landmark Memory) verification suite
+                         bench | looped | s1..s4 | ks | v29 | delta | 38m |
+                         prof | ratio | extrap | merge | plan-a..c |
+                         probe-merge | probe-1m | eval-stateful
+  mla [SUB]            Multi-Head Latent Attention (MLA) module (planned)
+  arena <MODE>         Unified architecture arena (alias for `arch-arena`)
+
+Other Research Benchmarks:
+  arch-arena <MODE>    5-architecture & TPR+MES-KV arena (all|synth|lm|tpr-mes|speed)
+  hnet-arena           BPE vs Byte vs H-Net arena
+  gga-bench            Gauge-Transport Attention (GGA) benchmark
+  gga-lm               GGA language modeling benchmark
+  gga-mes              GGA + MES-KV benchmark
+  lda-bench            LDA benchmark
+
+Run `galois` with no arguments to run the default CausalLiftingLM vs Llama++ suite."#
+    );
+}
+
+fn run_tpr_cli(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    match sub {
+        "arena" | "lm" => {
+            let mut forwarded = vec!["tpr-mes".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        "speed" => {
+            let mut forwarded = vec!["speed".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        "synth" => {
+            let mut forwarded = vec!["synth".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        _ => {
+            println!(
+                r#"Usage: galois tpr <SUBCOMMAND> [OPTIONS]
+
+Subcommands:
+  arena | lm    Run Tri-Delta TPR + MES-KV iso-param LM Wall-Clock / Equal-Step arena
+  speed         Measure forward / forward+backward throughput without training
+  synth         Run 1-layer synthetic capability tests (Relational XOR, Pointer Chasing)
+
+Examples:
+  galois tpr speed --seq-len 16000 --batch 2
+  galois tpr arena --seq-len 16000 --batch 2 --seconds 45 --curve-every 9"#
+            );
+        }
+    }
+}
+
+fn run_mla_cli(_args: &[String]) {
+    println!(
+        r#"galois mla — Multi-Head Latent Attention (MLA) submodule
+
+Status: Planned / not yet implemented.
+Target role in Galois: Low-rank latent KV compression alongside Tri-Delta TPR and MES-KV.
+Planned subcommands:
+  galois mla speed   Latent KV projection & RoPE-decoupled attention throughput
+  galois mla arena   Iso-param Wall-Clock comparison (TPR + MES-KV + MLA)"#
+    );
+}
+
+fn run_meskv_cli(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    match sub {
+        "bench" => mes_bench::run_mes_bench_cli(rest),
+        "looped" => looped_mes_bench::run_looped_mes_bench_cli(rest),
+        "s1" => mes_paper_bench::run_stage1_cli(rest),
+        "s2" => mes_paper_bench::run_stage2_cli(rest),
+        "s3" => mes_paper_bench::run_stage3_cli(rest),
+        "s4" => mes_paper_bench::run_stage4_cli(rest),
+        "ks" => mes_paper_bench::run_keyshift_confounder_cli(rest),
+        "v29" => mes_paper_bench::run_v29_check_cli(rest),
+        "delta" => mes_paper_bench::run_delta_overwrite_cli(rest),
+        "38m" => mes_paper_bench::run_flagship_38m_cli(rest),
+        "prof" => mes_paper_bench::run_prof_cli(rest),
+        "ratio" => mes_paper_bench::run_ratio_cli(rest),
+        "extrap" => mes_paper_bench::run_extrap_cli(rest),
+        "merge" => mes_paper_bench::run_merge_stats_cli(rest),
+        "plan-a" => mes_paper_bench::run_plan_a_cli(rest),
+        "plan-b" => mes_paper_bench::run_plan_b_cli(rest),
+        "plan-c" => mes_paper_bench::run_plan_c_cli(rest),
+        "probe-merge" => {
+            let ckpt = &rest[0];
+            let val_path = &rest[1];
+            let cfg = ModelConfig {
+                vocab_size: 50257, dim: 768, n_heads: 12, n_layers: 12, n_entry: 1, n_exit: 1,
+                coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
+                outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
+                use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
+                use_relu2: true, use_canon: false, use_normuon: true,
+                adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
+                swa_window: Some(256), rope_base: 10000.0,
+            };
+            let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
+            let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::FullCausal, ffn_grid::FfnKind::Relu2);
+            {
+                let mut muts = tr.state_mut();
+                let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
+                println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
+            }
+            let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
+            let (seq, tgt) = vs.read_window(0, 2048).expect("Failed to read window");
+            if rest.len() > 2 && rest[2] == "loss" {
+                let (base_loss, base_n) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, 0, 2048, 1.0);
+                let (swa_loss, swa_n) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, 1, 128, 1.0);
+                println!("=== Zero-Shot Unbounded KV-Merge Eval on llama_v2_4h.ckpt (seq=2048) ===");
+                println!("{:<32} | {:>9} | {:>8} | {:>10} | {:>8}", "Method", "Val Loss", "Delta", "Avg KV/2048", "KV Save%");
+                println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", "Exact Full Causal (Baseline)", base_loss, 0.0, base_n, 0.0);
+                println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", "SWA-128 Only (Drop >128)", swa_loss, swa_loss - base_loss, swa_n, 100.0 * (1.0 - swa_n / 2048.0));
+                for &(mode, label) in &[(2usize, "SWA128+PostRoPE"), (3usize, "SWA128+PreRoPE-sim")] {
+                    for &tau in &[0.70f32, 0.80, 0.85, 0.90] {
+                        let (ml, mn) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, mode, 128, tau);
+                        let name = format!("{} tau={:.2}", label, tau);
+                        println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", name, ml, ml - base_loss, mn, 100.0 * (1.0 - mn / 2048.0));
+                    }
+                }
+            } else {
+                tr.probe_unbounded_kvmerge(&seq);
+            }
+        }
+        "probe-1m" => {
+            let ckpt = &rest[0];
+            let val_path = &rest[1];
+            let tau: f32 = if rest.len() > 2 { rest[2].parse().unwrap() } else { 0.80 };
+            let cfg = ModelConfig {
+                vocab_size: 50257, dim: 768, n_heads: 12, n_layers: 12, n_entry: 1, n_exit: 1,
+                coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
+                outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
+                use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
+                use_relu2: true, use_canon: false, use_normuon: true,
+                adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
+                swa_window: Some(256), rope_base: 10000.0,
+            };
+            let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
+            let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::KvMergeUnb, ffn_grid::FfnKind::Relu2);
+            {
+                let mut muts = tr.state_mut();
+                let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
+                println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
+            }
+            let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
+            let (all_toks, _) = vs.read_window(0, 1048576).expect("Failed to read 1M window");
+            tr.probe_1m_saturation(&all_toks, 2048, 131072, tau);
+        }
+        "eval-stateful" => {
+            let ckpt = &rest[0];
+            let val_path = &rest[1];
+            let tau: f32 = if rest.len() > 2 { rest[2].parse().unwrap() } else { 0.80 };
+            let dim: usize = if rest.len() > 3 { rest[3].parse().unwrap() } else { 768 };
+            let n_heads: usize = if rest.len() > 4 { rest[4].parse().unwrap() } else { 12 };
+            let n_layers: usize = if rest.len() > 5 { rest[5].parse().unwrap() } else { 12 };
+            let cfg = ModelConfig {
+                vocab_size: 50257, dim, n_heads, n_layers, n_entry: 1, n_exit: 1,
+                coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
+                outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
+                use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
+                use_relu2: true, use_canon: false, use_normuon: true,
+                adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
+                swa_window: Some(256), rope_base: 10000.0,
+            };
+            let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
+            let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::KvMergeUnb, ffn_grid::FfnKind::Relu2);
+            {
+                let mut muts = tr.state_mut();
+                let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
+                println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
+            }
+            let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
+            let (all_toks, all_tgts) = vs.read_window(0, 32768).expect("Failed to read 32K window");
+            tr.eval_stateful_32k(&all_toks, &all_tgts, 2048, tau);
+        }
+        _ => {
+            println!(
+                r#"Usage: galois meskv <SUBCOMMAND> [ARGS...]
+
+Subcommands:
+  bench       MES-KV microbenchmark (`mes_bench`)
+  looped      Looped MES-KV benchmark
+  s1..s4      MES-KV paper evaluation stages 1–4
+  ks          Key-shift confounder check
+  v29         v29 verification check
+  delta       Delta-overwrite check
+  38m         38M flagship MES-KV run
+  prof        MES-KV kernel profiler
+  ratio       Compression ratio sweep
+  extrap      Length extrapolation benchmark
+  merge       Merge statistics check
+  plan-a..c   MES-KV paper plan A / B / C experiments
+  probe-merge <ckpt> <val.bin> [loss]
+  probe-1m    <ckpt> <val.bin> [tau]
+  eval-stateful <ckpt> <val.bin> [tau] [dim] [heads] [layers]"#
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() > 1 && args[1] == "train" {
-        run_train_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "serve" {
-        server::run_serve_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "generate" {
-        run_generate_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "infer" {
-        infer::run_infer_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-bench" {
-        mes_bench::run_mes_bench_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "gga-bench" {
-        gga_bench::run_gga_bench_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "gga-lm" {
-        gga_bench::run_gga_lm_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "gga-mes" {
-        gga_bench::run_gga_mes_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "looped-mes-bench" {
-        looped_mes_bench::run_looped_mes_bench_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "lda-bench" {
-        lda_bench::run_lda_bench_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-s1" {
-        mes_paper_bench::run_stage1_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-s2" {
-        mes_paper_bench::run_stage2_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-s3" {
-        mes_paper_bench::run_stage3_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-s4" {
-        mes_paper_bench::run_stage4_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-ks" {
-        mes_paper_bench::run_keyshift_confounder_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-v29" {
-        mes_paper_bench::run_v29_check_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-delta" {
-        mes_paper_bench::run_delta_overwrite_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-38m" {
-        mes_paper_bench::run_flagship_38m_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-prof" {
-        mes_paper_bench::run_prof_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-ratio" {
-        mes_paper_bench::run_ratio_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-extrap" {
-        mes_paper_bench::run_extrap_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-merge" {
-        mes_paper_bench::run_merge_stats_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-plan-a" {
-        mes_paper_bench::run_plan_a_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-plan-b" {
-        mes_paper_bench::run_plan_b_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "mes-paper-plan-c" {
-        mes_paper_bench::run_plan_c_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "bench" {
-        bench_cli::run_generic_bench_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "hnet-arena" {
-        hnet_arena::run_hnet_arena_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "arch-arena" {
-        arch_arena::run_arch_arena_cli(&args[2..]);
-        return;
-    }
-    if args.len() > 1 && args[1] == "probe-merge" {
-        let ckpt = &args[2];
-        let val_path = &args[3];
-        let cfg = ModelConfig {
-            vocab_size: 50257, dim: 768, n_heads: 12, n_layers: 12, n_entry: 1, n_exit: 1,
-            coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
-            outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
-            use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
-            use_relu2: true, use_canon: false, use_normuon: true,
-            adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
-            swa_window: Some(256), rope_base: 10000.0,
-        };
-        let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
-        let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::FullCausal, ffn_grid::FfnKind::Relu2);
-        {
-            let mut muts = tr.state_mut();
-            let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
-            println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "help" | "--help" | "-h" => { print_galois_help(); return; }
+            "train" => { run_train_cli(&args[2..]); return; }
+            "serve" => { server::run_serve_cli(&args[2..]); return; }
+            "generate" => { run_generate_cli(&args[2..]); return; }
+            "infer" => { infer::run_infer_cli(&args[2..]); return; }
+            "bench" => { bench_cli::run_generic_bench_cli(&args[2..]); return; }
+            "tpr" => { run_tpr_cli(&args[2..]); return; }
+            "meskv" => { run_meskv_cli(&args[2..]); return; }
+            "mla" => { run_mla_cli(&args[2..]); return; }
+            "arena" | "arch-arena" => { arch_arena::run_arch_arena_cli(&args[2..]); return; }
+            "hnet-arena" => { hnet_arena::run_hnet_arena_cli(&args[2..]); return; }
+            "gga-bench" => { gga_bench::run_gga_bench_cli(&args[2..]); return; }
+            "gga-lm" => { gga_bench::run_gga_lm_cli(&args[2..]); return; }
+            "gga-mes" => { gga_bench::run_gga_mes_cli(&args[2..]); return; }
+            "lda-bench" => { lda_bench::run_lda_bench_cli(&args[2..]); return; }
+            _ => {}
         }
-        let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
-        let (seq, tgt) = vs.read_window(0, 2048).expect("Failed to read window");
-        if args.len() > 4 && args[4] == "loss" {
-            let (base_loss, base_n) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, 0, 2048, 1.0);
-            let (swa_loss, swa_n) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, 1, 128, 1.0);
-            println!("=== Zero-Shot Unbounded KV-Merge Eval on llama_v2_4h.ckpt (seq=2048) ===");
-            println!("{:<32} | {:>9} | {:>8} | {:>10} | {:>8}", "Method", "Val Loss", "Delta", "Avg KV/2048", "KV Save%");
-            println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", "Exact Full Causal (Baseline)", base_loss, 0.0, base_n, 0.0);
-            println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", "SWA-128 Only (Drop >128)", swa_loss, swa_loss - base_loss, swa_n, 100.0 * (1.0 - swa_n / 2048.0));
-            for &(mode, label) in &[(2usize, "SWA128+PostRoPE"), (3usize, "SWA128+PreRoPE-sim")] {
-                for &tau in &[0.70f32, 0.80, 0.85, 0.90] {
-                    let (ml, mn) = tr.eval_unbounded_kvmerge_loss(&seq, &tgt, mode, 128, tau);
-                    let name = format!("{} tau={:.2}", label, tau);
-                    println!("{:<32} | {:9.4} | {:+8.4} | {:10.1} | {:7.1}%", name, ml, ml - base_loss, mn, 100.0 * (1.0 - mn / 2048.0));
-                }
-            }
-        } else {
-            tr.probe_unbounded_kvmerge(&seq);
-        }
-        return;
-    }
-    if args.len() > 1 && args[1] == "probe-1m" {
-        let ckpt = &args[2];
-        let val_path = &args[3];
-        let tau: f32 = if args.len() > 4 { args[4].parse().unwrap() } else { 0.80 };
-        let cfg = ModelConfig {
-            vocab_size: 50257, dim: 768, n_heads: 12, n_layers: 12, n_entry: 1, n_exit: 1,
-            coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
-            outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
-            use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
-            use_relu2: true, use_canon: false, use_normuon: true,
-            adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
-            swa_window: Some(256), rope_base: 10000.0,
-        };
-        let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
-        let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::KvMergeUnb, ffn_grid::FfnKind::Relu2);
-        {
-            let mut muts = tr.state_mut();
-            let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
-            println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
-        }
-        let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
-        let (all_toks, _) = vs.read_window(0, 1048576).expect("Failed to read 1M window");
-        tr.probe_1m_saturation(&all_toks, 2048, 131072, tau);
-        return;
-    }
-    if args.len() > 1 && args[1] == "eval-stateful" {
-        let ckpt = &args[2];
-        let val_path = &args[3];
-        let tau: f32 = if args.len() > 4 { args[4].parse().unwrap() } else { 0.80 };
-        let dim: usize = if args.len() > 5 { args[5].parse().unwrap() } else { 768 };
-        let n_heads: usize = if args.len() > 6 { args[6].parse().unwrap() } else { 12 };
-        let n_layers: usize = if args.len() > 7 { args[7].parse().unwrap() } else { 12 };
-        let cfg = ModelConfig {
-            vocab_size: 50257, dim, n_heads, n_layers, n_entry: 1, n_exit: 1,
-            coarse_layers: vec![2, 2, 6], coarse_loops: vec![1, 1, 1], lifting_phases: vec![0],
-            outer_passes: 1, recycle_detail_ffn: false, mtp_weight: 0.0,
-            use_attn_gate: false, use_v_res: true, use_detail_mlp: false,
-            use_relu2: true, use_canon: false, use_normuon: true,
-            adaptive_head: 8192, tail_rank: 192, coarse_scale_init: 0.8, even_gate_init: 0.5,
-            swa_window: Some(256), rope_base: 10000.0,
-        };
-        let lut = build_or_load_freq_lut(&Some("data/train.bin".to_string()), cfg.vocab_size);
-        let mut tr = ffn_grid::FfnGridTrainer::new(cfg.clone(), 42, lut, ffn_grid::AttnKind::KvMergeUnb, ffn_grid::FfnKind::Relu2);
-        {
-            let mut muts = tr.state_mut();
-            let (step, _) = checkpoint::load_checkpoint(ckpt, &mut muts).expect("Failed to load ckpt");
-            println!("Loaded {} at step {} ({:.2}M params)", ckpt, step, tr.num_params() as f64 / 1e6);
-        }
-        let mut vs = TokenShard::open(val_path).expect("Failed to open val.bin");
-        let (all_toks, all_tgts) = vs.read_window(0, 32768).expect("Failed to read 32K window");
-        tr.eval_stateful_32k(&all_toks, &all_tgts, 2048, tau);
-        return;
     }
 
     let quick = args.iter().any(|a| a == "--quick");
@@ -1421,7 +1454,7 @@ fn main() {
     let galois = GaloisModel::new(cfg.clone(), 42);
     let (inv_err, l_leak, g_leak, l_eq, g_eq) = verify_suite(&llama, &galois);
 
-    println!("╭─────────────────────── Project Galois (galois-rs) ────────────────────────╮");
+    println!("╭───────────────────────── Project Galois (galois) ─────────────────────────╮");
     println!("│ Backend : {:<63} │", backend::backend_name());
     println!(
         "│ Config  : d={}, H={}, 12L iso-param (Llama {:.2}M vs Galois {:.2}M)       │",

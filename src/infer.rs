@@ -1033,7 +1033,7 @@ pub fn run_infer_cli(args: &[String]) {
     #[cfg(not(feature = "cuda"))]
     {
         let _ = args;
-        panic!("`galois-rs infer` requires building with `--features cuda`");
+        panic!("`galois infer` requires building with `--features cuda`");
     }
 
     #[cfg(feature = "cuda")]

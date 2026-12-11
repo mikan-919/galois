@@ -1,8 +1,8 @@
 [package]
-name = "galois-rs"
+name = "galois"
 version = "0.1.0"
 edition = "2021"
-description = "Project Galois (CausalLiftingLM) vs Llama++ Transformer in pure Rust + custom CUDA kernels (zero crate dependencies)"
+description = "Project Galois (TPR + MES-KV + MLA) in pure Rust + custom CUDA kernels (zero crate dependencies)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mikan-919/galois"
 

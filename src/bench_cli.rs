@@ -1,4 +1,4 @@
-//! Generic Configurable CLI Benchmark (`galois-rs bench`)
+//! Generic Configurable CLI Benchmark (`galois bench`)
 //!
 //! Supports arbitrary datasets (`u8` / `u16` / `u32`), presets (`38m`..`3b`),
 //! gradient accumulation, checkpoint save/resume, and custom MES-KV hyperparameters.
@@ -12,7 +12,7 @@ use crate::mes_paper_bench::{cosine_lr, eval_windows, make_cfg, RichProgress};
 use crate::model::Rng;
 
 // =============================================================================
-// Generic Configurable CLI Benchmark (`galois-rs bench`)
+// Generic Configurable CLI Benchmark (`galois bench`)
 // Supports arbitrary datasets (u8 / u16 / u32), presets (38m..3b), grad accum,
 // and custom model / MES-KV hyperparameters for third-party verification.
 // =============================================================================
@@ -50,7 +50,7 @@ fn open_shard_by_dtype(path: &str, dtype: &str) -> TokenShard {
 
 fn print_mes_bench_help() {
     println!(
-        r#"Usage: galois-rs bench --train <path> [OPTIONS]
+        r#"Usage: galois bench --train <path> [OPTIONS]
 
 Generic reproducible benchmark comparing FullCausal, SWA-Only, and Hybrid-MES-KV
 on any raw binary token shard (u8 / u16 / u32) at scales from 38M up to 3B+.
@@ -102,14 +102,14 @@ Model Comparison & MES-KV Options:
 
 Examples:
   # 114M byte-level benchmark (auto 5% val split)
-  galois-rs bench --preset 114m --train /path/to/train.bin --steps 500
+  galois bench --preset 114m --train /path/to/train.bin --steps 500
 
   # 1B BPE (u16, vocab=50257) on 80 GB GPU
-  galois-rs bench --preset 1b --train /data/fw_train.u16 --val /data/fw_val.u16 \
+  galois bench --preset 1b --train /data/fw_train.u16 --val /data/fw_val.u16 \
     --dtype u16 --vocab 50257 --steps 2000 --eval-every 500
 
   # 3B BPE (u16, vocab=50257) MES-KV vs FullCausal
-  galois-rs bench --preset 3b --train /data/fw_train.u16 --val /data/fw_val.u16 \
+  galois bench --preset 3b --train /data/fw_train.u16 --val /data/fw_val.u16 \
     --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 2000
 "#
     );

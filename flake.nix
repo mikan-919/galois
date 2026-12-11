@@ -1,5 +1,5 @@
 {
-  description = "Project Galois (galois-rs) — Rust + CUDA devShell (NixOS / WSL2 ready)";
+  description = "Project Galois (galois) — Rust + CUDA devShell (NixOS / WSL2 ready)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -33,7 +33,7 @@
         shellHook = ''
           export LD_LIBRARY_PATH="/usr/lib/wsl/lib:/run/opengl-driver/lib:${cuda.cudatoolkit}/lib:${cuda.cudatoolkit}/lib64:${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
           export CUDA_ARCH="''${CUDA_ARCH:-native}"
-          echo "galois-rs devShell ready | rustc: $(rustc --version) | nvcc: $(nvcc --version | tail -n 1)"
+          echo "galois devShell ready | rustc: $(rustc --version) | nvcc: $(nvcc --version | tail -n 1)"
         '';
       };
     };
