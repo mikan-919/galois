@@ -111,11 +111,17 @@ impl Param {
 struct Block {
     use_rope: bool,
     ffn_d: usize,
+    mes_chunk: usize,
+    mes_cap: usize,
+    mes_tau: f32,
     norm1: Param,
     qkv_w: Param,
     q_norm: Param,
     k_norm: Param,
-    u_w: Option<Param>, // [dim, 2 * dim] for GGA
+    u_w: Option<Param>,    // [dim, 2 * dim] for GGA
+    beta_w: Option<Param>, // [dim, n_heads] for MES-KV
+    gloc_w: Option<Param>, // [dim, n_heads] for SWA+MES LSE merge
+    gglb_w: Option<Param>, // [dim, n_heads] for SWA+MES LSE merge
     o_w: Param,
     norm2: Param,
     ffn_w1: Param,
@@ -132,6 +138,14 @@ struct BlockTape {
     k_normed: Buf,
     u_raw: Option<Buf>,
     u_all: Option<Buf>,
+    beta_logit: Option<Buf>,
+    gloc: Option<Buf>,
+    gglb: Option<Buf>,
+    o_swa: Option<Buf>,
+    lse_swa: Option<Buf>,
+    o_lm: Option<Buf>,
+    lse_lm: Option<Buf>,
+    mes_tape: Option<backend::MesKvTape>,
     q_attn: Buf,
     k_attn: Buf,
     v_attn: Buf,
@@ -162,6 +176,14 @@ impl MiniLM {
     }
 
     fn new_custom(in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize, layer_cfg: &[(bool, bool, usize)], seed: u64) -> Self {
+        Self::new_custom_mes(in_vocab, out_vocab, dim, n_heads, layer_cfg, false, 64, 64, 0.85, seed)
+    }
+
+    fn new_custom_mes(
+        in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize,
+        layer_cfg: &[(bool, bool, usize)],
+        use_mes: bool, mes_chunk: usize, mes_cap: usize, mes_tau: f32, seed: u64,
+    ) -> Self {
         let n_layers = layer_cfg.len();
         assert_eq!(dim % n_heads, 0);
         let head_dim = dim / n_heads;
@@ -182,11 +204,14 @@ impl MiniLM {
             } else {
                 None
             };
+            let beta_w = if use_mes { Some(Param::new(rng.normal_buf(dim * n_heads, 0.05 * std_d))) } else { None };
+            let gloc_w = if use_mes { Some(Param::new(rng.normal_buf(dim * n_heads, 0.05 * std_d))) } else { None };
+            let gglb_w = if use_mes { Some(Param::new(rng.normal_buf(dim * n_heads, 0.05 * std_d))) } else { None };
             let o_w = Param::new(rng.normal_buf(dim * dim, std_d / (2.0 * n_layers as f32).sqrt()));
             let norm2 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
             let ffn_w1 = Param::new(rng.normal_buf(dim * ffn_d, std_d));
             let ffn_w2 = Param::new(rng.normal_buf(ffn_d * dim, 1.0 / (ffn_d as f32 * 2.0 * n_layers as f32).sqrt()));
-            blocks.push(Block { use_rope, ffn_d, norm1, qkv_w, q_norm, k_norm, u_w, o_w, norm2, ffn_w1, ffn_w2 });
+            blocks.push(Block { use_rope, ffn_d, mes_chunk, mes_cap, mes_tau, norm1, qkv_w, q_norm, k_norm, u_w, beta_w, gloc_w, gglb_w, o_w, norm2, ffn_w1, ffn_w2 });
         }
         let norm_f = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
         let head_w = Param::new(rng.normal_buf(dim * out_vocab, std_d));
@@ -200,6 +225,9 @@ impl MiniLM {
             n += b.norm1.w.len() + b.qkv_w.w.len() + b.q_norm.w.len() + b.k_norm.w.len()
                 + b.o_w.w.len() + b.norm2.w.len() + b.ffn_w1.w.len() + b.ffn_w2.w.len();
             if let Some(ref u) = b.u_w { n += u.w.len(); }
+            if let Some(ref bw) = b.beta_w { n += bw.w.len(); }
+            if let Some(ref gw) = b.gloc_w { n += gw.w.len(); }
+            if let Some(ref gw) = b.gglb_w { n += gw.w.len(); }
         }
         n
     }
@@ -212,6 +240,9 @@ impl MiniLM {
             b.q_norm.zero_grad();
             b.k_norm.zero_grad();
             if let Some(ref mut u) = b.u_w { u.zero_grad(); }
+            if let Some(ref mut bw) = b.beta_w { bw.zero_grad(); }
+            if let Some(ref mut gw) = b.gloc_w { gw.zero_grad(); }
+            if let Some(ref mut gw) = b.gglb_w { gw.zero_grad(); }
             b.o_w.zero_grad();
             b.norm2.zero_grad();
             b.ffn_w1.zero_grad();
@@ -256,9 +287,29 @@ impl MiniLM {
                 backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
             }
 
-            let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(
-                &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, None,
-            );
+            let (beta_logit, gloc, gglb, o_swa, lse_swa, o_lm, lse_lm, mes_tape, o_attn, lse) = if let (Some(ref bw), Some(ref glw), Some(ref ggw)) = (&blk.beta_w, &blk.gloc_w, &blk.gglb_w) {
+                let bl = backend::linear(&h1, &bw.w, rows, d, self.n_heads);
+                let gl = backend::linear(&h1, &glw.w, rows, d, self.n_heads);
+                let gg = backend::linear(&h1, &ggw.w, rows, d, self.n_heads);
+                let (os, ls) = backend::online_sdpa_fwd_lse_batched(
+                    &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, Some(blk.mes_chunk),
+                );
+                let (mt, om, lm) = backend::mes_kv_fwd(
+                    &q_attn, &k_attn, &v_attn, &bl,
+                    batch, seq_len, self.n_heads, self.head_dim,
+                    blk.mes_chunk, blk.mes_cap, blk.mes_tau,
+                );
+                let merged = backend::mes_lse_merge_fwd(
+                    &os, &ls, &om, &lm, &gl, &gg,
+                    batch, seq_len, self.n_heads, self.head_dim,
+                );
+                (Some(bl), Some(gl), Some(gg), Some(os), Some(ls), Some(om), Some(lm), Some(mt), merged, Buf::zeros(1))
+            } else {
+                let (o_a, lse_a) = backend::online_sdpa_fwd_lse_batched(
+                    &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, None,
+                );
+                (None, None, None, None, None, None, None, None, o_a, lse_a)
+            };
 
             let o_post = if let (Some(ref ur), Some(ref ua)) = (&u_raw, &u_all) {
                 backend::gga_push_fwd(ur, ua, &o_attn, batch, seq_len, d)
@@ -279,7 +330,8 @@ impl MiniLM {
 
             tapes.push(BlockTape {
                 x_in, h1, q_pre, k_pre, v_pre, q_normed, k_normed,
-                u_raw, u_all, q_attn, k_attn, v_attn, o_attn, lse, o_post,
+                u_raw, u_all, beta_logit, gloc, gglb, o_swa, lse_swa, o_lm, lse_lm, mes_tape,
+                q_attn, k_attn, v_attn, o_attn, lse, o_post,
                 x_mid, h2, f1, f_act,
             });
         }
@@ -354,10 +406,38 @@ impl MiniLM {
                 d_a
             };
 
-            let (mut dq_attn, mut dk_attn, dv_attn) = backend::online_sdpa_backward_batched(
-                &tape.q_attn, &tape.k_attn, &tape.v_attn, &tape.o_attn, &do_attn, &tape.lse,
-                batch, seq_len, self.n_heads, self.head_dim, None,
-            );
+            let (mut dq_attn, mut dk_attn, dv_attn, dh1_beta) = if let (Some(ref mut bw), Some(ref mut glw), Some(ref mut ggw), Some(ref bl), Some(ref gl), Some(ref gg), Some(ref os), Some(ref ls), Some(ref om), Some(ref lm), Some(ref mt)) = (
+                &mut blk.beta_w, &mut blk.gloc_w, &mut blk.gglb_w,
+                &tape.beta_logit, &tape.gloc, &tape.gglb,
+                &tape.o_swa, &tape.lse_swa, &tape.o_lm, &tape.lse_lm, &tape.mes_tape,
+            ) {
+                let (o_union, do_swa, do_lm, dgloc, dgglb) = backend::mes_lse_merge_bwd(
+                    os, ls, om, lm, gl, gg, &do_attn,
+                    batch, seq_len, self.n_heads, self.head_dim,
+                );
+                let (dq_swa, mut dka, mut dva) = backend::online_sdpa_backward_batched(
+                    &tape.q_attn, &tape.k_attn, &tape.v_attn, &o_union, &do_swa, ls,
+                    batch, seq_len, self.n_heads, self.head_dim, Some(blk.mes_chunk),
+                );
+                let (dq_mes, dbl) = backend::mes_kv_bwd(
+                    &tape.q_attn, &tape.k_attn, &tape.v_attn, bl, mt,
+                    &o_union, &do_lm, lm, &mut dka, &mut dva,
+                    batch, seq_len, self.n_heads, self.head_dim,
+                );
+                let dqa = backend::axpy(&dq_swa, &dq_mes, 1.0);
+                let mut dh1_m = backend::linear_backward(&dbl, &tape.h1, &bw.w, &mut bw.g, rows, d, self.n_heads);
+                let dh1_gl = backend::linear_backward(&dgloc, &tape.h1, &glw.w, &mut glw.g, rows, d, self.n_heads);
+                let dh1_gg = backend::linear_backward(&dgglb, &tape.h1, &ggw.w, &mut ggw.g, rows, d, self.n_heads);
+                dh1_m = backend::axpy(&dh1_m, &dh1_gl, 1.0);
+                dh1_m = backend::axpy(&dh1_m, &dh1_gg, 1.0);
+                (dqa, dka, dva, Some(dh1_m))
+            } else {
+                let (dqa, dka, dva) = backend::online_sdpa_backward_batched(
+                    &tape.q_attn, &tape.k_attn, &tape.v_attn, &tape.o_attn, &do_attn, &tape.lse,
+                    batch, seq_len, self.n_heads, self.head_dim, None,
+                );
+                (dqa, dka, dva, None)
+            };
             if blk.use_rope {
                 backend::rope_qk_backward_inplace_batched(&mut dq_attn, &mut dk_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
             }
@@ -380,6 +460,9 @@ impl MiniLM {
             if let Some(dhu) = dh1_u {
                 dh1 = backend::axpy(&dh1, &dhu, 1.0);
             }
+            if let Some(dhb) = dh1_beta {
+                dh1 = backend::axpy(&dh1, &dhb, 1.0);
+            }
             let dx_attn = backend::rmsnorm_backward(&tape.x_in, &blk.norm1.w, &dh1, &mut blk.norm1.g, rows, d, 1e-6);
             dx = backend::axpy(&dx_mid, &dx_attn, 1.0);
         }
@@ -395,6 +478,9 @@ impl MiniLM {
             grad_refs.push(&b.q_norm.g);
             grad_refs.push(&b.k_norm.g);
             if let Some(ref u) = b.u_w { grad_refs.push(&u.g); }
+            if let Some(ref bw) = b.beta_w { grad_refs.push(&bw.g); }
+            if let Some(ref gw) = b.gloc_w { grad_refs.push(&gw.g); }
+            if let Some(ref gw) = b.gglb_w { grad_refs.push(&gw.g); }
             grad_refs.push(&b.o_w.g);
             grad_refs.push(&b.norm2.g);
             grad_refs.push(&b.ffn_w1.g);
@@ -412,6 +498,9 @@ impl MiniLM {
             b.q_norm.step(lr, 0.0, step, gscale);
             b.k_norm.step(lr, 0.0, step, gscale);
             if let Some(ref mut u) = b.u_w { u.step(lr, wd, step, gscale); }
+            if let Some(ref mut bw) = b.beta_w { bw.step(lr, wd, step, gscale); }
+            if let Some(ref mut gw) = b.gloc_w { gw.step(lr, wd, step, gscale); }
+            if let Some(ref mut gw) = b.gglb_w { gw.step(lr, wd, step, gscale); }
             b.o_w.step(lr, wd, step, gscale);
             b.norm2.step(lr, 0.0, step, gscale);
             b.ffn_w1.step(lr, wd, step, gscale);
@@ -889,5 +978,204 @@ pub fn run_gga_lm_cli(args: &[String]) {
             "{} | {:5.2}M | {:4} steps ({:5.2}MB) | {:5.1}s ({:7.0} B/s) | BPB@50%={:.4} | ValLoss={:.4} | ValBPB={:.4} ({:+.4})",
             label, params_m, done_steps, bytes_m, train_secs, tok_s, mid_bpb, val_loss, val_bpb, val_bpb - base_bpb
         );
+    }
+}
+
+// =============================================================================
+// Benchmark 5: GGA + MES-KV Orthogonality & Long-Context Extrapolation Verification
+// =============================================================================
+
+fn eval_lm_bpb_and_slots(
+    model: &MiniLM, val_wins: &[(Vec<usize>, Vec<usize>)], seq_len: usize, eval_batch: usize,
+) -> (f64, f64) {
+    let batch = eval_batch.max(1).min(val_wins.len());
+    let mut total_loss = 0.0f64;
+    let mut n_chunks = 0usize;
+    let mut slot_sum = 0.0f64;
+    let mut slot_cnt = 0usize;
+    let mut idx = 0usize;
+    while idx + batch <= val_wins.len() {
+        let mut toks = Vec::with_capacity(batch * seq_len);
+        let mut tgts = Vec::with_capacity(batch * seq_len);
+        for b in 0..batch {
+            toks.extend_from_slice(&val_wins[idx + b].0);
+            tgts.extend_from_slice(&val_wins[idx + b].1);
+        }
+        let (logits, _, _, tapes) = model.forward_logits(&toks, batch, seq_len);
+        let (loss, _) = backend::cross_entropy(&logits, &tgts, batch * seq_len, 256);
+        total_loss += loss as f64;
+        n_chunks += 1;
+        // Inspect final chunk active slot counts in MES-KV layers
+        for tape in &tapes {
+            if let Some(ref mt) = tape.mes_tape {
+                let raw = mt.hist_act.to_vec();
+                let nc = (seq_len + mt.chunk_sz - 1) / mt.chunk_sz;
+                let bh = batch * model.n_heads;
+                for h_idx in 0..bh {
+                    let bits = raw[h_idx * nc + (nc - 1)].to_bits() as i32;
+                    slot_sum += bits as f64;
+                    slot_cnt += 1;
+                }
+            }
+        }
+        idx += batch;
+    }
+    let avg_bpb = (total_loss / (n_chunks.max(1) as f64)) / std::f64::consts::LN_2;
+    let avg_slots = if slot_cnt > 0 { slot_sum / slot_cnt as f64 } else { seq_len as f64 };
+    (avg_bpb, avg_slots)
+}
+
+pub fn run_gga_mes_cli(args: &[String]) {
+    let mut seconds = 45.0f64;
+    let mut dim = 256usize;
+    let mut n_heads = 4usize;
+    let mut n_layers = 6usize;
+    let mut seq_len = 512usize;
+    let mut batch = 8usize;
+    let mut lr_max = 3e-3f32;
+    let mut mes_cap = 64usize;
+    let mut mes_tau = 0.85f32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" if i + 1 < args.len() => { seconds = args[i + 1].parse().unwrap(); i += 2; }
+            "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
+            "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
+            "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
+            "--seq" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
+            "--batch" if i + 1 < args.len() => { batch = args[i + 1].parse().unwrap(); i += 2; }
+            "--lr" if i + 1 < args.len() => { lr_max = args[i + 1].parse().unwrap(); i += 2; }
+            "--cap" if i + 1 < args.len() => { mes_cap = args[i + 1].parse().unwrap(); i += 2; }
+            "--tau" if i + 1 < args.len() => { mes_tau = args[i + 1].parse().unwrap(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part A: Perm-MQAR under MES-KV Compression (M=64, tau=0.85)
+    // -------------------------------------------------------------------------
+    println!("===================================================================================================");
+    println!("Part A: Permutation-Tracked MQAR under MES-KV Compression (M={}, tau={:.2}, L=2, d=128, H=2)", mes_cap, mes_tau);
+    println!("===================================================================================================");
+    let grp = S5Group::new();
+    let mqar_steps = 1200usize;
+    let mqar_b = 32usize;
+    let mqar_specs = [
+        ("RoPE + MES-KV   ", false, true,  4 * 128),
+        ("GGA-NoPE+MES-KV ", true,  false, 3 * 128),
+    ];
+    for &(label, use_gga, use_rope, ffn_d) in &mqar_specs {
+        let lcfg: Vec<(bool, bool, usize)> = (0..2).map(|_| (use_gga, use_rope, ffn_d)).collect();
+        let mut model = MiniLM::new_custom_mes(37, 16, 128, 2, &lcfg, true, 16, mes_cap, mes_tau, 3030);
+        let mut rng = Rng::new(303001);
+        let t0 = Instant::now();
+        let mut last_loss = 0.0f32;
+        for step in 1..=mqar_steps {
+            let k_swaps = (rng.next_u64() as usize) % 17;
+            let slen = 10 + k_swaps + 5;
+            let (toks, tgts, mask) = gen_perm_mqar_batch(&grp, &mut rng, mqar_b, k_swaps);
+            let lr = if step <= 40 { 3e-3 * (step as f32 / 40.0) } else {
+                let p = (step - 40) as f32 / (mqar_steps - 40) as f32;
+                3e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            last_loss = model.train_step(&toks, &tgts, Some(&mask), mqar_b, slen, lr, 0.01, step);
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        print!("{} | {:4.1}s | loss={:.4}", label, secs, last_loss);
+        for &k_eval in &[4usize, 16, 32, 64, 128] {
+            let a = eval_perm_mqar(&model, &grp, k_eval, 2, 32);
+            print!(" | K={:3}: {:5.1}%", k_eval, a);
+        }
+        println!();
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: Natural Language Equal Wall-Clock + Zero-Shot Length Extrapolation
+    // -------------------------------------------------------------------------
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+
+    let eval_lens = [512usize, 1024, 2048, 4096];
+    let mut val_sets: Vec<(usize, Vec<(Vec<usize>, Vec<usize>)>)> = Vec::new();
+    for &elen in &eval_lens {
+        let n_win = if elen <= 1024 { 16 } else { 8 };
+        let stride = (val_shard.num_tokens.saturating_sub(elen as u64 + 2)) / n_win as u64;
+        let mut wins = Vec::with_capacity(n_win);
+        for w in 0..n_win {
+            wins.push(val_shard.read_window(w as u64 * stride, elen).expect("read val win"));
+        }
+        val_sets.push((elen, wins));
+    }
+
+    println!("\n============================================================================================================");
+    println!("Part B: Natural Language Equal Wall-Clock ({:.0}s) + Zero-Shot Length Extrapolation (train T={}, eval 512..4096)", seconds, seq_len);
+    println!("  Config: d={}, H={}, L={}, B={}, lr={:.1e}, MES-KV(chunk=64, M={}, tau={:.2})", dim, n_heads, n_layers, batch, lr_max, mes_cap, mes_tau);
+    println!("============================================================================================================");
+
+    let specs: Vec<(&str, bool, Vec<(bool, bool, usize)>)> = vec![
+        ("Baseline FA2 (RoPE)        ", false, (0..n_layers).map(|_| (false, true, 4 * dim)).collect()),
+        ("RoPE + MES-KV (M=64)       ", true,  (0..n_layers).map(|_| (false, true, 4 * dim)).collect()),
+        ("Hybrid GGA-50% + MES-KV    ", true,  (0..n_layers).map(|l| if l % 2 == 0 { (true, false, 3 * dim) } else { (false, true, 4 * dim) }).collect()),
+        ("Full GGA-NoPE + MES-KV     ", true,  (0..n_layers).map(|_| (true, false, 3 * dim)).collect()),
+    ];
+
+    let max_start = train_shard.num_tokens.saturating_sub(seq_len as u64 + 2);
+    for (label, use_mes, layer_cfg) in &specs {
+        let mut model = MiniLM::new_custom_mes(256, 256, dim, n_heads, layer_cfg, *use_mes, 64, mes_cap, mes_tau, 2026);
+        let params_m = model.param_count() as f64 / 1e6;
+        let mut rng = Rng::new(424242);
+        for _ in 0..3 {
+            let mut toks = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let pos = rng.next_u64() % max_start;
+                let (x, _) = train_shard.read_window(pos, seq_len).expect("read");
+                toks.extend_from_slice(&x);
+            }
+            let _ = model.forward_logits(&toks, batch, seq_len);
+        }
+        backend::sync();
+
+        let mut rng = Rng::new(424242);
+        let t0 = Instant::now();
+        let mut done_steps = 0usize;
+        loop {
+            let elapsed = t0.elapsed().as_secs_f64();
+            if elapsed >= seconds { break; }
+            done_steps += 1;
+            let mut toks = Vec::with_capacity(batch * seq_len);
+            let mut tgts = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let pos = rng.next_u64() % max_start;
+                let (x, y) = train_shard.read_window(pos, seq_len).expect("read");
+                toks.extend_from_slice(&x);
+                tgts.extend_from_slice(&y);
+            }
+            let frac = (elapsed / seconds).clamp(0.0, 1.0) as f32;
+            let lr = if frac < 0.05 {
+                lr_max * (frac / 0.05).max(0.05)
+            } else {
+                let p = ((frac - 0.05) / 0.95).clamp(0.0, 1.0);
+                lr_max * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let _ = model.train_step(&toks, &tgts, None, batch, seq_len, lr, 0.01, done_steps);
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        let tok_s = (done_steps * batch * seq_len) as f64 / secs;
+
+        print!("{} | {:5.2}M | {:4} st ({:6.0} B/s)", label, params_m, done_steps, tok_s);
+        let mut slots_4k = 0.0f64;
+        for (elen, wins) in &val_sets {
+            let eb = if *elen <= 1024 { 4 } else { 2 };
+            let (bpb, slots) = eval_lm_bpb_and_slots(&model, wins, *elen, eb);
+            print!(" | T={:4}:{:.4}", elen, bpb);
+            if *elen == 4096 { slots_4k = slots; }
+        }
+        if *use_mes {
+            println!(" | Bank@4K:{:4.1}/{} ({:.0}x)", slots_4k, mes_cap, 4096.0 / slots_4k.max(1.0));
+        } else {
+            println!(" | Bank@4K: 4096 (1x)");
+        }
     }
 }

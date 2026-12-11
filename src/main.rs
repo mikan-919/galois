@@ -1185,6 +1185,10 @@ fn main() {
         gga_bench::run_gga_lm_cli(&args[2..]);
         return;
     }
+    if args.len() > 1 && args[1] == "gga-mes" {
+        gga_bench::run_gga_mes_cli(&args[2..]);
+        return;
+    }
     if args.len() > 1 && args[1] == "looped-mes-bench" {
         looped_mes_bench::run_looped_mes_bench_cli(&args[2..]);
         return;
