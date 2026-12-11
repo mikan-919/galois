@@ -19,6 +19,9 @@ mod ffi {
         pub fn galois_cuda_linear_f32(a: *const f32, b: *const f32, c: *mut f32, m: i32, k: i32, n: i32);
         pub fn galois_cuda_linear_bwd_f32(dy: *const f32, x: *const f32, w: *const f32, dx: *mut f32, dw: *mut f32, m: i32, k: i32, n: i32);
         pub fn galois_cuda_linear_bwd_x_bf16(dy: *const f32, x_bf16: *const f32, w: *const f32, dx: *mut f32, dw: *mut f32, m: i32, k: i32, n: i32);
+        pub fn galois_cuda_is_fast_gemm() -> i32;
+        pub fn galois_cuda_ffn_relu2_fwd_bf16(h2: *const f32, w1: *const f32, w2: *const f32, x2_inout: *mut f32, u_bf16_out: *mut f32, rows: i32, d: i32, w: i32);
+        pub fn galois_cuda_ffn_relu2_bwd_bf16(dx2: *const f32, h2: *const f32, u_bf16: *const f32, w1: *const f32, w2: *const f32, dh2_out: *mut f32, gw1: *mut f32, gw2: *mut f32, rows: i32, d: i32, w: i32);
         pub fn galois_cuda_lm_head_ce_bwd_f32(h_f: *const f32, w_emb: *const f32, targets_host: *const i32, dh_f: *mut f32, g_emb: *mut f32, total_rows: i32, dim: i32, vocab: i32, loss_scale: f32, grad_mult: f32);
 
         pub fn galois_cuda_rmsnorm_f32(x: *const f32, w: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32);
@@ -26,6 +29,8 @@ mod ffi {
 
         pub fn galois_cuda_rope_batched_f32(x: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
         pub fn galois_cuda_rope_bwd_batched_f32(dx: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
+        pub fn galois_cuda_rope_qk_batched_f32(q: *mut f32, k: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
+        pub fn galois_cuda_rope_qk_bwd_batched_f32(dq: *mut f32, dk: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
 
         pub fn galois_cuda_swiglu_f32(ab: *const f32, out: *mut f32, rows: i32, hidden: i32);
         pub fn galois_cuda_swiglu_bwd_f32(ab: *const f32, dout: *const f32, dab: *mut f32, rows: i32, hidden: i32);
@@ -103,6 +108,12 @@ mod ffi {
         pub fn galois_cuda_scatter_add_rows_f32(src: *const f32, indices_host: *const i32, dst: *mut f32, n_idx: i32, dim: i32);
         pub fn galois_cuda_matmul_nn_f32(a: *const f32, b: *const f32, c: *mut f32, m: i32, k: i32, n: i32);
         pub fn galois_cuda_normuon_f32(p: *mut f32, g: *const f32, m: *mut f32, v_row: *mut f32, rows: i32, cols: i32, lr: f32, beta1: f32, beta2: f32, wd: f32, bc2: f32, gscale: f32);
+        pub fn galois_cuda_normuon_batched_f32(
+            p_ptrs: *const *mut f32, g_ptrs: *const *const f32,
+            m_ptrs: *const *mut f32, v_ptrs: *const *mut f32,
+            count: i32, rows: i32, cols: i32,
+            lr: f32, beta1: f32, beta2: f32, wd: f32, bc2: f32, gscale: f32,
+        );
         #[allow(dead_code)]
         pub fn galois_cuda_delta_fwp_fwd_f32(q: *const f32, k: *const f32, v: *const f32, alpha: *const f32, beta: *const f32, out: *mut f32, s_ckpt: *mut f32, batch: i32, seq_len: i32, n_heads: i32);
         #[allow(dead_code)]
@@ -592,6 +603,36 @@ pub fn rmsnorm(x: &Buf, w: &Buf, rows: usize, dim: usize, eps: f32) -> Buf {
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_qk_inplace_batched(q: &mut Buf, k: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, offset: usize, rope_base: f32) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_rope_qk_batched_f32(
+            q.as_mut_ptr(), k.as_mut_ptr(), batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, offset as i32, rope_base,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        rope_inplace_batched(q, batch, seq_len, n_heads, head_dim, offset, rope_base);
+        rope_inplace_batched(k, batch, seq_len, n_heads, head_dim, offset, rope_base);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_qk_backward_inplace_batched(dq: &mut Buf, dk: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, offset: usize, rope_base: f32) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_rope_qk_bwd_batched_f32(
+            dq.as_mut_ptr(), dk.as_mut_ptr(), batch as i32, seq_len as i32, n_heads as i32, head_dim as i32, offset as i32, rope_base,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        rope_backward_inplace_batched(dq, batch, seq_len, n_heads, head_dim, offset, rope_base);
+        rope_backward_inplace_batched(dk, batch, seq_len, n_heads, head_dim, offset, rope_base);
+    }
 }
 
 pub fn rope_inplace_batched(x: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, offset: usize, rope_base: f32) {
@@ -1873,6 +1914,80 @@ pub fn normuon_step(p: &mut Buf, g: &Buf, m: &mut Buf, v_row: &mut Buf, rows: us
             m.data[i] = beta1 * m.data[i] + (1.0 - beta1) * gi;
             p.data[i] = p.data[i] * (1.0 - lr * wd) - lr * m.data[i];
         }
+    }
+}
+
+pub fn is_fast_gemm() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        unsafe { ffi::galois_cuda_is_fast_gemm() != 0 }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
+pub fn ffn_relu2_fwd_bf16(h2: &Buf, w1: &Buf, w2: &Buf, x2: &mut Buf, rows: usize, d: usize, w: usize) -> Buf {
+    let mut u_bf16 = Buf::uninit((rows * w).div_ceil(2));
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_ffn_relu2_fwd_bf16(
+            h2.as_ptr(), w1.as_ptr(), w2.as_ptr(), x2.as_mut_ptr(), u_bf16.as_mut_ptr(),
+            rows as i32, d as i32, w as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (h2, w1, w2, x2, rows, d, w);
+        panic!("ffn_relu2_fwd_bf16 requires cuda feature");
+    }
+    u_bf16
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_relu2_bwd_bf16(
+    dx2: &Buf, h2: &Buf, u_bf16: &Buf, w1: &Buf, w2: &Buf,
+    gw1: &mut Buf, gw2: &mut Buf, rows: usize, d: usize, w: usize,
+) -> Buf {
+    let mut dh2 = Buf::uninit(rows * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_ffn_relu2_bwd_bf16(
+            dx2.as_ptr(), h2.as_ptr(), u_bf16.as_ptr(), w1.as_ptr(), w2.as_ptr(),
+            dh2.as_mut_ptr(), gw1.as_mut_ptr(), gw2.as_mut_ptr(),
+            rows as i32, d as i32, w as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dx2, h2, u_bf16, w1, w2, gw1, gw2, rows, d, w);
+        panic!("ffn_relu2_bwd_bf16 requires cuda feature");
+    }
+    dh2
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn normuon_step_batched(
+    p_ptrs: &[*mut f32], g_ptrs: &[*const f32], m_ptrs: &[*mut f32], v_ptrs: &[*mut f32],
+    rows: usize, cols: usize, lr: f32, wd: f32, step: usize, gscale: f32,
+) {
+    let count = p_ptrs.len();
+    if count == 0 { return; }
+    let beta1 = 0.95f32;
+    let beta2 = 0.95f32;
+    let bc2 = 1.0 - beta2.powi(step as i32);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_normuon_batched_f32(
+            p_ptrs.as_ptr(), g_ptrs.as_ptr(), m_ptrs.as_ptr(), v_ptrs.as_ptr(),
+            count as i32, rows as i32, cols as i32, lr, beta1, beta2, wd, bc2, gscale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (p_ptrs, g_ptrs, m_ptrs, v_ptrs, rows, cols, lr, wd, bc2, gscale);
+        panic!("normuon_step_batched requires cuda feature");
     }
 }
 
@@ -3407,6 +3522,119 @@ mod mes_kv_tests {
     }
 
     #[test]
+    fn test_mes_kv_grad_check_hd64() {
+        let (batch, seq_len, n_heads, head_dim) = (1, 256, 2, 64);
+        let (chunk_sz, bank_cap, tau) = (64, 128, 0.50);
+        let n_qkv = batch * seq_len * n_heads * head_dim;
+        let n_beta = batch * seq_len * n_heads;
+
+        let mut q_h = vec![0.0f32; n_qkv];
+        let mut k_h = vec![0.0f32; n_qkv];
+        let mut v_h = vec![0.0f32; n_qkv];
+        let mut beta_h = vec![0.0f32; n_beta];
+        let mut dout_h = vec![0.0f32; n_qkv];
+
+        let mut seed: u64 = 9876543;
+        let mut randf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 32) as f32) / (u32::MAX as f32 / 2.0)) - 1.0
+        };
+        for x in &mut q_h { *x = randf() * 1.5; }
+        for x in &mut v_h { *x = randf() * 1.5; }
+        for x in &mut beta_h { *x = randf() * 0.8; }
+        for x in &mut dout_h { *x = randf() * 1.5; }
+
+        let mut base_k = vec![vec![0.0f32; head_dim]; 5];
+        for b in 0..5 {
+            for d in 0..head_dim { base_k[b][d] = randf(); }
+        }
+        for t in 0..seq_len {
+            for h in 0..n_heads {
+                let bk = &base_k[(t + h) % 5];
+                for d in 0..head_dim {
+                    let idx = (t * n_heads + h) * head_dim + d;
+                    k_h[idx] = bk[d] + randf() * 0.05;
+                }
+            }
+        }
+
+        let q = Buf::from_slice(&q_h);
+        let k = Buf::from_slice(&k_h);
+        let v = Buf::from_slice(&v_h);
+        let beta = Buf::from_slice(&beta_h);
+        let dout = Buf::from_slice(&dout_h);
+
+        let (tape, out, lse) = mes_kv_fwd(&q, &k, &v, &beta, batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau);
+        let mut dk = Buf::zeros(n_qkv);
+        let mut dv = Buf::zeros(n_qkv);
+        let (dq, dbeta) = mes_kv_bwd(&q, &k, &v, &beta, &tape, &out, &dout, &lse, &mut dk, &mut dv, batch, seq_len, n_heads, head_dim);
+
+        let dk_h = dk.to_vec();
+        let dv_h = dv.to_vec();
+        let dbeta_h = dbeta.to_vec();
+        let dq_h = dq.to_vec();
+
+        let eps = 0.08f32;
+        let eval_loss = |q_v: &[f32], k_v: &[f32], v_v: &[f32], b_v: &[f32]| -> f32 {
+            let (_, o, _) = mes_kv_fwd(
+                &Buf::from_slice(q_v), &Buf::from_slice(k_v), &Buf::from_slice(v_v), &Buf::from_slice(b_v),
+                batch, seq_len, n_heads, head_dim, chunk_sz, bank_cap, tau,
+            );
+            let o_h = o.to_vec();
+            o_h.iter().zip(dout_h.iter()).map(|(a, b)| a * b).sum::<f32>()
+        };
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            (dot / (na * nb + 1e-12)) as f32
+        };
+
+        let mut num_b = Vec::new(); let mut ana_b = Vec::new();
+        for idx in (0..(192 * n_heads)).step_by(17) {
+            let mut bp = beta_h.clone(); bp[idx] += eps;
+            let mut bm = beta_h.clone(); bm[idx] -= eps;
+            num_b.push((eval_loss(&q_h, &k_h, &v_h, &bp) - eval_loss(&q_h, &k_h, &v_h, &bm)) / (2.0 * eps));
+            ana_b.push(dbeta_h[idx]);
+        }
+        let cos_b = cos_sim(&num_b, &ana_b);
+
+        let mut num_v = Vec::new(); let mut ana_v = Vec::new();
+        for idx in (0..(128 * n_heads * head_dim)).step_by(509) {
+            let mut vp = v_h.clone(); vp[idx] += eps;
+            let mut vm = v_h.clone(); vm[idx] -= eps;
+            num_v.push((eval_loss(&q_h, &k_h, &vp, &beta_h) - eval_loss(&q_h, &k_h, &vm, &beta_h)) / (2.0 * eps));
+            ana_v.push(dv_h[idx]);
+        }
+        let cos_v = cos_sim(&num_v, &ana_v);
+
+        let eps_k = 0.25f32;
+        let mut num_k = Vec::new(); let mut ana_k = Vec::new();
+        for idx in ((128 * n_heads * head_dim)..(192 * n_heads * head_dim)).step_by(257) {
+            let mut kp = k_h.clone(); kp[idx] += eps_k;
+            let mut km = k_h.clone(); km[idx] -= eps_k;
+            num_k.push((eval_loss(&q_h, &kp, &v_h, &beta_h) - eval_loss(&q_h, &km, &v_h, &beta_h)) / (2.0 * eps_k));
+            ana_k.push(dk_h[idx]);
+        }
+        let cos_k = cos_sim(&num_k, &ana_k);
+
+        let mut num_q = Vec::new(); let mut ana_q = Vec::new();
+        for idx in ((128 * n_heads * head_dim)..(256 * n_heads * head_dim)).step_by(509) {
+            let mut qp = q_h.clone(); qp[idx] += eps;
+            let mut qm = q_h.clone(); qm[idx] -= eps;
+            num_q.push((eval_loss(&qp, &k_h, &v_h, &beta_h) - eval_loss(&qm, &k_h, &v_h, &beta_h)) / (2.0 * eps));
+            ana_q.push(dq_h[idx]);
+        }
+        let cos_q = cos_sim(&num_q, &ana_q);
+
+        println!("MES-KV hd=64 grad check cosine sim: dbeta={:.4}, dv={:.4}, dk={:.4}, dq={:.4}", cos_b, cos_v, cos_k, cos_q);
+        assert!(cos_b > 0.95, "hd64 dbeta cosine sim too low: {:.4}", cos_b);
+        assert!(cos_v > 0.98, "hd64 dv cosine sim too low: {:.4}", cos_v);
+        assert!(cos_k > 0.90, "hd64 dk cosine sim too low: {:.4}", cos_k);
+        assert!(cos_q > 0.95, "hd64 dq cosine sim too low: {:.4}", cos_q);
+    }
+
+    #[test]
     fn test_mes_kv_shared_bank_grad_check() {
         // Exact finite-difference check for Shared-Bank Looped MES-KV:
         // Loop 0: mes_kv_fwd_shared(q0, k, v, beta) -> (shared_tape, out0, lse0)
@@ -3619,5 +3847,101 @@ mod mes_kv_tests {
         assert!(cos_k > 0.999, "key_shift dk cosine sim too low: {:.6}", cos_k);
         assert!(cos_q > 0.999, "key_shift dq cosine sim too low: {:.6}", cos_q);
         assert!(cos_s > 0.999, "key_shift dshift cosine sim too low: {:.6}", cos_s);
+    }
+
+    #[test]
+    fn test_sdpa_flash64_grad_check() {
+        let (batch, seq_len, n_heads, head_dim) = (2, 192, 2, 64);
+        let n = batch * seq_len * n_heads * head_dim;
+        let mut seed: u64 = 123456789;
+        let mut randf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((seed >> 32) as f32) / (u32::MAX as f32 / 2.0)) - 1.0
+        };
+        let q_h: Vec<f32> = (0..n).map(|_| randf() * 0.8).collect();
+        let k_h: Vec<f32> = (0..n).map(|_| randf() * 0.8).collect();
+        let v_h: Vec<f32> = (0..n).map(|_| randf() * 0.8).collect();
+        let dout_h: Vec<f32> = (0..n).map(|_| randf() * 0.8).collect();
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            (dot / (na * nb + 1e-12)) as f32
+        };
+
+        for win in [None, Some(128)] {
+            let q = Buf::from_slice(&q_h);
+            let k = Buf::from_slice(&k_h);
+            let v = Buf::from_slice(&v_h);
+            let dout = Buf::from_slice(&dout_h);
+            let (o, lse) = online_sdpa_fwd_lse_batched(&q, &k, &v, batch, seq_len, n_heads, head_dim, win);
+            let (dq, dk, dv) = online_sdpa_backward_batched(&q, &k, &v, &o, &dout, &lse, batch, seq_len, n_heads, head_dim, win);
+            let (o_h, lse_h, dq_h, dk_h, dv_h) = (o.to_vec(), lse.to_vec(), dq.to_vec(), dk.to_vec(), dv.to_vec());
+
+            // Exact FP64 CPU reference for O, LSE, dQ, dK, dV
+            let scale = 1.0f64 / (head_dim as f64).sqrt();
+            let mut o_ref = vec![0.0f32; n];
+            let mut lse_ref = vec![0.0f32; batch * seq_len * n_heads];
+            let mut dq_ref = vec![0.0f32; n];
+            let mut dk_ref = vec![0.0f32; n];
+            let mut dv_ref = vec![0.0f32; n];
+            for b in 0..batch {
+                for h in 0..n_heads {
+                    for i in 0..seq_len {
+                        let k_lo = win.map(|w| (i + 1).saturating_sub(w)).unwrap_or(0);
+                        let qi = ((b * seq_len + i) * n_heads + h) * head_dim;
+                        let mut scores = vec![0.0f64; i + 1 - k_lo];
+                        let mut mx = f64::NEG_INFINITY;
+                        for j in k_lo..=i {
+                            let kj = ((b * seq_len + j) * n_heads + h) * head_dim;
+                            let mut dot = 0.0f64;
+                            for d in 0..head_dim { dot += q_h[qi + d] as f64 * k_h[kj + d] as f64; }
+                            let sc = dot * scale;
+                            scores[j - k_lo] = sc;
+                            if sc > mx { mx = sc; }
+                        }
+                        let mut sum_e = 0.0f64;
+                        for s in &mut scores { *s = (*s - mx).exp(); sum_e += *s; }
+                        lse_ref[(b * seq_len + i) * n_heads + h] = (mx + sum_e.ln()) as f32;
+                        let mut d_i = 0.0f64;
+                        for d in 0..head_dim {
+                            let mut acc = 0.0f64;
+                            for j in k_lo..=i {
+                                let vj = ((b * seq_len + j) * n_heads + h) * head_dim;
+                                acc += (scores[j - k_lo] / sum_e) * v_h[vj + d] as f64;
+                            }
+                            o_ref[qi + d] = acc as f32;
+                            d_i += acc * dout_h[qi + d] as f64;
+                        }
+                        for j in k_lo..=i {
+                            let kj = ((b * seq_len + j) * n_heads + h) * head_dim;
+                            let p = scores[j - k_lo] / sum_e;
+                            let mut dp = 0.0f64;
+                            for d in 0..head_dim {
+                                dp += dout_h[qi + d] as f64 * v_h[kj + d] as f64;
+                                dv_ref[kj + d] += (p * dout_h[qi + d] as f64) as f32;
+                            }
+                            let ds = scale * p * (dp - d_i);
+                            for d in 0..head_dim {
+                                dq_ref[qi + d] += (ds * k_h[kj + d] as f64) as f32;
+                                dk_ref[kj + d] += (ds * q_h[qi + d] as f64) as f32;
+                            }
+                        }
+                    }
+                }
+            }
+            let co = cos_sim(&o_ref, &o_h);
+            let cl = cos_sim(&lse_ref, &lse_h);
+            let cq = cos_sim(&dq_ref, &dq_h);
+            let ck = cos_sim(&dk_ref, &dk_h);
+            let cv = cos_sim(&dv_ref, &dv_h);
+            println!("SDPA Flash64 ({:?}) vs FP64 ref: o={:.6}, lse={:.6}, dq={:.6}, dk={:.6}, dv={:.6}", win, co, cl, cq, ck, cv);
+            assert!(co > 0.9999, "SDPA Flash64 ({:?}) o cos too low: {:.6}", win, co);
+            assert!(cl > 0.9999, "SDPA Flash64 ({:?}) lse cos too low: {:.6}", win, cl);
+            assert!(cq > 0.999, "SDPA Flash64 ({:?}) dq cos too low: {:.6}", win, cq);
+            assert!(ck > 0.999, "SDPA Flash64 ({:?}) dk cos too low: {:.6}", win, ck);
+            assert!(cv > 0.999, "SDPA Flash64 ({:?}) dv cos too low: {:.6}", win, cv);
+        }
     }
 }

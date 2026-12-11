@@ -14,6 +14,65 @@
 
 use crate::backend::{self, Buf};
 use crate::model::{ModelConfig, Rng};
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+#[derive(Default)]
+struct TrainProfStats {
+    active: bool,
+    zero_grad: f64,
+    fwd_emb: f64,
+    fwd_qkv: f64,
+    fwd_mes: f64,
+    fwd_sdpa: f64,
+    fwd_oproj: f64,
+    fwd_ffn: f64,
+    lm_head: f64,
+    bwd_ffn: f64,
+    bwd_oproj: f64,
+    bwd_sdpa: f64,
+    bwd_mes: f64,
+    bwd_qkv: f64,
+    bwd_emb: f64,
+    opt_gnorm: f64,
+    opt_step: f64,
+}
+
+thread_local! {
+    static TPROF: RefCell<TrainProfStats> = RefCell::new(TrainProfStats::default());
+}
+
+#[inline]
+fn train_prof_env() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| std::env::var("TRAIN_PROF").map(|v| v == "1").unwrap_or(false))
+}
+
+#[inline]
+fn tprof_active() -> bool {
+    if !train_prof_env() { return false; }
+    TPROF.with(|p| p.borrow().active)
+}
+
+#[inline]
+fn tprof_mark() -> Option<Instant> {
+    if tprof_active() {
+        backend::sync();
+        Some(Instant::now())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn tprof_add(t0: Option<Instant>, f: impl FnOnce(&mut TrainProfStats, f64)) {
+    if let Some(t) = t0 {
+        backend::sync();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        TPROF.with(|p| f(&mut p.borrow_mut(), ms));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnKind {
@@ -564,9 +623,11 @@ impl GridOpt {
             engram_proj: Opt2D::new(ep_r, ep_c, ep_nm), engram_gate: Opt1D::new(b.engram_gate.len()),
         }
     }
-    fn step(&mut self, b: &mut GridBlock, g: &GridGrads, lr: f32, wd: f32, s: usize, eff: f32) {
+    fn step(&mut self, b: &mut GridBlock, g: &GridGrads, lr: f32, wd: f32, s: usize, eff: f32, skip_large_nm: bool) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
-        self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
+        if !(skip_large_nm && self.qkv_w.use_normuon) {
+            self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
+        }
         self.q_norm.step(&mut b.q_norm, &g.q_norm, lr, 0.0, s, eff);
         self.k_norm.step(&mut b.k_norm, &g.k_norm, lr, 0.0, s, eff);
         self.v_res_alpha.step(&mut b.v_res_alpha, &g.v_res_alpha, lr, 0.0, s, eff);
@@ -591,11 +652,17 @@ impl GridOpt {
             self.lift_pos.step(&mut b.lift_pos, &g.lift_pos, lr, 0.0, s, eff);
             self.lift_gamma.step(&mut b.lift_gamma, &g.lift_gamma, lr, 0.0, s, eff);
         }
-        self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff);
+        if !(skip_large_nm && self.out_proj_w.use_normuon) {
+            self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff);
+        }
         self.norm2.step(&mut b.norm2, &g.norm2, lr, 0.0, s, eff);
         if b.spec.dense_w > 0 || b.spec.looped_w > 0 || b.spec.clifford_w > 0 {
-            self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff);
-            self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff);
+            if !(skip_large_nm && self.w1.use_normuon) {
+                self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff);
+            }
+            if !(skip_large_nm && self.w2.use_normuon) {
+                self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff);
+            }
         }
         if b.spec.looped_w > 0 {
             self.film_g0.step(&mut b.film_g0, &g.film_g0, lr, 0.0, s, eff);
@@ -683,6 +750,7 @@ struct GridTape {
     x1: Buf,
     h2: Buf,
     dense_u: Option<Buf>,
+    dense_u_bf16: bool,
     dense_reuse_map: Option<(Vec<i32>, Vec<i32>)>,
     looped: Option<LoopedBranchTape>,
     moe: Option<MoeBranchTape>,
@@ -990,6 +1058,15 @@ impl FfnGridTrainer {
     }
 
     pub fn zero_grad(&mut self) {
+        if train_prof_env() {
+            let act = self.step_count == 5;
+            TPROF.with(|p| {
+                let mut st = p.borrow_mut();
+                if act { *st = TrainProfStats { active: true, ..Default::default() }; }
+                else { st.active = false; }
+            });
+        }
+        let tp = tprof_mark();
         self.g_emb.zero_fill();
         self.g_w_tail.zero_fill();
         self.g_p_tail.zero_fill();
@@ -997,6 +1074,7 @@ impl FfnGridTrainer {
         if let Some(ref mut gmb) = self.g_moe_bank { gmb.zero_fill(); }
         if let Some(ref mut geg) = self.g_engram { for t in &mut geg.tables { t.zero_fill(); } }
         self.g_norm_f.zero_fill();
+        tprof_add(tp, |s, ms| s.zero_grad += ms);
     }
 
     fn forward_block(
@@ -1016,11 +1094,17 @@ impl FfnGridTrainer {
     ) -> (Buf, GridTape, Buf) {
         let rows = batch * seq_len;
         let d = b.dim;
+        let tp_qkv = tprof_mark();
         let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
         let qkv = backend::linear(&h1, &b.qkv_w, rows, d, 3 * d);
         let (q_raw, k_raw, v_raw) = backend::qkv_split(&qkv, rows, d);
-        let mut v_raw_ret = Buf::uninit(v_raw.len());
-        v_raw_ret.copy_range_from(0, &v_raw, 0, v_raw.len());
+        let v_raw_ret = if v_first.is_none() {
+            let mut vr = Buf::uninit(v_raw.len());
+            vr.copy_range_from(0, &v_raw, 0, v_raw.len());
+            vr
+        } else {
+            Buf::zeros(1)
+        };
 
         let v_eff = if let Some(v1) = v_first {
             let diff = backend::scaled_diff(v1, &v_raw, &b.v_res_alpha, rows, d);
@@ -1058,6 +1142,8 @@ impl FfnGridTrainer {
         } else {
             None
         };
+        tprof_add(tp_qkv, |s, ms| s.fwd_qkv += ms);
+        let tp_mes = tprof_mark();
         let mes_kv_pre = if b.attn_kind == AttnKind::MesKv && !b.swa_only {
             match mes_opt {
                 MesLoopFwdOpt::SharedRead(shared_tape) => {
@@ -1128,6 +1214,8 @@ impl FfnGridTrainer {
         } else {
             None
         };
+        tprof_add(tp_mes, |s, ms| s.fwd_mes += ms);
+        let tp_qkv2 = tprof_mark();
         let mut ks_tape: Option<(Buf, Buf, Buf)> = None;
         let gdn_pre = if b.attn_kind == AttnKind::Gdn && !b.swa_only {
             assert_eq!(b.head_dim, 64, "AttnKind::Gdn requires head_dim == 64");
@@ -1169,15 +1257,14 @@ impl FfnGridTrainer {
                 k_rot.copy_range_from(0, k_mes, 0, k_rot.len());
             }
         }
-        backend::rope_inplace_batched(&mut q_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-        backend::rope_inplace_batched(&mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+        backend::rope_qk_inplace_batched(&mut q_rot, &mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+        tprof_add(tp_qkv2, |s, ms| s.fwd_qkv += ms);
 
+        let tp_sdpa = tprof_mark();
         let (o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, gdn_tape, attn_out) = match b.attn_kind {
             AttnKind::FullCausal => {
                 let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q_rot, &k_rot, &v_eff, batch, seq_len, b.n_heads, b.head_dim, None);
-                let mut ao = Buf::uninit(o.len());
-                ao.copy_range_from(0, &o, 0, o.len());
-                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, ao)
+                (o, lse, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, Buf::zeros(1))
             }
             AttnKind::Gdn => {
                 if b.swa_only {
@@ -1252,15 +1339,19 @@ impl FfnGridTrainer {
             }
         };
 
-        let proj = backend::linear(&attn_out, &b.out_proj_w, rows, d, d);
+        tprof_add(tp_sdpa, |s, ms| s.fwd_sdpa += ms);
+        let tp_oproj = tprof_mark();
+        let proj = backend::linear(if b.attn_kind == AttnKind::FullCausal { &o_swa } else { &attn_out }, &b.out_proj_w, rows, d, d);
         let x1 = backend::axpy(x, &proj, 1.0);
         let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
 
         let mut x2 = Buf::uninit(x1.len());
         x2.copy_range_from(0, &x1, 0, x1.len());
+        tprof_add(tp_oproj, |s, ms| s.fwd_oproj += ms);
 
+        let tp_ffn = tprof_mark();
         // Branch 1: Dense ReLU^2 (optional 2-bit STE quantization or causal non-adjacent FFN reuse)
-        let (dense_u, dense_reuse_map) = if b.spec.dense_w > 0 {
+        let (dense_u, dense_u_bf16, dense_reuse_map) = if b.spec.dense_w > 0 {
             if b.spec.dense_reuse_tau > 0.0 {
                 let (active_idx, row_to_act) = backend::ffn_reuse_route(&h2, batch, seq_len, d, b.spec.dense_reuse_tau);
                 let n_act = active_idx.len();
@@ -1270,7 +1361,10 @@ impl FfnGridTrainer {
                 let mlp_act = backend::linear(&act_act, &b.w2, n_act, b.spec.dense_w, d);
                 let mlp = backend::gather_rows(&mlp_act, &row_to_act, d);
                 x2 = backend::axpy(&x2, &mlp, 1.0);
-                (Some(u_act), Some((active_idx, row_to_act)))
+                (Some(u_act), false, Some((active_idx, row_to_act)))
+            } else if !b.spec.dense_bit2 && backend::is_fast_gemm() && (rows * d * b.spec.dense_w) >= 4_000_000 && (rows * b.spec.dense_w) % 2 == 0 {
+                let u_bf = backend::ffn_relu2_fwd_bf16(&h2, &b.w1, &b.w2, &mut x2, rows, d, b.spec.dense_w);
+                (Some(u_bf), true, None)
             } else {
                 let u = if b.spec.dense_bit2 {
                     let w1q = backend::quant2_per_row(&b.w1, b.spec.dense_w, d);
@@ -1286,11 +1380,12 @@ impl FfnGridTrainer {
                     backend::linear(&act, &b.w2, rows, b.spec.dense_w, d)
                 };
                 x2 = backend::axpy(&x2, &mlp, 1.0);
-                (Some(u), None)
+                (Some(u), false, None)
             }
         } else {
-            (None, None)
+            (None, false, None)
         };
+        tprof_add(tp_ffn, |s, ms| s.fwd_ffn += ms);
 
         // Branch 2: Modulated Looped Narrow-FFN (x2 iterations)
         let looped = if b.spec.looped_w > 0 {
@@ -1427,7 +1522,7 @@ impl FfnGridTrainer {
             q_nope: q_nope_opt.as_ref().map(backend::pack_bf16),
             k_nope: None,
             o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, gdn_tape, ks_tape, attn_out, x1, h2,
-            dense_u, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
+            dense_u, dense_u_bf16, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
         };
         (x2, tape, v_raw_ret)
     }
@@ -1459,6 +1554,7 @@ impl FfnGridTrainer {
     ) -> Buf {
         let rows = tape.batch * tape.seq_len;
         let d = b.dim;
+        let tp_bffn = tprof_mark();
         let mut dh2_opt: Option<Buf> = None;
         let mut accum_dh2 = |part: Buf| {
             dh2_opt = Some(match dh2_opt.take() {
@@ -1480,6 +1576,11 @@ impl FfnGridTrainer {
                 let mut dh2_full = Buf::zeros(rows * d);
                 backend::scatter_rows(&dh2_act, active_idx, &mut dh2_full, d);
                 accum_dh2(dh2_full);
+            } else if tape.dense_u_bf16 {
+                let dh2_d = backend::ffn_relu2_bwd_bf16(
+                    dx2, &tape.h2, u, &b.w1, &b.w2, &mut g.w1, &mut g.w2, rows, d, b.spec.dense_w,
+                );
+                accum_dh2(dh2_d);
             } else {
                 let act = backend::relu2(u);
                 let dact = if b.spec.dense_bit2 {
@@ -1588,9 +1689,18 @@ impl FfnGridTrainer {
         let dh2 = dh2_opt.expect("At least one FFN branch must be active");
         let dx1_norm = backend::rmsnorm_backward(&tape.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx1 = backend::axpy(dx2, &dx1_norm, 1.0);
+        tprof_add(tp_bffn, |s, ms| s.bwd_ffn += ms);
 
-        let d_attn_out = backend::linear_backward(&dx1, &tape.attn_out, &b.out_proj_w, &mut g.out_proj_w, rows, d, d);
+        let tp_bop = tprof_mark();
+        let d_attn_out = backend::linear_backward(
+            &dx1,
+            if b.attn_kind == AttnKind::FullCausal { &tape.o_swa } else { &tape.attn_out },
+            &b.out_proj_w, &mut g.out_proj_w, rows, d, d,
+        );
+        tprof_add(tp_bop, |s, ms| s.bwd_oproj += ms);
 
+        let tp_bsdpa = tprof_mark();
+        let is_std_mes = b.attn_kind == AttnKind::MesKv && !b.swa_only && matches!(mes_bwd_opt, MesLoopBwdOpt::Standard);
         let mut gdn_dq_raw_extra: Option<Buf> = None;
         let mut gdn_dk_raw_extra: Option<Buf> = None;
         let (mut dq_rot, mut dk_rot, dv_eff, mut dh1_gates) = match b.attn_kind {
@@ -1720,8 +1830,7 @@ impl FfnGridTrainer {
                 let unb_chunk_sz = b.swa_window.clamp(32, 256);
                 let dq_lm = if b.attn_kind == AttnKind::MesKv {
                     if !b.pure_global {
-                        backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                        backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                        backend::rope_qk_backward_inplace_batched(&mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
                         if b.global_key_shift && b.mes_indep_swa_ks {
                             if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
                                 let mut dk_swa_orig = Buf::zeros(k_pre.len());
@@ -1779,6 +1888,8 @@ impl FfnGridTrainer {
                             dq_mes
                         }
                         MesLoopBwdOpt::Standard => {
+                            tprof_add(tp_bsdpa, |s, ms| s.bwd_sdpa += ms);
+                            let tp_bmes = tprof_mark();
                             let kn = tape.mes_k_nope.as_ref().unwrap();
                             let k_mes = tape.mes_k_mes.as_ref().unwrap();
                             let mut dk_mes = Buf::zeros(kn.len());
@@ -1809,6 +1920,7 @@ impl FfnGridTrainer {
                                 let dh1_beta = backend::linear_backward(&dbeta_logit, &tape.h1, &b.beta_w, &mut g.beta_w, rows, d, b.n_heads);
                                 dh1_g = backend::axpy(&dh1_g, &dh1_beta, 1.0);
                             }
+                            tprof_add(tp_bmes, |s, ms| s.bwd_mes += ms);
                             dq_mes
                         }
                     }
@@ -1875,9 +1987,12 @@ impl FfnGridTrainer {
             }
         };
 
+        if !is_std_mes {
+            tprof_add(tp_bsdpa, |s, ms| s.bwd_sdpa += ms);
+        }
+        let tp_bqkv = tprof_mark();
         if !b.swa_only && b.attn_kind != AttnKind::KvMergeDsca && b.attn_kind != AttnKind::KvMergeUnb && b.attn_kind != AttnKind::MesKv && b.attn_kind != AttnKind::Gdn {
-            backend::rope_backward_inplace_batched(&mut dq_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-            backend::rope_backward_inplace_batched(&mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+            backend::rope_qk_backward_inplace_batched(&mut dq_rot, &mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
         }
         if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
             if b.attn_kind == AttnKind::FullCausal || b.swa_only {
@@ -1924,7 +2039,9 @@ impl FfnGridTrainer {
             dh1 = backend::axpy(&dh1, &dh1_g, 1.0);
         }
         let dx_norm = backend::rmsnorm_backward(&tape.x, &b.norm1, &dh1, &mut g.norm1, rows, d, 1e-6);
-        backend::axpy(&dx1, &dx_norm, 1.0)
+        let dx_out = backend::axpy(&dx1, &dx_norm, 1.0);
+        tprof_add(tp_bqkv, |s, ms| s.bwd_qkv += ms);
+        dx_out
     }
 
     pub fn forward_backward_batched_accum(
@@ -1940,6 +2057,7 @@ impl FfnGridTrainer {
         let mut in_tail_pos = Vec::new();
         let mut in_tail_idx = Vec::new();
         let mut in_tail_emb: Option<Buf> = None;
+        let tp_femb = tprof_mark();
         let mut x = if vh == 0 {
             backend::embed_lookup(&self.tok_emb, tokens, d)
         } else {
@@ -1962,6 +2080,7 @@ impl FfnGridTrainer {
             }
             out
         };
+        tprof_add(tp_femb, |s, ms| s.fwd_emb += ms);
 
         let (engram_ids, engram_raw) = if let Some(ref eg) = self.engram {
             let ids = hash_engram_ids(tokens, batch, seq_len, eg.n_slots, eg.is_v2);
@@ -2125,6 +2244,7 @@ impl FfnGridTrainer {
                 if idx == 0 { v_first = Some(vr); }
             }
         }
+        let tp_lm = tprof_mark();
         let h_f = backend::rmsnorm(&x, &self.norm_f, rows, d, 1e-6);
 
         let (loss, dh_f) = if vh == 0 {
@@ -2161,6 +2281,7 @@ impl FfnGridTrainer {
         };
 
         let mut dx = backend::rmsnorm_backward(&x, &self.norm_f, &dh_f, &mut self.g_norm_f, rows, d, 1e-6);
+        tprof_add(tp_lm, |s, ms| s.lm_head += ms);
         let mut dv_first_acc = if v_first.is_some() { Some(Buf::zeros(rows * d)) } else { None };
         let mut d_engram_acc = self.engram.as_ref().map(|eg| Buf::zeros(rows * eg.tables.len() * eg.head_dim));
         for i in (0..self.blocks.len()).rev() {
@@ -2235,6 +2356,7 @@ impl FfnGridTrainer {
             scatter_engram_grads(geg, &ids, &de_raw, rows, hd, is_v2);
         }
 
+        let tp_bemb = tprof_mark();
         if vh == 0 {
             backend::embed_backward(&dx, tokens, &mut self.g_emb, d);
         } else {
@@ -2249,6 +2371,7 @@ impl FfnGridTrainer {
                 backend::scatter_add_rows(&d_t_emb, &in_tail_idx, &mut self.g_w_tail, rt);
             }
         }
+        tprof_add(tp_bemb, |s, ms| s.bwd_emb += ms);
         loss
     }
 
@@ -2281,7 +2404,10 @@ impl FfnGridTrainer {
             if b.spec.pkm_rank > 0 { refs.push(&g.k1_w); refs.push(&g.k2_w); refs.push(&g.u_w); refs.push(&g.val_bank); }
             if b.spec.use_engram { refs.push(&g.engram_proj); refs.push(&g.engram_gate); }
         }
+        let tp_gn = tprof_mark();
         let gnorm = if max_grad_norm > 0.0 { backend::global_grad_norm(&refs, grad_scale) } else { 0.0 };
+        tprof_add(tp_gn, |s, ms| s.opt_gnorm += ms);
+        let tp_os = tprof_mark();
         let eff = if max_grad_norm > 0.0 && gnorm > max_grad_norm { grad_scale * (max_grad_norm / (gnorm + 1e-6)) } else { grad_scale };
         self.step_count += 1;
         let s = self.step_count;
@@ -2299,8 +2425,79 @@ impl FfnGridTrainer {
                 o.step(t, g, lr * 4.0, 0.0, s, eff);
             }
         }
+        #[cfg(feature = "cuda")]
+        let use_batched_nm = self.cfg.use_normuon && backend::is_fast_gemm() && self.blocks.len() > 1;
+        #[cfg(not(feature = "cuda"))]
+        let use_batched_nm = false;
+
         for ((o, b), g) in self.opt_blocks.iter_mut().zip(self.blocks.iter_mut()).zip(self.g_blocks.iter()) {
-            o.step(b, g, lr, wd, s, eff);
+            o.step(b, g, lr, wd, s, eff, use_batched_nm);
+        }
+        #[cfg(feature = "cuda")]
+        if use_batched_nm {
+            let nm_lr = lr * 6.0;
+            // Batch 1: qkv_w across all blocks
+            let (mut pp, mut gp, mut mp, mut vp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut sh = (0usize, 0usize);
+            for ((o, b), g) in self.opt_blocks.iter_mut().zip(self.blocks.iter_mut()).zip(self.g_blocks.iter()) {
+                if o.qkv_w.use_normuon {
+                    sh = (o.qkv_w.rows, o.qkv_w.cols);
+                    pp.push(b.qkv_w.as_mut_ptr()); gp.push(g.qkv_w.as_ptr());
+                    mp.push(o.qkv_w.m.as_mut_ptr()); vp.push(o.qkv_w.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            // Batch 2: out_proj_w across all blocks
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.opt_blocks.iter_mut().zip(self.blocks.iter_mut()).zip(self.g_blocks.iter()) {
+                if o.out_proj_w.use_normuon {
+                    sh = (o.out_proj_w.rows, o.out_proj_w.cols);
+                    pp.push(b.out_proj_w.as_mut_ptr()); gp.push(g.out_proj_w.as_ptr());
+                    mp.push(o.out_proj_w.m.as_mut_ptr()); vp.push(o.out_proj_w.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            // Batch 3 & 4: w1 and w2 grouped by shape
+            use std::collections::BTreeMap;
+            let mut w1_groups: BTreeMap<(usize, usize), (Vec<*mut f32>, Vec<*const f32>, Vec<*mut f32>, Vec<*mut f32>)> = BTreeMap::new();
+            let mut w2_groups: BTreeMap<(usize, usize), (Vec<*mut f32>, Vec<*const f32>, Vec<*mut f32>, Vec<*mut f32>)> = BTreeMap::new();
+            for ((o, b), g) in self.opt_blocks.iter_mut().zip(self.blocks.iter_mut()).zip(self.g_blocks.iter()) {
+                if b.spec.dense_w > 0 || b.spec.looped_w > 0 || b.spec.clifford_w > 0 {
+                    if o.w1.use_normuon {
+                        let e = w1_groups.entry((o.w1.rows, o.w1.cols)).or_default();
+                        e.0.push(b.w1.as_mut_ptr()); e.1.push(g.w1.as_ptr());
+                        e.2.push(o.w1.m.as_mut_ptr()); e.3.push(o.w1.v.as_mut_ptr());
+                    }
+                    if o.w2.use_normuon {
+                        let e = w2_groups.entry((o.w2.rows, o.w2.cols)).or_default();
+                        e.0.push(b.w2.as_mut_ptr()); e.1.push(g.w2.as_ptr());
+                        e.2.push(o.w2.m.as_mut_ptr()); e.3.push(o.w2.v.as_mut_ptr());
+                    }
+                }
+            }
+            for ((r, c), (pp, gp, mp, vp)) in w1_groups {
+                backend::normuon_step_batched(&pp, &gp, &mp, &vp, r, c, nm_lr, wd, s, eff);
+            }
+            for ((r, c), (pp, gp, mp, vp)) in w2_groups {
+                backend::normuon_step_batched(&pp, &gp, &mp, &vp, r, c, nm_lr, wd, s, eff);
+            }
+        }
+        tprof_add(tp_os, |s, ms| s.opt_step += ms);
+        if tprof_active() {
+            TPROF.with(|p| {
+                let st = p.borrow();
+                let fwd_sum = st.fwd_emb + st.fwd_qkv + st.fwd_mes + st.fwd_sdpa + st.fwd_oproj + st.fwd_ffn;
+                let bwd_sum = st.bwd_ffn + st.bwd_oproj + st.bwd_sdpa + st.bwd_mes + st.bwd_qkv + st.bwd_emb;
+                let opt_sum = st.zero_grad + st.opt_gnorm + st.opt_step;
+                let tot = fwd_sum + st.lm_head + bwd_sum + opt_sum;
+                println!("  [TRAIN_PROF step=6 tot={:.2}ms] FWD={:.2}ms (emb={:.2} qkv+prep={:.2} mes={:.2} sdpa={:.2} oproj={:.2} ffn={:.2}) | LM_HEAD={:.2}ms | BWD={:.2}ms (ffn={:.2} oproj={:.2} sdpa={:.2} mes={:.2} qkv+prep={:.2} emb={:.2}) | OPT={:.2}ms (zero={:.2} gnorm={:.2} adamw={:.2})",
+                    tot, fwd_sum, st.fwd_emb, st.fwd_qkv, st.fwd_mes, st.fwd_sdpa, st.fwd_oproj, st.fwd_ffn,
+                    st.lm_head,
+                    bwd_sum, st.bwd_ffn, st.bwd_oproj, st.bwd_sdpa, st.bwd_mes, st.bwd_qkv, st.bwd_emb,
+                    opt_sum, st.zero_grad, st.opt_gnorm, st.opt_step);
+            });
         }
         gnorm
     }
