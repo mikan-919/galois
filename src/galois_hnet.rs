@@ -224,7 +224,7 @@ struct LocalTape {
     x_in: Buf, h1: Buf,
     q_raw: Option<Buf>, k_raw: Option<Buf>, v: Option<Buf>,
     q_rope: Option<Buf>, k_rope: Option<Buf>, o_swa: Option<Buf>, lse_swa: Option<Buf>,
-    x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Buf, e_proj: Buf,
+    x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Option<Buf>, ffn_bf16: bool, e_proj: Buf,
     batch: usize, seq_len: usize,
 }
 
@@ -328,19 +328,19 @@ impl MesTrunkOpt {
             w2: Opt2D::new(d, 3 * d, use_nm),
         }
     }
-    fn step(&mut self, b: &mut MesTrunkBlock, g: &MesTrunkGrads, lr: f32, wd: f32, s: usize, eff: f32) {
+    fn step(&mut self, b: &mut MesTrunkBlock, g: &MesTrunkGrads, lr: f32, wd: f32, s: usize, eff: f32, skip_nm: bool) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
-        self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
+        if !(skip_nm && self.qkv_w.use_normuon) { self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff); }
         self.q_norm.step(&mut b.q_norm, &g.q_norm, lr, 0.0, s, eff);
         self.k_norm.step(&mut b.k_norm, &g.k_norm, lr, 0.0, s, eff);
         self.v_res_alpha.step(&mut b.v_res_alpha, &g.v_res_alpha, lr, 0.0, s, eff);
         self.ks_w.step(&mut b.ks_w, &g.ks_w, lr, wd, s, eff);
         if b.use_mes { self.beta_w.step(&mut b.beta_w, &g.beta_w, lr, wd, s, eff); }
         self.gate_w.step(&mut b.gate_w, &g.gate_w, lr, wd, s, eff);
-        self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff);
+        if !(skip_nm && self.out_proj_w.use_normuon) { self.out_proj_w.step(&mut b.out_proj_w, &g.out_proj_w, lr, wd, s, eff); }
         self.norm2.step(&mut b.norm2, &g.norm2, lr, 0.0, s, eff);
-        self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff);
-        self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff);
+        if !(skip_nm && self.w1.use_normuon) { self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff); }
+        if !(skip_nm && self.w2.use_normuon) { self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff); }
     }
 }
 
@@ -351,7 +351,7 @@ struct MesTrunkTape {
     o_swa: Buf, lse_swa: Buf,
     beta_logit: Option<Buf>, mes_tape: Option<MesKvTape>, o_mes: Option<Buf>, lse_mes: Option<Buf>,
     g_swa: Buf, g_mes: Option<Buf>, attn_comb: Buf,
-    x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Buf,
+    x1: Buf, h2: Buf, ffn_u: Buf, ffn_a: Option<Buf>, ffn_bf16: bool,
     batch: usize, seq_len: usize,
 }
 
@@ -620,17 +620,23 @@ impl GaloisHNetTrainer {
         };
 
         let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
-        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
-        let ffn_a = backend::relu2(&ffn_u);
-        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 2 * d, d);
-        let x_plus_ffn = backend::axpy(&x1, &ffn_out, 1.0);
+        let (x_plus_ffn, ffn_u, ffn_a, ffn_bf16) = if backend::is_fast_gemm() && (rows * d * 2 * d) >= 4_000_000 && (rows * 2 * d) % 2 == 0 {
+            let mut x_pf = clone_buf(&x1);
+            let u_bf = backend::ffn_relu2_fwd_bf16(&h2, &b.w1, &b.w2, &mut x_pf, rows, d, 2 * d);
+            (x_pf, u_bf, None, true)
+        } else {
+            let u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
+            let a = backend::relu2(&u);
+            let out = backend::linear(&a, &b.w2, rows, 2 * d, d);
+            (backend::axpy(&x1, &out, 1.0), u, Some(a), false)
+        };
 
         let e_proj = backend::linear(eraw, &b.engram_proj, rows, b.eg_in, d);
         let x_out = backend::ctx_gate_add_fwd(&x_plus_ffn, &h2, &e_proj, &b.engram_gate, rows, d);
 
         let tape = LocalTape {
             x_in: clone_buf(x), h1, q_raw, k_raw, v, q_rope, k_rope, o_swa, lse_swa,
-            x1, h2, ffn_u, ffn_a, e_proj, batch, seq_len,
+            x1, h2, ffn_u, ffn_a, ffn_bf16, e_proj, batch, seq_len,
         };
         (x_out, tape)
     }
@@ -647,9 +653,13 @@ impl GaloisHNetTrainer {
         *d_eraw = backend::axpy(d_eraw, &de_local, 1.0);
 
         // FFN backward
-        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 2 * d, d);
-        let du = backend::relu2_backward(&t.ffn_u, &da);
-        let dh2_ffn = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 2 * d);
+        let dh2_ffn = if t.ffn_bf16 {
+            backend::ffn_relu2_bwd_bf16(dout, &t.h2, &t.ffn_u, &b.w1, &b.w2, &mut g.w1, &mut g.w2, rows, d, 2 * d)
+        } else {
+            let da = backend::linear_backward(dout, t.ffn_a.as_ref().unwrap(), &b.w2, &mut g.w2, rows, 2 * d, d);
+            let du = backend::relu2_backward(&t.ffn_u, &da);
+            backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 2 * d)
+        };
         let dh2 = backend::axpy(&dh2_ffn, &dh2_eg, 1.0);
         let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
@@ -734,16 +744,22 @@ impl GaloisHNetTrainer {
         let x1 = backend::axpy(x, &attn_out, 1.0);
 
         let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
-        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 3 * d);
-        let ffn_a = backend::relu2(&ffn_u);
-        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 3 * d, d);
-        let x_out = backend::axpy(&x1, &ffn_out, 1.0);
+        let (x_out, ffn_u, ffn_a, ffn_bf16) = if backend::is_fast_gemm() && (rows * d * 3 * d) >= 4_000_000 && (rows * 3 * d) % 2 == 0 {
+            let mut xo = clone_buf(&x1);
+            let u_bf = backend::ffn_relu2_fwd_bf16(&h2, &b.w1, &b.w2, &mut xo, rows, d, 3 * d);
+            (xo, u_bf, None, true)
+        } else {
+            let u = backend::linear(&h2, &b.w1, rows, d, 3 * d);
+            let a = backend::relu2(&u);
+            let out = backend::linear(&a, &b.w2, rows, 3 * d, d);
+            (backend::axpy(&x1, &out, 1.0), u, Some(a), false)
+        };
 
         let tape = MesTrunkTape {
             x_in: clone_buf(x), h1, q_raw, k_raw, v_raw, v_eff, q_n, k_n,
             ks_logit, k_ks, q_rope, k_rope, o_swa, lse_swa,
             beta_logit, mes_tape, o_mes, lse_mes, g_swa, g_mes, attn_comb,
-            x1, h2, ffn_u, ffn_a, batch, seq_len,
+            x1, h2, ffn_u, ffn_a, ffn_bf16, batch, seq_len,
         };
         (x_out, tape, vr_ret)
     }
@@ -758,9 +774,13 @@ impl GaloisHNetTrainer {
         let hd = b.head_dim;
 
         // FFN backward
-        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 3 * d, d);
-        let du = backend::relu2_backward(&t.ffn_u, &da);
-        let dh2 = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 3 * d);
+        let dh2 = if t.ffn_bf16 {
+            backend::ffn_relu2_bwd_bf16(dout, &t.h2, &t.ffn_u, &b.w1, &b.w2, &mut g.w1, &mut g.w2, rows, d, 3 * d)
+        } else {
+            let da = backend::linear_backward(dout, t.ffn_a.as_ref().unwrap(), &b.w2, &mut g.w2, rows, 3 * d, d);
+            let du = backend::relu2_backward(&t.ffn_u, &da);
+            backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 3 * d)
+        };
         let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
 
@@ -940,7 +960,7 @@ impl GaloisHNetTrainer {
         let (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, uncapped_rate) =
             self.run_surprisal_lif_router(tokens, &surp_cpu, batch, seq_len, m_max);
 
-        // Uncapped PI Controller: target 88% of m_max (~3.03 B/chunk at seq=1024, m_max=384)
+        // Uncapped PI Controller: target 88% of m_max (~3.03 B/chunk at seq=1024, m_max=384) so val windows never overflow m_max
         let target_rate = 0.88f32 * (m_max as f32) / (seq_len.max(1) as f32);
         let err = uncapped_rate - target_rate;
         self.tau_pi = (self.tau_pi * (1.0 + 0.15 * err) + 0.8 * err).clamp(1.0, 48.0);
@@ -1118,8 +1138,54 @@ impl GaloisHNetTrainer {
         self.o_pool_norm.step(&mut self.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
         self.o_pool_scale.step(&mut self.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
         self.o_w_up.step(&mut self.w_up, &self.g_w_up, lr, wd, s, eff);
+        let use_batched_nm = self.cfg.use_normuon && backend::is_fast_gemm() && self.trunk_blocks.len() > 1;
         for i in 0..self.trunk_blocks.len() {
-            self.o_trunk[i].step(&mut self.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff);
+            self.o_trunk[i].step(&mut self.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff, use_batched_nm);
+        }
+        // Batched NorMuon across all trunk layers (matches FfnGridTrainer: 4 batched launches instead of 28)
+        if use_batched_nm {
+            let nm_lr = lr * 6.0;
+            let n_tr = self.trunk_blocks.len();
+            let (mut pp, mut gp, mut mp, mut vp) = (Vec::with_capacity(n_tr), Vec::with_capacity(n_tr), Vec::with_capacity(n_tr), Vec::with_capacity(n_tr));
+            let mut sh = (0usize, 0usize);
+            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
+                if o.qkv_w.use_normuon {
+                    sh = (o.qkv_w.rows, o.qkv_w.cols);
+                    pp.push(b.qkv_w.as_mut_ptr()); gp.push(g.qkv_w.as_ptr());
+                    mp.push(o.qkv_w.m.as_mut_ptr()); vp.push(o.qkv_w.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
+                if o.out_proj_w.use_normuon {
+                    sh = (o.out_proj_w.rows, o.out_proj_w.cols);
+                    pp.push(b.out_proj_w.as_mut_ptr()); gp.push(g.out_proj_w.as_ptr());
+                    mp.push(o.out_proj_w.m.as_mut_ptr()); vp.push(o.out_proj_w.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
+                if o.w1.use_normuon {
+                    sh = (o.w1.rows, o.w1.cols);
+                    pp.push(b.w1.as_mut_ptr()); gp.push(g.w1.as_ptr());
+                    mp.push(o.w1.m.as_mut_ptr()); vp.push(o.w1.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
+                if o.w2.use_normuon {
+                    sh = (o.w2.rows, o.w2.cols);
+                    pp.push(b.w2.as_mut_ptr()); gp.push(g.w2.as_ptr());
+                    mp.push(o.w2.m.as_mut_ptr()); vp.push(o.w2.v.as_mut_ptr());
+                }
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
         }
         self.o_w_down.step(&mut self.w_down, &self.g_w_down, lr, wd, s, eff);
         self.o_coarse_scale.step(&mut self.coarse_scale, &self.g_coarse_scale, lr, 0.0, s, eff);

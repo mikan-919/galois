@@ -422,16 +422,16 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
                 rows.push(ArenaRow { name: "ByteHnet-v0 (DSCA)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
-            "hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "galois_hnet" => {
-                // GaloisHNet-v6: Pure O(T) Conv Local Enc/Dec (zero T=1024 attention!) + 7L x 3d-FFN Trunk (~37.4M)
-                let v6_layers = ((bpe_target_params.saturating_sub(19_680_000)) / (12 * dim * dim)).max(4);
+            "hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "hnet_v7" | "galois_hnet" => {
+                // GaloisHNet-v7: 1L Conv-Enc + 2L Conv-Dec (7B RF, zero T=1024 attn) + 96% Slot Fill + 7L x 3d Trunk (~37.7M)
+                let v7_layers = ((bpe_target_params.saturating_sub(19_680_000)) / (12 * dim * dim)).max(4);
                 // swa_window = 0 -> Full Causal FA2 + Shared Key-Shift + V-Res on compressed chunk trunk
-                let mut cfg = make_cfg(256, dim, n_heads, v6_layers, 0);
+                let mut cfg = make_cfg(256, dim, n_heads, v7_layers, 0);
                 cfg.adaptive_head = 0;
                 let mut tr = GaloisHNetTrainer::new(cfg, 42);
                 let params = tr.num_params();
                 let mut rng = Rng::new(2026);
-                let mut pb = RichProgress::new("GaloisHNet-v6 (ConvLocal)", seconds as usize);
+                let mut pb = RichProgress::new("GaloisHNet-v7 (Fused+BNM)", seconds as usize);
                 let t0 = Instant::now();
                 let mut steps = 0usize;
                 let mut mid_done = false;
@@ -473,9 +473,9 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let bpb_final = eval_galois_hnet_bpb(&mut tr, &val_wins);
                 let vram_mb = backend::vram_used_mb();
                 pb.finish();
-                println!("  [GaloisHNet-v6 (ConvLocal)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
+                println!("  [GaloisHNet-v7 (Fused+BNM)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, vram_mb);
-                rows.push(ArenaRow { name: "GaloisHNet-v6 (ConvLocal)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+                rows.push(ArenaRow { name: "GaloisHNet-v7 (Fused+BNM)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             other => eprintln!("Unknown model in --models: {}", other),
         }

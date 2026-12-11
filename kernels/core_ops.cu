@@ -1860,7 +1860,7 @@ __global__ void k_muon_nesterov_norm_batched_f32(
         float gi = g[i] * gscale;
         float mi = beta1 * m[i] + (1.0f - beta1) * gi;
         m[i] = mi;
-        float xi = gi + beta1 * mi;
+        float xi = beta1 * mi + (1.0f - beta1) * gi;
         x[i] = xi;
         acc += xi * xi;
     }
@@ -1905,8 +1905,9 @@ __global__ void k_normuon_apply_bf16_batched(
         float mean_sq = row_ss / (float)cols;
         float vr = beta2 * v_row[r] + (1.0f - beta2) * mean_sq;
         v_row[r] = vr;
-        float v_hat = vr / bc2;
-        s_scale = rsqrtf(v_hat + 1e-12f);
+        float rms_after = sqrtf(fmaxf(vr / bc2, 1e-12f));
+        float target_rms = rsqrtf((float)cols);
+        s_scale = fminf(fmaxf(target_rms / rms_after, 0.25f), 4.0f);
     }
     __syncthreads();
     float sc = s_scale;
