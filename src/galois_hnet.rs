@@ -21,10 +21,10 @@ use crate::backend::{self, Buf, MesKvTape};
 use crate::model::{ModelConfig, Rng};
 
 const MAX_CHUNK_BYTES: usize = 12;
-const AUX_LOSS_WEIGHT: f32 = 0.10;
+const AUX_LOSS_WEIGHT: f32 = 0.03;
 const LIF_KAPPA: f32 = 1.5;
 
-/// Compute FA2-aligned (multiple of 64) chunk slot capacity targeting ~2.48 B/chunk (BPE-exact 448 slots at seq=1024).
+/// Compute FA2-aligned (multiple of 64) chunk slot capacity targeting ~2.40 B/chunk (BPE-exact 448 slots at seq=1024).
 fn compute_m_max(seq_len: usize) -> usize {
     (((seq_len * 7 + 15) / 16 + 63) / 64 * 64).max(64)
 }
@@ -960,8 +960,8 @@ impl GaloisHNetTrainer {
         let (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, uncapped_rate) =
             self.run_surprisal_lif_router(tokens, &surp_cpu, batch, seq_len, m_max);
 
-        // Uncapped PI Controller: target 92% of m_max (~2.48 B/chunk at seq=1024, m_max=448) matching BPE's 2.43 B/tok
-        let target_rate = 0.92f32 * (m_max as f32) / (seq_len.max(1) as f32);
+        // Uncapped PI Controller: target 95% of m_max (~2.40 B/chunk at seq=1024, m_max=448) matching BPE's 2.43 B/tok
+        let target_rate = 0.95f32 * (m_max as f32) / (seq_len.max(1) as f32);
         let err = uncapped_rate - target_rate;
         self.tau_pi = (self.tau_pi * (1.0 + 0.15 * err) + 0.8 * err).clamp(1.0, 48.0);
         self.last_mean_chunk_len = 1.0 / uncapped_rate.max(1e-3);
@@ -1121,12 +1121,12 @@ impl GaloisHNetTrainer {
         let eff = grad_scale * clip;
 
         self.o_emb.step(&mut self.tok_emb, &self.g_emb, lr * 2.0, 0.0, s, eff);
-        // Regularized sparse Engram tables (wd=0.02, lr*5.0) to prevent 2nd-half overfitting
+        // Balanced sparse Engram tables (wd=0.005, lr*3.5) to reduce 2nd-half overfitting without erasing rare n-grams
         for i in 0..self.engram_tables.len() {
-            self.o_engram[i].step(&mut self.engram_tables[i], &self.g_engram_tables[i], lr * 5.0, 0.02, s, eff);
+            self.o_engram[i].step(&mut self.engram_tables[i], &self.g_engram_tables[i], lr * 3.5, 0.005, s, eff);
         }
         for i in 0..self.span_tables.len() {
-            self.o_span[i].step(&mut self.span_tables[i], &self.g_span_tables[i], lr * 5.0, 0.02, s, eff);
+            self.o_span[i].step(&mut self.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, s, eff);
         }
         for i in 0..self.enc_blocks.len() {
             self.o_enc[i].step(&mut self.enc_blocks[i], &self.g_enc[i], lr, wd, s, eff);
