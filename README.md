@@ -136,10 +136,17 @@ Use `bench` to benchmark **FullCausal**, **SWA-Only**, and **Hybrid-MES-KV** on 
   --preset 1b --train /path/to/train.u16 --val /path/to/val.u16 \
   --dtype u16 --vocab 50257 --steps 2000 --eval-every 500
 
-# 3B BPE (u16, vocab=50257) with gradient accumulation on an 80 GB GPU
+# 3B BPE (u16, vocab=50257) with gradient accumulation and checkpointing on an 80 GB GPU
 ./target/release/galois-rs bench \
   --preset 3b --train /path/to/train.u16 --val /path/to/val.u16 \
-  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 2000 --eval-every 500
+  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 2000 --eval-every 500 \
+  --save ./ckpts --save-every 500
+
+# Resume from saved checkpoints to continue training (e.g. step 2000 -> 4000)
+./target/release/galois-rs bench \
+  --preset 3b --train /path/to/train.u16 --val /path/to/val.u16 \
+  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 4000 --eval-every 500 \
+  --resume ./ckpts --save ./ckpts --save-every 500
 ```
 
 > **Note for non-native GPU builds:** `build.rs` compiles with `-arch=native` by default. To target a specific compute capability (e.g., H100 `sm_90` or A100 `sm_80`), pass `CUDA_ARCH=sm_90 cargo build --release --features cuda`.

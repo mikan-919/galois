@@ -2166,6 +2166,11 @@ Training & Evaluation Options:
   --no-extrap             Skip 2x / 4x zero-shot length extrapolation evaluation
   --seed <N>              Random seed for init and data sampling (default: 42)
 
+Checkpointing Options:
+  --save <dir>            Directory to save full model+optimizer checkpoints (<dir>/<preset>_<model>.ckpt)
+  --save-every <N>        Also save intermediate checkpoint every N steps (default: 0 = final only)
+  --resume <dir|file>     Resume from checkpoint file (single model) or directory (<dir>/<preset>_<model>.ckpt)
+
 Model Comparison & MES-KV Options:
   --models <csv>          Comma-separated models to run: full,swa,mes (default: full,mes)
   --mes-stride <N>        Insert 1 MES-KV layer every N layers (default: preset, e.g. 4 = 1/4 layers)
@@ -2234,6 +2239,9 @@ pub fn run_generic_bench_cli(args: &[String]) {
     let mut do_extrap = true;
     let mut use_ks = true;
     let mut seed = 42u64;
+    let mut save_dir: Option<String> = None;
+    let mut save_every = 0usize;
+    let mut resume_path: Option<String> = None;
 
     i = 0;
     while i < args.len() {
@@ -2268,6 +2276,9 @@ pub fn run_generic_bench_cli(args: &[String]) {
             "--mes-cap" => { mes_cap = next_val(i, flag).parse().expect("invalid --mes-cap"); i += 2; }
             "--tau" => { tau = next_val(i, flag).parse().expect("invalid --tau"); i += 2; }
             "--seed" => { seed = next_val(i, flag).parse().expect("invalid --seed"); i += 2; }
+            "--save" | "--save-dir" => { save_dir = Some(next_val(i, flag).to_string()); i += 2; }
+            "--save-every" => { save_every = next_val(i, flag).parse().expect("invalid --save-every"); i += 2; }
+            "--resume" => { resume_path = Some(next_val(i, flag).to_string()); i += 2; }
             "--no-extrap" => { do_extrap = false; i += 1; }
             "--no-ks" => { use_ks = false; i += 1; }
             other => {
@@ -2345,17 +2356,19 @@ pub fn run_generic_bench_cli(args: &[String]) {
     }
 
     let n_mes_layers = (0..n_layers).filter(|&l| (l + 1) % mes_stride == 0).count();
-    let mut specs: Vec<(String, AttnKind, usize, Option<usize>)> = Vec::new();
+    let mut specs: Vec<(String, &'static str, AttnKind, usize, Option<usize>)> = Vec::new();
     for tok in models_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
         match tok {
             "full" => specs.push((
                 format!("FullCausal{}", if use_ks { " (+KS)" } else { "" }),
+                "full",
                 AttnKind::FullCausal,
                 0,
                 None,
             )),
             "swa" => specs.push((
                 format!("SWA-Only (W={}{})", window, if use_ks { ",+KS" } else { "" }),
+                "swa",
                 AttnKind::MesKv,
                 n_layers,
                 None,
@@ -2368,6 +2381,7 @@ pub fn run_generic_bench_cli(args: &[String]) {
                     tau,
                     if use_ks { ",+KS" } else { "" }
                 ),
+                "mes",
                 AttnKind::MesKv,
                 0,
                 Some(mes_stride),
@@ -2423,11 +2437,15 @@ pub fn run_generic_bench_cli(args: &[String]) {
     );
     println!("==========================================================================================");
 
+    if let Some(ref dir) = save_dir {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("failed to create --save dir '{}': {}", dir, e));
+    }
+
     let mut summary: Vec<(String, f64, f64, f32, Option<f32>, Option<f32>, Option<f32>)> = Vec::new();
     let n_specs = specs.len();
     let max_off = train_end_tok.saturating_sub((seq_len + 1) as u64);
 
-    for (spec_i, (name, attn, swa_p, stride_opt)) in specs.iter().enumerate() {
+    for (spec_i, (name, tag, attn, swa_p, stride_opt)) in specs.iter().enumerate() {
         let cfg = make_cfg(vocab, d_model, n_heads, n_layers, window);
         let lut: Vec<usize> = (0..vocab).collect();
         let mut tr = FfnGridTrainer::new(cfg, seed, lut, *attn, FfnKind::Relu2);
@@ -2446,12 +2464,37 @@ pub fn run_generic_bench_cli(args: &[String]) {
         let params_m = tr.num_params() as f64 / 1e6;
 
         let mut rng = Rng::new(seed.wrapping_add(2026));
+        let mut start_step = 0usize;
+        if let Some(ref rp) = resume_path {
+            let p = std::path::Path::new(rp);
+            let ckpt_file = if p.is_dir() {
+                p.join(format!("{}_{}.ckpt", preset, tag)).to_string_lossy().into_owned()
+            } else {
+                rp.clone()
+            };
+            if std::path::Path::new(&ckpt_file).exists() {
+                let mut muts = tr.state_mut();
+                let (st, rstate) = crate::checkpoint::load_checkpoint(&ckpt_file, &mut muts)
+                    .unwrap_or_else(|e| panic!("failed to load checkpoint '{}': {}", ckpt_file, e));
+                tr.step_count = st;
+                start_step = st;
+                rng = Rng::from_state(rstate);
+                println!("    [{}] resumed from {} @ step {}", name, ckpt_file, start_step);
+            } else if !p.is_dir() {
+                panic!("--resume file '{}' does not exist", ckpt_file);
+            }
+        }
+        let ckpt_save_path = save_dir
+            .as_ref()
+            .map(|dir| std::path::Path::new(dir).join(format!("{}_{}.ckpt", preset, tag)).to_string_lossy().into_owned());
+
         let t0 = Instant::now();
         let mut train_secs = 0.0f64;
+        let run_steps = steps.saturating_sub(start_step);
         let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
         let grad_scale = 1.0f32 / (accum as f32);
 
-        for step in 0..steps {
+        for step in start_step..steps {
             let ts = Instant::now();
             tr.zero_grad();
             let mut step_loss = 0.0f32;
@@ -2470,7 +2513,8 @@ pub fn run_generic_bench_cli(args: &[String]) {
             tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
             backend::sync();
             train_secs += ts.elapsed().as_secs_f64();
-            let cur_tps = ((step + 1) * tok_per_step) as f64 / train_secs.max(1e-6);
+            let done_this_run = step + 1 - start_step;
+            let cur_tps = (done_this_run * tok_per_step) as f64 / train_secs.max(1e-6);
             pb.update(step + 1, Some(step_loss / (accum as f32)), cur_tps);
 
             if eval_every > 0 && (step + 1) % eval_every == 0 && (step + 1) < steps {
@@ -2485,6 +2529,16 @@ pub fn run_generic_bench_cli(args: &[String]) {
                     train_secs,
                     v
                 );
+            }
+            if let Some(ref sp) = ckpt_save_path {
+                if (save_every > 0 && (step + 1) % save_every == 0) || step + 1 == steps {
+                    pb.status(&format!("saving ckpt @step {}...", step + 1));
+                    backend::sync();
+                    let refs = tr.state_refs();
+                    crate::checkpoint::save_checkpoint(sp, step + 1, rng.state(), &refs)
+                        .unwrap_or_else(|e| panic!("failed to save checkpoint '{}': {}", sp, e));
+                    println!("    [{}] saved ckpt @ step {} -> {}", name, step + 1, sp);
+                }
             }
         }
 
@@ -2501,7 +2555,7 @@ pub fn run_generic_bench_cli(args: &[String]) {
         };
         pb.finish();
 
-        let tok_s = (steps * tok_per_step) as f64 / train_secs.max(1e-6);
+        let tok_s = if run_steps > 0 { (run_steps * tok_per_step) as f64 / train_secs.max(1e-6) } else { 0.0 };
         let s2 = v2.map(|v| format!(" | 2x={:.4}", v)).unwrap_or_default();
         let s4 = v4.map(|v| format!(" | 4x={:.4}", v)).unwrap_or_default();
         let s2c = v4_2c.map(|v| format!(" | C{}@4x={:.4}", mes_cap * 2, v)).unwrap_or_default();

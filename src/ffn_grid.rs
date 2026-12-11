@@ -3085,6 +3085,10 @@ impl FfnGridTrainer {
                 r.push(&b.shift_w);
                 o.shift_w.push_refs(&mut r);
             }
+            if b.global_key_shift && b.ks_w.len() > 1 {
+                r.push(&b.ks_w);
+                o.ks_w.push_refs(&mut r);
+            }
         }
         r
     }
@@ -3125,11 +3129,16 @@ impl FfnGridTrainer {
             o.router_w.push_mut(&mut r); o.moe_scale.push_mut(&mut r);
             o.k1_w.push_mut(&mut r); o.k2_w.push_mut(&mut r); o.u_w.push_mut(&mut r); o.val_bank.push_mut(&mut r);
             o.engram_proj.push_mut(&mut r); o.engram_gate.push_mut(&mut r);
+            let has_ks = b.global_key_shift && b.ks_w.len() > 1;
             if is_mes {
                 r.push(&mut b.beta_w);
                 o.beta_w.push_mut(&mut r);
                 r.push(&mut b.shift_w);
                 o.shift_w.push_mut(&mut r);
+            }
+            if has_ks {
+                r.push(&mut b.ks_w);
+                o.ks_w.push_mut(&mut r);
             }
         }
         r
