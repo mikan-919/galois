@@ -296,7 +296,7 @@ pub fn tri_delta_tpr_fwd(
 ) -> (Buf, Buf) {
     let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
     let mut y = Buf::uninit(b * t * h * 16);
-    let mut s_ckpt = Buf::uninit(b * h * n_c * 256 * 16);
+    let mut s_ckpt = Buf::uninit(b * h * n_c * 4864);
     #[cfg(feature = "cuda")]
     unsafe {
         ffi::galois_cuda_tri_delta_tpr_fwd_f32(
