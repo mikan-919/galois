@@ -2218,7 +2218,8 @@ __global__ void tpr_prep_fwd_kernel(
     if (d16 == 0) {
         float gr = gates_raw[(size_t)row * 2 * H + h];
         float br = gates_raw[(size_t)row * 2 * H + H + h];
-        gamma[rh] = 1.0f / (1.0f + expf(-(gr + 2.0f)));
+        float g_bias = (H > 1) ? (1.5f + 4.5f * ((float)h / (float)(H - 1))) : 2.0f;
+        gamma[rh] = 1.0f / (1.0f + expf(-(gr + g_bias)));
         beta[rh]  = 2.0f / (1.0f + expf(-br));
     }
 }

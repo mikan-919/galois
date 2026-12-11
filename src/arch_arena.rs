@@ -778,7 +778,7 @@ impl ArenaLM {
         backend::embed_backward(&dx, tokens, &mut self.emb.g, d);
     }
 
-    fn step(&mut self, lr: f32, wd: f32, step: usize) {
+    fn step(&mut self, lr: f32, wd: f32, step: usize) -> f32 {
         let mut grad_refs: Vec<&Buf> = Vec::new();
         grad_refs.push(&self.emb.g);
         for b in &self.blocks {
@@ -817,6 +817,7 @@ impl ArenaLM {
         }
         self.norm_f.step(lr, 0.0, step, gscale);
         self.head_w.step(lr, wd, step, gscale);
+        gnorm
     }
 
     fn train_step_masked(&mut self, tokens: &[usize], targets: &[Option<usize>], batch: usize, seq_len: usize, lr: f32, step: usize) -> (f32, f32, f32) {
@@ -853,7 +854,7 @@ impl ArenaLM {
         for val in &mut dlogits { *val *= inv; }
         let dlogits_buf = Buf::from_slice(&dlogits);
         self.backward(tokens, batch, seq_len, &dlogits_buf, &x_pre, &x_f, &tapes);
-        self.step(lr, 0.01, step);
+        let _gnorm = self.step(lr, 0.01, step);
         (loss * inv, correct as f32 / count.max(1) as f32, avg_depth)
     }
 
@@ -1518,6 +1519,192 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
     }
 }
 
+/// Long-Range Multi-Query Associative Recall / Needle-in-a-Haystack (MQAR / NIAH)
+/// Single-token atomic KV binding isolates pure long-range memory & state capacity from 2-token shift-head grokking.
+/// Vocab (448):
+///   0..384   = atomic (k, v) write token (k * 8 + v, 48 keys x 8 values; out_vocab = 8, random = 12.5%)
+///   384..400 = 16 haystack distractor tokens
+///   400..448 = query token (400 + k), target = Some(v)
+/// - `scatter_queries = true` (ID train/eval): KV writes at prefix, queries scattered in haystack.
+/// - `scatter_queries = false` (Strict NIAH OOD): KV writes at prefix (0..n_kv), pure distractors,
+///   all queries at the very end (seq_len - n_q .. seq_len) for maximum write-to-read distance ~L.
+fn gen_mqar_batch(
+    rng: &mut Rng,
+    batch: usize,
+    seq_len: usize,
+    n_kv: usize,
+    n_q: usize,
+    scatter_queries: bool,
+) -> (Vec<usize>, Vec<Option<usize>>) {
+    assert!(seq_len >= n_kv + n_q, "seq_len too small for n_kv and n_q");
+    assert!(n_kv <= 48 && n_q <= n_kv);
+    let mut toks = vec![0usize; batch * seq_len];
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let base = b * seq_len;
+
+        // Random permutation of 48 keys (all 48 keys trained uniformly even when n_kv=16)
+        let mut keys: Vec<usize> = (0..48).collect();
+        for i in 0..n_kv {
+            let j = i + (rng.next_u64() as usize % (48 - i));
+            keys.swap(i, j);
+        }
+        let mut vals = Vec::with_capacity(n_kv);
+        for _ in 0..n_kv {
+            vals.push((rng.next_u64() as usize) % 8);
+        }
+
+        // Fill entire sequence with random haystack distractors first (384..400)
+        for t in 0..seq_len {
+            toks[base + t] = 384 + ((rng.next_u64() as usize) % 16);
+        }
+        // Write atomic (k, v) tokens at prefix 0..n_kv
+        for i in 0..n_kv {
+            toks[base + i] = keys[i] * 8 + vals[i];
+        }
+
+        // Pick n_q distinct queried KV indices
+        let mut q_idx: Vec<usize> = (0..n_kv).collect();
+        for i in 0..n_q {
+            let j = i + (rng.next_u64() as usize % (n_kv - i));
+            q_idx.swap(i, j);
+        }
+
+        if scatter_queries {
+            let n_slots = seq_len - n_kv;
+            let mut slot_ids: Vec<usize> = (0..n_slots).collect();
+            for j in 0..n_q {
+                let r = j + (rng.next_u64() as usize % (n_slots - j));
+                slot_ids.swap(j, r);
+            }
+            for j in 0..n_q {
+                let pos = n_kv + slot_ids[j];
+                let idx = q_idx[j];
+                toks[base + pos] = 400 + keys[idx];
+                tgts[base + pos] = Some(vals[idx]);
+            }
+        } else {
+            // Strict NIAH: all queries at the very end of the sequence
+            let q_start = seq_len - n_q;
+            for j in 0..n_q {
+                let idx = q_idx[j];
+                toks[base + q_start + j] = 400 + keys[idx];
+                tgts[base + q_start + j] = Some(vals[idx]);
+            }
+        }
+    }
+    (toks, tgts)
+}
+
+fn run_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+    let n_kv_train = 16usize;
+    let n_q_train = 16usize;
+    let head_dim = dim / n_heads;
+    let mla_rank = (dim / 4).max(32);
+    let make_full = |k: LayerKind, rope: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, rope, fd)).collect()
+    };
+    let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
+    let mla = LayerKind::Mla { kv_rank: mla_rank };
+    let fd_tpr = iso_ffn_d(TPR_DEFAULT, dim, n_heads, 4);
+    let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
+    let fd_mla = iso_ffn_d(mla, dim, n_heads, 4);
+    let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
+        .collect();
+    let make_tpr_mla_51_nope: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| if l == 5 { (mla, false, fd_mla) } else { (TPR_DEFAULT, false, fd_tpr) })
+        .collect();
+    let make_galois_321_nope: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| match l {
+            2 | 4 => (mes, true, fd_mes),
+            5 => (mla, false, fd_mla),
+            _ => (TPR_DEFAULT, false, fd_tpr),
+        })
+        .collect();
+
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = vec![
+        ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
+        ("NoPE MLA (Full, r=32)",    make_full(mla, false)),
+        ("MES-KV (Full, O1)",        make_full(mes, true)),
+        ("Tri-Delta TPR (Sig r2)",   make_full(TPR_DEFAULT, false)),
+        ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
+        ("TPR + NoPE MLA (5:1)",     make_tpr_mla_51_nope),
+        ("Galois (3:2:1 NoPE MLA)",  make_galois_321_nope),
+    ];
+
+    // Eval scenarios: (label, seq_len, n_kv, n_q, eval_batch, n_batches, scatter)
+    let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
+        ("ID 256/16",   train_len, 16, 16, 16, 2, true),
+        ("OOD 1K/16",   1024,      16, 16,  8, 2, false),
+        ("OOD 4K/16",   4096,      16, 16,  2, 8, false),
+        ("OOD 1K/48*",  1024,      48, 32,  4, 4, false),
+    ];
+
+    println!("\n==========================================================================================================");
+    println!("  LONG-RANGE MQAR / NIAH BENCHMARK (d={}, H={}, hd={}, L={}, train L={}, KV={}, Q={}, B={}, {} steps)",
+        dim, n_heads, head_dim, n_layers, train_len, n_kv_train, n_q_train, batch, steps);
+    println!("  Vocab=448 (48x8 atomic KV writes, 16 distractors, 48 queries), Random Chance = 12.50%");
+    println!("  Train/ID: Scattered queries | OOD: Strict end-of-sequence NIAH (max distance ~L)");
+    println!("  *OOD 1K/48 tests 3x KV capacity (48 KV pairs > head_dim={} linear state rank)", head_dim);
+    println!("==========================================================================================================");
+
+    let mut summary: Vec<(String, f64, f64, Vec<f32>)> = Vec::new();
+    for (label, layer_cfg) in &configs {
+        let mut model = ArenaLM::new(448, 8, dim, n_heads, layer_cfg, 42);
+        let params_m = model.param_count() as f64 / 1e6;
+        let mut rng = Rng::new(20261211);
+        let t0 = Instant::now();
+        let warmup = (steps / 20).clamp(15, 50);
+        for step in 1..=steps {
+            let (toks, tgts) = gen_mqar_batch(&mut rng, batch, train_len, n_kv_train, n_q_train, true);
+            let lr = if step <= warmup {
+                1.5e-3 * (step as f32 / warmup as f32)
+            } else {
+                let p = (step - warmup) as f32 / (steps - warmup).max(1) as f32;
+                1.5e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let (loss, acc, _) = model.train_step_masked(&toks, &tgts, batch, train_len, lr, step);
+            if step % (steps / 4).max(1) == 0 || step == steps {
+                println!("  [{:<24}] step {:>4}/{} | loss={:.4} | train_acc={:6.2}% | {:.1}s",
+                    label, step, steps, loss, acc * 100.0, t0.elapsed().as_secs_f64());
+            }
+        }
+        backend::sync();
+        let train_secs = t0.elapsed().as_secs_f64();
+
+        let mut accs = Vec::with_capacity(eval_cases.len());
+        for &(_cname, elen, nkv, nq, eb, nb, scatter) in &eval_cases {
+            backend::clear_pool();
+            let mut erng = Rng::new(99900 + elen as u64 + nkv as u64);
+            let mut acc_sum = 0.0f32;
+            for _ in 0..nb {
+                let (et, eg) = gen_mqar_batch(&mut erng, eb, elen, nkv, nq, scatter);
+                let (acc, _) = model.eval_masked(&et, &eg, eb, elen);
+                acc_sum += acc;
+            }
+            accs.push(acc_sum / nb as f32 * 100.0);
+        }
+        println!("  => {:<24} | {:.2}M | {:5.1}s | ID 256/16: {:6.2}% | 1K/16: {:6.2}% | 4K/16: {:6.2}% | 1K/48*: {:6.2}%\n",
+            label, params_m, train_secs, accs[0], accs[1], accs[2], accs[3]);
+        summary.push((label.to_string(), params_m, train_secs, accs));
+        drop(model);
+        backend::clear_pool();
+    }
+
+    println!("==========================================================================================================");
+    println!("  MQAR / NIAH SUMMARY (Exact Accuracy %, higher is better, random = 12.50%)");
+    println!("==========================================================================================================");
+    println!("{:<26} | {:>6} | {:>6} | {:>10} | {:>10} | {:>10} | {:>10}",
+        "Architecture", "Params", "Time", "ID 256/16", "OOD 1K/16", "OOD 4K/16", "OOD 1K/48*");
+    println!("{}", "-".repeat(94));
+    for (label, pm, secs, accs) in &summary {
+        println!("{:<26} | {:>5.2}M | {:>5.1}s | {:>9.2}% | {:>9.2}% | {:>9.2}% | {:>9.2}%",
+            label, pm, secs, accs[0], accs[1], accs[2], accs[3]);
+    }
+}
+
 pub fn run_arch_arena_cli(args: &[String]) {
     let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
     let mut seconds = 30.0f64;
@@ -1563,6 +1750,12 @@ pub fn run_arch_arena_cli(args: &[String]) {
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "extrap", curve_every, &lens);
+    }
+    if mode == "mqar" {
+        let steps = fixed_steps.unwrap_or(1500);
+        let mqar_len = if seq_len == 512 { 256 } else { seq_len };
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_mqar_suite(steps, 128, 4, 6, mqar_len, mqar_batch);
     }
     if mode == "mla" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every, &eval_lens);

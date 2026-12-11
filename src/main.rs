@@ -1210,6 +1210,11 @@ fn run_tpr_cli(args: &[String]) {
             forwarded.extend_from_slice(&args[1..]);
             arch_arena::run_arch_arena_cli(&forwarded);
         }
+        "mqar" => {
+            let mut forwarded = vec!["mqar".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
         "speed" => {
             let mut forwarded = vec!["speed".to_string()];
             forwarded.extend_from_slice(&args[1..]);
@@ -1228,6 +1233,7 @@ Subcommands:
   arena | lm    Run Tri-Delta TPR + MES-KV iso-param LM Wall-Clock / Equal-Step arena
   v2            Run Tri-Delta TPR v2 ablation (Sigmoid/Softplus r2/q2, OGate, Conv5, Galois v2)
   extrap        Run Zero-Shot Length Extrapolation (train T=512 -> eval 512..32K)
+  mqar          Run Long-Range MQAR / NIAH exact recall benchmark (ID 512 -> OOD 2K/8K, 64-KV stress)
   speed         Measure forward / forward+backward throughput without training
   synth         Run 1-layer synthetic capability tests (Relational XOR, Pointer Chasing)
 
