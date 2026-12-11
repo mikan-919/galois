@@ -203,7 +203,7 @@ impl LocalOpt {
             engram_gate: Opt1D::new(d),
         }
     }
-    fn step(&mut self, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32, s: usize, eff: f32) {
+    fn step(&mut self, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32, s: usize, eff: f32, skip_nm: bool) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
         if b.swa_window > 0 {
             self.qkv_w.step(&mut b.qkv_w, &g.qkv_w, lr, wd, s, eff);
@@ -213,9 +213,9 @@ impl LocalOpt {
         }
         self.canon_w.step(&mut b.canon_w, &g.canon_w, lr, 0.0, s, eff);
         self.norm2.step(&mut b.norm2, &g.norm2, lr, 0.0, s, eff);
-        self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff);
-        self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff);
-        self.engram_proj.step(&mut b.engram_proj, &g.engram_proj, lr, wd, s, eff);
+        if !(skip_nm && self.w1.use_normuon) { self.w1.step(&mut b.w1, &g.w1, lr, wd, s, eff); }
+        if !(skip_nm && self.w2.use_normuon) { self.w2.step(&mut b.w2, &g.w2, lr, wd, s, eff); }
+        if !(skip_nm && self.engram_proj.use_normuon) { self.engram_proj.step(&mut b.engram_proj, &g.engram_proj, lr, wd, s, eff); }
         self.engram_gate.step(&mut b.engram_gate, &g.engram_gate, lr, 0.0, s, eff);
     }
 }
@@ -1102,12 +1102,13 @@ impl GaloisHNetTrainer {
             &self.g_pool_norm, &self.g_pool_scale,
             &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
         ]);
-        for g in &self.g_trunk {
+        for (b, g) in self.trunk_blocks.iter().zip(self.g_trunk.iter()) {
             all_g.extend([
                 &g.norm1, &g.qkv_w, &g.q_norm, &g.k_norm, &g.v_res_alpha,
-                &g.ks_w, &g.beta_w, &g.gate_w,
+                &g.ks_w, &g.gate_w,
                 &g.out_proj_w, &g.norm2, &g.w1, &g.w2,
             ]);
+            if b.use_mes { all_g.push(&g.beta_w); }
         }
         for (b, g) in self.dec_blocks.iter().zip(self.g_dec.iter()) {
             all_g.push(&g.norm1);
@@ -1128,8 +1129,9 @@ impl GaloisHNetTrainer {
         for i in 0..self.span_tables.len() {
             self.o_span[i].step(&mut self.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, s, eff);
         }
+        let use_batched_nm = self.cfg.use_normuon && backend::is_fast_gemm() && self.trunk_blocks.len() > 1;
         for i in 0..self.enc_blocks.len() {
-            self.o_enc[i].step(&mut self.enc_blocks[i], &self.g_enc[i], lr, wd, s, eff);
+            self.o_enc[i].step(&mut self.enc_blocks[i], &self.g_enc[i], lr, wd, s, eff, use_batched_nm);
         }
         self.o_aux_norm.step(&mut self.aux_norm, &self.g_aux_norm, lr, 0.0, s, eff);
         self.o_w_aux.step(&mut self.w_aux, &self.g_w_aux, lr * 2.0, wd, s, eff);
@@ -1137,8 +1139,9 @@ impl GaloisHNetTrainer {
         self.o_span_gate.step(&mut self.span_gate, &self.g_span_gate, lr, 0.0, s, eff);
         self.o_pool_norm.step(&mut self.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
         self.o_pool_scale.step(&mut self.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
-        self.o_w_up.step(&mut self.w_up, &self.g_w_up, lr, wd, s, eff);
-        let use_batched_nm = self.cfg.use_normuon && backend::is_fast_gemm() && self.trunk_blocks.len() > 1;
+        if !use_batched_nm || !self.o_w_up.use_normuon {
+            self.o_w_up.step(&mut self.w_up, &self.g_w_up, lr, wd, s, eff);
+        }
         for i in 0..self.trunk_blocks.len() {
             self.o_trunk[i].step(&mut self.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff, use_batched_nm);
         }
@@ -1187,13 +1190,74 @@ impl GaloisHNetTrainer {
             }
             if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
         }
-        self.o_w_down.step(&mut self.w_down, &self.g_w_down, lr, wd, s, eff);
+        if !use_batched_nm || !self.o_w_down.use_normuon {
+            self.o_w_down.step(&mut self.w_down, &self.g_w_down, lr, wd, s, eff);
+        }
         self.o_coarse_scale.step(&mut self.coarse_scale, &self.g_coarse_scale, lr, 0.0, s, eff);
         self.o_chunk_pos_emb.step(&mut self.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, s, eff);
         for i in 0..self.dec_blocks.len() {
-            self.o_dec[i].step(&mut self.dec_blocks[i], &self.g_dec[i], lr, wd, s, eff);
+            self.o_dec[i].step(&mut self.dec_blocks[i], &self.g_dec[i], lr, wd, s, eff, use_batched_nm);
         }
-        self.o_out_engram_proj.step(&mut self.out_engram_proj, &self.g_out_engram_proj, lr, wd, s, eff);
+        if !use_batched_nm || !self.o_out_engram_proj.use_normuon {
+            self.o_out_engram_proj.step(&mut self.out_engram_proj, &self.g_out_engram_proj, lr, wd, s, eff);
+        }
+        // Batch LocalBlock (enc + dec) w1 + w_up [512,256], w2 + w_down [256,512], and engram_proj + out_engram_proj [256,128] (9 -> 3 launches)
+        if use_batched_nm {
+            let nm_lr = lr * 6.0;
+            let (mut pp, mut gp, mut mp, mut vp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut sh = (0usize, 0usize);
+            for ((o, b), g) in self.o_enc.iter_mut().zip(self.enc_blocks.iter_mut()).zip(self.g_enc.iter())
+                .chain(self.o_dec.iter_mut().zip(self.dec_blocks.iter_mut()).zip(self.g_dec.iter()))
+            {
+                if o.w1.use_normuon {
+                    sh = (o.w1.rows, o.w1.cols);
+                    pp.push(b.w1.as_mut_ptr()); gp.push(g.w1.as_ptr());
+                    mp.push(o.w1.m.as_mut_ptr()); vp.push(o.w1.v.as_mut_ptr());
+                }
+            }
+            if self.o_w_up.use_normuon && (self.o_w_up.rows, self.o_w_up.cols) == sh {
+                pp.push(self.w_up.as_mut_ptr()); gp.push(self.g_w_up.as_ptr());
+                mp.push(self.o_w_up.m.as_mut_ptr()); vp.push(self.o_w_up.v.as_mut_ptr());
+            } else if self.o_w_up.use_normuon {
+                self.o_w_up.step(&mut self.w_up, &self.g_w_up, lr, wd, s, eff);
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.o_enc.iter_mut().zip(self.enc_blocks.iter_mut()).zip(self.g_enc.iter())
+                .chain(self.o_dec.iter_mut().zip(self.dec_blocks.iter_mut()).zip(self.g_dec.iter()))
+            {
+                if o.w2.use_normuon {
+                    sh = (o.w2.rows, o.w2.cols);
+                    pp.push(b.w2.as_mut_ptr()); gp.push(g.w2.as_ptr());
+                    mp.push(o.w2.m.as_mut_ptr()); vp.push(o.w2.v.as_mut_ptr());
+                }
+            }
+            if self.o_w_down.use_normuon && (self.o_w_down.rows, self.o_w_down.cols) == sh {
+                pp.push(self.w_down.as_mut_ptr()); gp.push(self.g_w_down.as_ptr());
+                mp.push(self.o_w_down.m.as_mut_ptr()); vp.push(self.o_w_down.v.as_mut_ptr());
+            } else if self.o_w_down.use_normuon {
+                self.o_w_down.step(&mut self.w_down, &self.g_w_down, lr, wd, s, eff);
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+
+            pp.clear(); gp.clear(); mp.clear(); vp.clear();
+            for ((o, b), g) in self.o_enc.iter_mut().zip(self.enc_blocks.iter_mut()).zip(self.g_enc.iter())
+                .chain(self.o_dec.iter_mut().zip(self.dec_blocks.iter_mut()).zip(self.g_dec.iter()))
+            {
+                if o.engram_proj.use_normuon {
+                    sh = (o.engram_proj.rows, o.engram_proj.cols);
+                    pp.push(b.engram_proj.as_mut_ptr()); gp.push(g.engram_proj.as_ptr());
+                    mp.push(o.engram_proj.m.as_mut_ptr()); vp.push(o.engram_proj.v.as_mut_ptr());
+                }
+            }
+            if self.o_out_engram_proj.use_normuon {
+                sh = (self.o_out_engram_proj.rows, self.o_out_engram_proj.cols);
+                pp.push(self.out_engram_proj.as_mut_ptr()); gp.push(self.g_out_engram_proj.as_ptr());
+                mp.push(self.o_out_engram_proj.m.as_mut_ptr()); vp.push(self.o_out_engram_proj.v.as_mut_ptr());
+            }
+            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
+        }
         self.o_out_engram_gate.step(&mut self.out_engram_gate, &self.g_out_engram_gate, lr, 0.0, s, eff);
         self.o_norm_f.step(&mut self.norm_f, &self.g_norm_f, lr, 0.0, s, eff);
         self.o_lm_head.step(&mut self.lm_head, &self.g_lm_head, lr * 2.0, wd, s, eff);

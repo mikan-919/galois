@@ -473,9 +473,9 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let bpb_final = eval_galois_hnet_bpb(&mut tr, &val_wins);
                 let vram_mb = backend::vram_used_mb();
                 pb.finish();
-                println!("  [GaloisHNet-v7 (Fused+BNM)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
+                println!("  [GaloisHNet-v8 (448+Fused)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, vram_mb);
-                rows.push(ArenaRow { name: "GaloisHNet-v7 (Fused+BNM)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+                rows.push(ArenaRow { name: "GaloisHNet-v8 (448+Fused)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             other => eprintln!("Unknown model in --models: {}", other),
         }
