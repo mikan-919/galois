@@ -2183,7 +2183,7 @@ __global__ void tpr_prep_fwd_kernel(
     float* __restrict__ q2, float* __restrict__ q2_inv,
     float* __restrict__ f,
     float* __restrict__ gamma, float* __restrict__ beta,
-    int rows, int H
+    int rows, int H, int r2_act
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int rh = idx >> 4;
@@ -2195,8 +2195,13 @@ __global__ void tpr_prep_fwd_kernel(
     size_t out_off = (size_t)row * D + h * 16 + d16;
     size_t p_base = (size_t)row * 5 * D + h * 16 + d16;
 
-    auto norm_store = [&](int k, float* out, float* inv_out) {
+    auto norm_store = [&](int k, float* out, float* inv_out, int act) {
         float v = proj[p_base + (size_t)k * D];
+        if (act == 1) {
+            v = 1.0f / (1.0f + expf(-v));
+        } else if (act == 2) {
+            v = (v > 20.0f) ? v : log1pf(expf(v));
+        }
         float sq = v * v;
         #pragma unroll
         for (int sh = 8; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffff, sq, sh, 16);
@@ -2204,10 +2209,10 @@ __global__ void tpr_prep_fwd_kernel(
         out[out_off] = v * inv;
         if (d16 == 0) inv_out[rh] = inv;
     };
-    norm_store(0, r1, r1_inv);
-    norm_store(1, r2, r2_inv);
-    norm_store(2, q1, q1_inv);
-    norm_store(3, q2, q2_inv);
+    norm_store(0, r1, r1_inv, 0);
+    norm_store(1, r2, r2_inv, r2_act);
+    norm_store(2, q1, q1_inv, 0);
+    norm_store(3, q2, q2_inv, r2_act);
     f[out_off] = proj[p_base + (size_t)4 * D];
 
     if (d16 == 0) {
@@ -2229,7 +2234,7 @@ __global__ void tpr_prep_bwd_kernel(
     const float* __restrict__ df,
     const float* __restrict__ dgam, const float* __restrict__ dbet,
     float* __restrict__ dproj, float* __restrict__ dgates_raw,
-    int rows, int H
+    int rows, int H, int r2_act
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int rh = idx >> 4;
@@ -2241,19 +2246,27 @@ __global__ void tpr_prep_bwd_kernel(
     size_t off = (size_t)row * D + h * 16 + d16;
     size_t p_base = (size_t)row * 5 * D + h * 16 + d16;
 
-    auto norm_bwd = [&](int k, const float* y_buf, const float* inv_buf, const float* dy_buf) {
+    auto norm_bwd = [&](int k, const float* y_buf, const float* inv_buf, const float* dy_buf, int act) {
         float y = y_buf[off];
         float dy = dy_buf[off];
         float inv = inv_buf[rh];
         float dot = y * dy;
         #pragma unroll
         for (int sh = 8; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh, 16);
-        dproj[p_base + (size_t)k * D] = (dy - y * dot) * inv;
+        float dz = (dy - y * dot) * inv;
+        if (act == 1) {
+            float z = y / inv;
+            dz *= z * (1.0f - z);
+        } else if (act == 2) {
+            float z = y / inv;
+            dz *= -expm1f(-z);
+        }
+        dproj[p_base + (size_t)k * D] = dz;
     };
-    norm_bwd(0, r1, r1_inv, dr1_n);
-    norm_bwd(1, r2, r2_inv, dr2_n);
-    norm_bwd(2, q1, q1_inv, dq1_n);
-    norm_bwd(3, q2, q2_inv, dq2_n);
+    norm_bwd(0, r1, r1_inv, dr1_n, 0);
+    norm_bwd(1, r2, r2_inv, dr2_n, r2_act);
+    norm_bwd(2, q1, q1_inv, dq1_n, 0);
+    norm_bwd(3, q2, q2_inv, dq2_n, r2_act);
     dproj[p_base + (size_t)4 * D] = df[off];
 
     if (d16 == 0) {
@@ -2268,12 +2281,12 @@ void galois_cuda_tpr_prep_fwd_f32(
     const float* proj, const float* gates_raw,
     float* r1, float* r1_inv, float* r2, float* r2_inv,
     float* q1, float* q1_inv, float* q2, float* q2_inv,
-    float* f, float* gamma, float* beta, int rows, int H
+    float* f, float* gamma, float* beta, int rows, int H, int r2_act
 ) {
     int total = rows * H * 16;
     int grid = (total + 255) / 256;
     tpr_prep_fwd_kernel<<<grid, 256>>>(
-        proj, gates_raw, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, rows, H
+        proj, gates_raw, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, rows, H, r2_act
     );
 }
 
@@ -2283,13 +2296,13 @@ void galois_cuda_tpr_prep_bwd_f32(
     const float* gamma, const float* beta,
     const float* dr1_n, const float* dr2_n, const float* dq1_n, const float* dq2_n,
     const float* df, const float* dgam, const float* dbet,
-    float* dproj, float* dgates_raw, int rows, int H
+    float* dproj, float* dgates_raw, int rows, int H, int r2_act
 ) {
     int total = rows * H * 16;
     int grid = (total + 255) / 256;
     tpr_prep_bwd_kernel<<<grid, 256>>>(
         r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
-        dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, dproj, dgates_raw, rows, H
+        dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, dproj, dgates_raw, rows, H, r2_act
     );
 }
 

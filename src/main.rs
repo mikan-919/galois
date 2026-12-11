@@ -1200,6 +1200,11 @@ fn run_tpr_cli(args: &[String]) {
             forwarded.extend_from_slice(&args[1..]);
             arch_arena::run_arch_arena_cli(&forwarded);
         }
+        "v2" => {
+            let mut forwarded = vec!["tpr-v2".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
         "speed" => {
             let mut forwarded = vec!["speed".to_string()];
             forwarded.extend_from_slice(&args[1..]);
@@ -1216,6 +1221,7 @@ fn run_tpr_cli(args: &[String]) {
 
 Subcommands:
   arena | lm    Run Tri-Delta TPR + MES-KV iso-param LM Wall-Clock / Equal-Step arena
+  v2            Run Tri-Delta TPR v2 ablation (Sigmoid/Softplus r2/q2, OGate, Conv5, Galois v2)
   speed         Measure forward / forward+backward throughput without training
   synth         Run 1-layer synthetic capability tests (Relational XOR, Pointer Chasing)
 

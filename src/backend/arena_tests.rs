@@ -240,6 +240,58 @@ fn test_tri_delta_tpr_gradcheck() {
 }
 
 #[test]
+fn test_tpr_prep_gradcheck() {
+    let mut rng = Rng::new(409);
+    let (rows, h) = (6, 3);
+    let d = h * 16;
+    let proj_v = rng.normal_buf(rows * 5 * d, 0.8).to_vec();
+    let gates_v = rng.normal_buf(rows * 2 * h, 0.7).to_vec();
+    let dr1_v = rng.normal_buf(rows * d, 0.5).to_vec();
+    let dr2_v = rng.normal_buf(rows * d, 0.5).to_vec();
+    let dq1_v = rng.normal_buf(rows * d, 0.5).to_vec();
+    let dq2_v = rng.normal_buf(rows * d, 0.5).to_vec();
+    let df_v = rng.normal_buf(rows * d, 0.5).to_vec();
+    let dgam_v = rng.normal_buf(rows * h, 0.5).to_vec();
+    let dbet_v = rng.normal_buf(rows * h, 0.5).to_vec();
+
+    let (proj, gates) = (Buf::from_slice(&proj_v), Buf::from_slice(&gates_v));
+    let (dr1, dr2, dq1, dq2, df, dgam, dbet) = (
+        Buf::from_slice(&dr1_v), Buf::from_slice(&dr2_v),
+        Buf::from_slice(&dq1_v), Buf::from_slice(&dq2_v),
+        Buf::from_slice(&df_v), Buf::from_slice(&dgam_v), Buf::from_slice(&dbet_v),
+    );
+    let loss_fn = |p: &Buf, g: &Buf, act: u8| -> f32 {
+        let (r1, _, r2, _, q1, _, q2, _, f, gam, bet) = tpr_prep_fwd(p, g, rows, h, act);
+        dot_f32(&r1.to_vec(), &dr1_v)
+            + dot_f32(&r2.to_vec(), &dr2_v)
+            + dot_f32(&q1.to_vec(), &dq1_v)
+            + dot_f32(&q2.to_vec(), &dq2_v)
+            + dot_f32(&f.to_vec(), &df_v)
+            + dot_f32(&gam.to_vec(), &dgam_v)
+            + dot_f32(&bet.to_vec(), &dbet_v)
+    };
+
+    for act in [0u8, 1u8, 2u8] {
+        let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, _f, gam, bet) =
+            tpr_prep_fwd(&proj, &gates, rows, h, act);
+        let (dproj, dgates) = tpr_prep_bwd(
+            &r1, &r1_inv, &r2, &r2_inv, &q1, &q1_inv, &q2, &q2_inv, &gam, &bet,
+            &dr1, &dr2, &dq1, &dq2, &df, &dgam, &dbet, rows, h, act,
+        );
+        let idxs = [3, d + 7, 2 * d + 5, 3 * d + 11, 4 * d + 2, rows * 5 * d - 5];
+        let tag = format!("tpr_prep(act={}).dproj", act);
+        check_fd(&tag, &proj_v, &dproj.to_vec(), &idxs, 1e-3, 1e-2, |x| {
+            loss_fn(&Buf::from_slice(x), &gates, act)
+        });
+        let g_idxs = [0, h + 1, rows * 2 * h - 1];
+        let gtag = format!("tpr_prep(act={}).dgates", act);
+        check_fd(&gtag, &gates_v, &dgates.to_vec(), &g_idxs, 1e-3, 1e-2, |x| {
+            loss_fn(&proj, &Buf::from_slice(x), act)
+        });
+    }
+}
+
+#[test]
 fn test_ws_dps_gradcheck() {
     let mut rng = Rng::new(505);
     let (b, t, h, hd) = (2, 37, 2, 32); // crosses DPS_CHUNK=32 boundary!

@@ -51,10 +51,12 @@ enum LayerKind {
     DpbFa,
     Crea,
     Asqe { k_max: usize, tau: f32 },
-    TriDeltaTpr,
+    TriDeltaTpr { r2_act: u8, out_gate: bool, use_conv: bool },
     WsDps,
     Mla { kv_rank: usize },
 }
+
+const TPR_V1: LayerKind = LayerKind::TriDeltaTpr { r2_act: 0, out_gate: false, use_conv: false };
 
 struct ArenaBlock {
     kind: LayerKind,
@@ -122,9 +124,13 @@ enum MixerTape {
         steps: Vec<AsqeStepTape>,
     },
     TriDeltaTpr {
+        h1_conv: Option<Buf>,
         r1: Buf, r1_inv: Buf, r2: Buf, r2_inv: Buf,
         q1: Buf, q1_inv: Buf, q2: Buf, q2_inv: Buf,
         f: Buf, gamma: Buf, beta: Buf, s_ckpt: Buf,
+        y_pre: Option<Buf>,
+        y_norm: Option<Buf>,
+        og_logits: Option<Buf>,
     },
     WsDps {
         v: Buf, gates_raw: Buf, s_ckpt: Buf,
@@ -168,7 +174,12 @@ fn layer_mixer_params(kind: LayerKind, d: usize, h: usize) -> usize {
         LayerKind::DpbFa => 3 * d * d + 2 * hd + h * hd + d * d,
         LayerKind::Crea => 3 * d * d + 2 * hd + d * d + d * h + d * d,
         LayerKind::Asqe { .. } => 3 * d * d + 2 * hd + 2 * d * d + 2 * d * h + d * d,
-        LayerKind::TriDeltaTpr => 5 * d * d + d * (2 * (d / 16)) + d * d,
+        LayerKind::TriDeltaTpr { out_gate, use_conv, .. } => {
+            let h_tpr = d / 16;
+            5 * d * d + d * (2 * h_tpr) + d * d
+                + if out_gate { 16 + d * h_tpr } else { 0 }
+                + if use_conv { 6 * d } else { 0 }
+        }
         LayerKind::WsDps => d * d + d * (3 * h) + d * d,
         LayerKind::Mla { kv_rank } => 2 * d * d + 3 * d * kv_rank + kv_rank + 2 * hd,
     }
@@ -246,13 +257,17 @@ impl ArenaLM {
                     Some(Param::new(rng.normal_buf(dim * n_heads, 0.1 * std_d))),
                     Some(Param::new(rng.normal_buf(dim * n_heads, 0.1 * std_d))),
                 ),
-                LayerKind::TriDeltaTpr => {
+                LayerKind::TriDeltaTpr { out_gate, use_conv, .. } => {
                     let h_tpr = dim / 16;
+                    let y_norm = if out_gate { Some(Param::new(Buf::from_slice(&vec![1.0f32; 16]))) } else { None };
+                    let w_og = if out_gate { Some(Param::new(rng.normal_buf(dim * h_tpr, 0.1 * std_d))) } else { None };
+                    let conv_w = if use_conv { Some(Param::new(rng.normal_buf(dim * 5, 0.05))) } else { None };
+                    let conv_s = if use_conv { Some(Param::new(Buf::from_slice(&vec![0.1f32; dim]))) } else { None };
                     (
                         Param::new(rng.normal_buf(dim * 5 * dim, std_d)),
-                        None, None,
+                        y_norm, None,
                         Some(Param::new(rng.normal_buf(dim * 2 * h_tpr, 0.1 * std_d))),
-                        None, None, None,
+                        w_og, conv_w, conv_s,
                     )
                 }
                 LayerKind::WsDps => (
@@ -455,14 +470,35 @@ impl ArenaLM {
                     asqe_layers += 1;
                     (s_cur, MixerTape::Asqe { k_pre, v_pre, k_attn, steps })
                 }
-                LayerKind::TriDeltaTpr => {
+                LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv } => {
                     let h_tpr = d / 16;
-                    let proj = backend::linear(&h1, &blk.w_main.w, rows, d, 5 * d);
-                    let gates_raw = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr);
+                    let h1_conv = if use_conv {
+                        let cw = &blk.extra3.as_ref().unwrap().w;
+                        let cs = &blk.extra4.as_ref().unwrap().w;
+                        Some(backend::causal_conv5_prefill_batched(&h1, cw, cs, None, batch, seq_len, d))
+                    } else {
+                        None
+                    };
+                    let h_src = h1_conv.as_ref().unwrap_or(&h1);
+                    let proj = backend::linear(h_src, &blk.w_main.w, rows, d, 5 * d);
+                    let gates_raw = backend::linear(h_src, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr);
                     let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta) =
-                        backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr);
+                        backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr, r2_act);
                     let (y, s_ckpt) = backend::tri_delta_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr);
-                    (y, MixerTape::TriDeltaTpr { r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt })
+                    if out_gate {
+                        let yn = backend::rmsnorm(&y, &blk.q_norm.as_ref().unwrap().w, rows * h_tpr, 16, 1e-6);
+                        let og = backend::linear(&h1, &blk.extra2.as_ref().unwrap().w, rows, d, h_tpr);
+                        let o_out = backend::head_gate_fwd(&yn, &og, rows, h_tpr, 16);
+                        (o_out, MixerTape::TriDeltaTpr {
+                            h1_conv, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt,
+                            y_pre: Some(y), y_norm: Some(yn), og_logits: Some(og),
+                        })
+                    } else {
+                        (y, MixerTape::TriDeltaTpr {
+                            h1_conv, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt,
+                            y_pre: None, y_norm: None, og_logits: None,
+                        })
+                    }
                 }
                 LayerKind::WsDps => {
                     let v = backend::linear(&h1, &blk.w_main.w, rows, d, d);
@@ -662,18 +698,46 @@ impl ArenaLM {
                     let dqkv = backend::qkv_merge(&dq0, &dk_pre, &dv, rows, d);
                     backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d)
                 }
-                (LayerKind::TriDeltaTpr, MixerTape::TriDeltaTpr { r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt }) => {
+                (LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv }, MixerTape::TriDeltaTpr {
+                    h1_conv, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt,
+                    y_pre, y_norm, og_logits,
+                }) => {
                     let h_tpr = d / 16;
+                    let (dy_opt, dh1_og_opt) = if *out_gate {
+                        let (dy_norm, dog) = backend::head_gate_bwd(
+                            y_norm.as_ref().unwrap(), og_logits.as_ref().unwrap(), &do_post, rows, h_tpr, 16,
+                        );
+                        let qn = blk.q_norm.as_mut().unwrap();
+                        let dy = backend::rmsnorm_backward(y_pre.as_ref().unwrap(), &qn.w, &dy_norm, &mut qn.g, rows * h_tpr, 16, 1e-6);
+                        let ogw = blk.extra2.as_mut().unwrap();
+                        let dh1_og = backend::linear_backward(&dog, &tp.h1, &ogw.w, &mut ogw.g, rows, d, h_tpr);
+                        (Some(dy), Some(dh1_og))
+                    } else {
+                        (None, None)
+                    };
+                    let dy_ref = dy_opt.as_ref().unwrap_or(&do_post);
                     let (dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet) =
-                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, &do_post, batch, seq_len, h_tpr);
+                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy_ref, batch, seq_len, h_tpr);
                     let (dproj, dgates) = backend::tpr_prep_bwd(
                         r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
-                        &dr1_n, &dr2_n, &dq1_n, &dq2_n, &df, &dgam, &dbet, rows, h_tpr,
+                        &dr1_n, &dr2_n, &dq1_n, &dq2_n, &df, &dgam, &dbet, rows, h_tpr, *r2_act,
                     );
-                    let dh1 = backend::linear_backward(&dproj, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 5 * d);
+                    let h_src = h1_conv.as_ref().unwrap_or(&tp.h1);
+                    let dh_proj = backend::linear_backward(&dproj, h_src, &blk.w_main.w, &mut blk.w_main.g, rows, d, 5 * d);
                     let gw = blk.extra1.as_mut().unwrap();
-                    let dh1_g = backend::linear_backward(&dgates, &tp.h1, &gw.w, &mut gw.g, rows, d, 2 * h_tpr);
-                    backend::axpy(&dh1, &dh1_g, 1.0)
+                    let dh_g = backend::linear_backward(&dgates, h_src, &gw.w, &mut gw.g, rows, d, 2 * h_tpr);
+                    let dh_src = backend::axpy(&dh_proj, &dh_g, 1.0);
+                    let mut dh1 = if *use_conv {
+                        let cw = blk.extra3.as_mut().unwrap();
+                        let cs = blk.extra4.as_mut().unwrap();
+                        backend::causal_conv5_backward_batched(&tp.h1, &cw.w, &cs.w, &dh_src, &mut cw.g, &mut cs.g, batch, seq_len, d)
+                    } else {
+                        dh_src
+                    };
+                    if let Some(dh1_og) = dh1_og_opt {
+                        dh1 = backend::axpy(&dh1, &dh1_og, 1.0);
+                    }
+                    dh1
                 }
                 (LayerKind::WsDps, MixerTape::WsDps { v, gates_raw, s_ckpt }) => {
                     let (dv, dgates) = backend::ws_dps_bwd(v, gates_raw, s_ckpt, &do_post, batch, seq_len, h, hd);
@@ -1017,7 +1081,7 @@ fn run_synth_suite() {
     }
 
     println!("\n[Task 4] 1-Layer 2D Mutable Relational State Tracking (4x4 cells, 24 overwrites, OOD W=48, L=1, d=64)");
-    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("Tri-Delta TPR (hd=16)", LayerKind::TriDeltaTpr)] {
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("Tri-Delta TPR (hd=16)", TPR_V1)] {
         let mut m = ArenaLM::new(80, 4, 64, 4, &[(kind, true, 128)], 42);
         let mut rng = Rng::new(4004);
         for step in 1..=800 {
@@ -1085,58 +1149,85 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         (0..n_layers).map(|l| if l % 2 == 1 { (k, rope_k, fd_k) } else { (LayerKind::Baseline, true, fd_b) }).collect()
     };
 
-    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = if suite == "mla" {
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = if suite == "tpr-v2" {
+        let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
+        let mla64 = LayerKind::Mla { kv_rank: 64 };
+        let tpr_sig = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false };
+        let tpr_sp = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: false };
+        let tpr_sp_og = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: false };
+        let tpr_sp_c5 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: true };
+        let tpr_v2 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: true };
+        let fd_v2 = iso_ffn_d(tpr_v2, dim, n_heads, 4);
+        let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
+        let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
+        let make_galois_v2: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+            .map(|l| match l {
+                2 | 4 => (mes, true, fd_mes),
+                5 => (mla64, true, fd_mla64),
+                _ => (tpr_v2, false, fd_v2),
+            })
+            .collect();
+        vec![
+            ("TPR v1 (Linear)",         make_full(TPR_V1, false)),
+            ("TPR + Sigmoid r2/q2",     make_full(tpr_sig, false)),
+            ("TPR + Softplus r2/q2",    make_full(tpr_sp, false)),
+            ("TPR + SP + OGate",        make_full(tpr_sp_og, false)),
+            ("TPR + SP + Conv5",        make_full(tpr_sp_c5, false)),
+            ("TPR v2 (SP+OG+Conv5)",    make_full(tpr_v2, false)),
+            ("Galois v2 (3:2:1, r64)",  make_galois_v2),
+        ]
+    } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
         let mla64 = LayerKind::Mla { kv_rank: 64 };
         let mla128 = LayerKind::Mla { kv_rank: 128 };
-        let fd_tpr = iso_ffn_d(LayerKind::TriDeltaTpr, dim, n_heads, 4);
+        let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
         let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
         let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
         let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
             .collect();
         let make_galois_321: Vec<(LayerKind, bool, usize)> = (0..n_layers)
             .map(|l| match l {
                 2 | 4 => (mes, true, fd_mes),
                 5 => (mla64, true, fd_mla64),
-                _ => (LayerKind::TriDeltaTpr, false, fd_tpr),
+                _ => (TPR_V1, false, fd_tpr),
             })
             .collect();
         let make_galois_411: Vec<(LayerKind, bool, usize)> = (0..n_layers)
             .map(|l| match l {
                 2 => (mes, true, fd_mes),
                 5 => (mla64, true, fd_mla64),
-                _ => (LayerKind::TriDeltaTpr, false, fd_tpr),
+                _ => (TPR_V1, false, fd_tpr),
             })
             .collect();
         vec![
             ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
             ("MLA Full (r=64, 8x KV)",   make_full(mla64, true)),
             ("MLA Full (r=128, 4x KV)",  make_full(mla128, true)),
-            ("Tri-Delta TPR (Full WY)",  make_full(LayerKind::TriDeltaTpr, false)),
+            ("Tri-Delta TPR (Full WY)",  make_full(TPR_V1, false)),
             ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
             ("TPR+MES+MLA (3:2:1, r64)", make_galois_321),
             ("TPR+MES+MLA (4:1:1, r64)", make_galois_411),
         ]
     } else if suite == "tpr-mes" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
-        let fd_tpr = iso_ffn_d(LayerKind::TriDeltaTpr, dim, n_heads, 4);
+        let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
         let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
         let fd_gga = iso_ffn_d(LayerKind::Gga, dim, n_heads, 4);
         let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
             .collect();
         let make_tpr_mes_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+            .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
             .collect();
         let make_tpr_gga_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+            .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_V1, false, fd_tpr) })
             .collect();
         vec![
             ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
             ("Hybrid GGA-50% (SO8)",    make_hyb50(LayerKind::Gga, false)),
             ("MES-KV (Full, O1)",       make_full(mes, true)),
-            ("Tri-Delta TPR (Full WY)", make_full(LayerKind::TriDeltaTpr, false)),
+            ("Tri-Delta TPR (Full WY)", make_full(TPR_V1, false)),
             ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
             ("TPR + MES-KV (3:3, O1)",  make_tpr_mes_33),
             ("TPR + GGA (3:3)",         make_tpr_gga_33),
@@ -1148,8 +1239,8 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("DPB-FA (Full, 0-exp)",  make_full(LayerKind::DpbFa, true)),
             ("CREA (Hybrid-50%)",     make_hyb50(LayerKind::Crea, true)),
             ("ASQE (Hyb-50%, K=3)",   make_hyb50(LayerKind::Asqe { k_max: 3, tau: 0.08 }, true)),
-            ("Tri-Delta TPR (Full)",  make_full(LayerKind::TriDeltaTpr, false)),
-            ("Tri-Delta TPR (Hyb50)", make_hyb50(LayerKind::TriDeltaTpr, false)),
+            ("Tri-Delta TPR (Full)",  make_full(TPR_V1, false)),
+            ("Tri-Delta TPR (Hyb50)", make_hyb50(TPR_V1, false)),
             ("WS-DPS (Full, D=32)",   make_full(LayerKind::WsDps, false)),
             ("WS-DPS (Hyb-50%)",      make_hyb50(LayerKind::WsDps, false)),
         ]
@@ -1268,31 +1359,31 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
     let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
     let mla64 = LayerKind::Mla { kv_rank: 64 };
     let mla128 = LayerKind::Mla { kv_rank: 128 };
-    let fd_tpr = iso_ffn_d(LayerKind::TriDeltaTpr, dim, n_heads, 4);
+    let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
     let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
     let fd_gga = iso_ffn_d(LayerKind::Gga, dim, n_heads, 4);
     let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
     let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
         .collect();
     let make_tpr_mes_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
         .collect();
     let make_tpr_gga_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_V1, false, fd_tpr) })
         .collect();
     let make_galois_321: Vec<(LayerKind, bool, usize)> = (0..n_layers)
         .map(|l| match l {
             2 | 4 => (mes, true, fd_mes),
             5 => (mla64, true, fd_mla64),
-            _ => (LayerKind::TriDeltaTpr, false, fd_tpr),
+            _ => (TPR_V1, false, fd_tpr),
         })
         .collect();
     let make_galois_411: Vec<(LayerKind, bool, usize)> = (0..n_layers)
         .map(|l| match l {
             2 => (mes, true, fd_mes),
             5 => (mla64, true, fd_mla64),
-            _ => (LayerKind::TriDeltaTpr, false, fd_tpr),
+            _ => (TPR_V1, false, fd_tpr),
         })
         .collect();
 
@@ -1301,7 +1392,7 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
             ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
             ("MLA Full (r=64, 8x KV)",   make_full(mla64, true)),
             ("MLA Full (r=128, 4x KV)",  make_full(mla128, true)),
-            ("Tri-Delta TPR (Full WY)",  make_full(LayerKind::TriDeltaTpr, false)),
+            ("Tri-Delta TPR (Full WY)",  make_full(TPR_V1, false)),
             ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
             ("TPR+MES+MLA (3:2:1, r64)", make_galois_321),
             ("TPR+MES+MLA (4:1:1, r64)", make_galois_411),
@@ -1311,7 +1402,7 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
             ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
             ("Hybrid GGA-50% (SO8)",    make_hyb50(LayerKind::Gga, false)),
             ("MES-KV (Full, O1)",       make_full(mes, true)),
-            ("Tri-Delta TPR (Full WY)", make_full(LayerKind::TriDeltaTpr, false)),
+            ("Tri-Delta TPR (Full WY)", make_full(TPR_V1, false)),
             ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
             ("TPR + MES-KV (3:3, O1)",  make_tpr_mes_33),
             ("TPR + GGA (3:3)",         make_tpr_gga_33),
@@ -1407,6 +1498,9 @@ pub fn run_arch_arena_cli(args: &[String]) {
     }
     if mode == "tpr-mes" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-mes", curve_every);
+    }
+    if mode == "tpr-v2" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-v2", curve_every);
     }
     if mode == "mla" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every);

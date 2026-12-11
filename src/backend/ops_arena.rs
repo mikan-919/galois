@@ -232,7 +232,7 @@ pub fn asqe_update_bwd(
 // =============================================================================
 
 pub fn tpr_prep_fwd(
-    proj: &Buf, gates_raw: &Buf, rows: usize, h: usize,
+    proj: &Buf, gates_raw: &Buf, rows: usize, h: usize, r2_act: u8,
 ) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
     let total = rows * h * 16;
     let rh = rows * h;
@@ -254,11 +254,11 @@ pub fn tpr_prep_fwd(
             r1.as_mut_ptr(), r1_inv.as_mut_ptr(), r2.as_mut_ptr(), r2_inv.as_mut_ptr(),
             q1.as_mut_ptr(), q1_inv.as_mut_ptr(), q2.as_mut_ptr(), q2_inv.as_mut_ptr(),
             f.as_mut_ptr(), gamma.as_mut_ptr(), beta.as_mut_ptr(),
-            rows as i32, h as i32,
+            rows as i32, h as i32, r2_act as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (proj, gates_raw, &mut r1, &mut r1_inv, &mut r2, &mut r2_inv, &mut q1, &mut q1_inv, &mut q2, &mut q2_inv, &mut f, &mut gamma, &mut beta); }
+    { let _ = (proj, gates_raw, r2_act, &mut r1, &mut r1_inv, &mut r2, &mut r2_inv, &mut q1, &mut q1_inv, &mut q2, &mut q2_inv, &mut f, &mut gamma, &mut beta); }
     (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta)
 }
 
@@ -268,7 +268,7 @@ pub fn tpr_prep_bwd(
     q1: &Buf, q1_inv: &Buf, q2: &Buf, q2_inv: &Buf,
     gamma: &Buf, beta: &Buf,
     dr1_n: &Buf, dr2_n: &Buf, dq1_n: &Buf, dq2_n: &Buf,
-    df: &Buf, dgam: &Buf, dbet: &Buf, rows: usize, h: usize,
+    df: &Buf, dgam: &Buf, dbet: &Buf, rows: usize, h: usize, r2_act: u8,
 ) -> (Buf, Buf) {
     let mut dproj = Buf::uninit(rows * 5 * h * 16);
     let mut dgates_raw = Buf::uninit(rows * 2 * h);
@@ -281,11 +281,11 @@ pub fn tpr_prep_bwd(
             dr1_n.as_ptr(), dr2_n.as_ptr(), dq1_n.as_ptr(), dq2_n.as_ptr(),
             df.as_ptr(), dgam.as_ptr(), dbet.as_ptr(),
             dproj.as_mut_ptr(), dgates_raw.as_mut_ptr(),
-            rows as i32, h as i32,
+            rows as i32, h as i32, r2_act as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta, dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, &mut dproj, &mut dgates_raw); }
+    { let _ = (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta, dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, r2_act, &mut dproj, &mut dgates_raw); }
     (dproj, dgates_raw)
 }
 
