@@ -1,0 +1,689 @@
+//! Galois-Gauge Attention (GGA) Synthetic Benchmark & Microbenchmark Suite.
+//!
+//! Benchmarks:
+//!   1. S_5 Group Word Problem + Zero-Shot Length Extrapolation (TC^0 vs NC^1 separation)
+//!   2. Permutation-Tracked MQAR (State-Transition Associative Recall)
+//!   3. RTX 5060 Ti Throughput Microbenchmark: GGA + FA2 vs bare FA2
+
+use std::time::Instant;
+
+use crate::backend::{self, Buf};
+use crate::model::Rng;
+
+// =============================================================================
+// S_5 Group Utilities (120 permutations of {0,1,2,3,4})
+// =============================================================================
+
+struct S5Group {
+    perms: Vec<[u8; 5]>,
+    mul: Vec<u8>,       // [120 * 120] -> (a * b)[i] = a[b[i]]
+    gens: Vec<usize>,   // 11 generators: id + 10 transpositions
+}
+
+impl S5Group {
+    fn new() -> Self {
+        let mut perms = Vec::with_capacity(120);
+        let mut cur = [0u8, 1, 2, 3, 4];
+        loop {
+            perms.push(cur);
+            if !next_perm(&mut cur) {
+                break;
+            }
+        }
+        assert_eq!(perms.len(), 120);
+        let mut mul = vec![0u8; 120 * 120];
+        for a in 0..120 {
+            for b in 0..120 {
+                let mut c = [0u8; 5];
+                for i in 0..5 {
+                    c[i] = perms[a][perms[b][i] as usize];
+                }
+                let idx = perms.iter().position(|p| *p == c).unwrap();
+                mul[a * 120 + b] = idx as u8;
+            }
+        }
+        let mut gens = vec![0usize]; // identity
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                let mut p = [0u8, 1, 2, 3, 4];
+                p.swap(i, j);
+                let idx = perms.iter().position(|q| *q == p).unwrap();
+                gens.push(idx);
+            }
+        }
+        assert_eq!(gens.len(), 11);
+        Self { perms, mul, gens }
+    }
+
+    #[inline]
+    fn compose(&self, a: usize, b: usize) -> usize {
+        self.mul[a * 120 + b] as usize
+    }
+}
+
+fn next_perm(a: &mut [u8; 5]) -> bool {
+    let mut i = 4;
+    while i > 0 && a[i - 1] >= a[i] {
+        i -= 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let mut j = 4;
+    while a[j] <= a[i - 1] {
+        j -= 1;
+    }
+    a.swap(i - 1, j);
+    a[i..].reverse();
+    true
+}
+
+// =============================================================================
+// Minimal Apples-to-Apples Transformer (Baseline RoPE+FA2 vs GGA+FA2)
+// =============================================================================
+
+struct Param {
+    w: Buf,
+    g: Buf,
+    m: Buf,
+    v: Buf,
+}
+
+impl Param {
+    fn new(w: Buf) -> Self {
+        let n = w.len();
+        Self {
+            w,
+            g: Buf::zeros(n),
+            m: Buf::zeros(n),
+            v: Buf::zeros(n),
+        }
+    }
+    fn zero_grad(&mut self) {
+        self.g.zero_fill();
+    }
+    fn step(&mut self, lr: f32, wd: f32, step: usize, gscale: f32) {
+        backend::adamw_step(&mut self.w, &self.g, &mut self.m, &mut self.v, lr, 0.9, 0.95, 1e-8, wd, step, gscale);
+    }
+}
+
+struct Block {
+    norm1: Param,
+    qkv_w: Param,
+    q_norm: Param,
+    k_norm: Param,
+    u_w: Option<Param>, // [dim, 2 * dim] for GGA
+    o_w: Param,
+    norm2: Param,
+    ffn_w1: Param,
+    ffn_w2: Param,
+}
+
+struct BlockTape {
+    x_in: Buf,
+    h1: Buf,
+    q_pre: Buf,
+    k_pre: Buf,
+    v_pre: Buf,
+    q_normed: Buf,
+    k_normed: Buf,
+    u_raw: Option<Buf>,
+    u_all: Option<Buf>,
+    q_attn: Buf,
+    k_attn: Buf,
+    v_attn: Buf,
+    o_attn: Buf,
+    lse: Buf,
+    o_post: Buf,
+    x_mid: Buf,
+    h2: Buf,
+    f1: Buf,
+    f_act: Buf,
+}
+
+struct MiniLM {
+    out_vocab: usize,
+    dim: usize,
+    n_heads: usize,
+    head_dim: usize,
+    emb: Param,
+    blocks: Vec<Block>,
+    norm_f: Param,
+    head_w: Param,
+}
+
+impl MiniLM {
+    fn new(in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize, n_layers: usize, use_gga: bool, seed: u64) -> Self {
+        assert_eq!(dim % n_heads, 0);
+        let head_dim = dim / n_heads;
+        assert_eq!(dim % 8, 0);
+        let mut rng = Rng::new(seed);
+        let std_d = 1.0 / (dim as f32).sqrt();
+        let ffn_d = 4 * dim;
+
+        let emb = Param::new(rng.normal_buf(in_vocab * dim, 0.05));
+        let mut blocks = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let norm1 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+            let qkv_w = Param::new(rng.normal_buf(dim * 3 * dim, std_d));
+            let q_norm = Param::new(Buf::from_slice(&vec![1.0f32; head_dim]));
+            let k_norm = Param::new(Buf::from_slice(&vec![1.0f32; head_dim]));
+            let u_w = if use_gga {
+                // Near-identity initialization: small u_raw => G_t ≈ I_8 at step 0
+                Some(Param::new(rng.normal_buf(dim * 2 * dim, 0.05 * std_d)))
+            } else {
+                None
+            };
+            let o_w = Param::new(rng.normal_buf(dim * dim, std_d / (2.0 * n_layers as f32).sqrt()));
+            let norm2 = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+            let ffn_w1 = Param::new(rng.normal_buf(dim * ffn_d, std_d));
+            let ffn_w2 = Param::new(rng.normal_buf(ffn_d * dim, 1.0 / (ffn_d as f32 * 2.0 * n_layers as f32).sqrt()));
+            blocks.push(Block { norm1, qkv_w, q_norm, k_norm, u_w, o_w, norm2, ffn_w1, ffn_w2 });
+        }
+        let norm_f = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
+        let head_w = Param::new(rng.normal_buf(dim * out_vocab, std_d));
+
+        Self { out_vocab, dim, n_heads, head_dim, emb, blocks, norm_f, head_w }
+    }
+
+    fn zero_grad(&mut self) {
+        self.emb.zero_grad();
+        for b in &mut self.blocks {
+            b.norm1.zero_grad();
+            b.qkv_w.zero_grad();
+            b.q_norm.zero_grad();
+            b.k_norm.zero_grad();
+            if let Some(ref mut u) = b.u_w { u.zero_grad(); }
+            b.o_w.zero_grad();
+            b.norm2.zero_grad();
+            b.ffn_w1.zero_grad();
+            b.ffn_w2.zero_grad();
+        }
+        self.norm_f.zero_grad();
+        self.head_w.zero_grad();
+    }
+
+    fn forward_logits(&self, tokens: &[usize], batch: usize, seq_len: usize) -> (Buf, Buf, Buf, Vec<BlockTape>) {
+        let rows = batch * seq_len;
+        let d = self.dim;
+        let ffn_d = 4 * d;
+        let mut x = backend::embed_lookup(&self.emb.w, tokens, d);
+        let mut tapes = Vec::with_capacity(self.blocks.len());
+
+        for blk in &self.blocks {
+            let mut x_in = Buf::uninit(x.len());
+            x_in.copy_range_from(0, &x, 0, x.len());
+
+            let h1 = backend::rmsnorm(&x, &blk.norm1.w, rows, d, 1e-6);
+            let qkv = backend::linear(&h1, &blk.qkv_w.w, rows, d, 3 * d);
+            let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+
+            let q_normed = backend::rmsnorm(&q_pre, &blk.q_norm.w, rows * self.n_heads, self.head_dim, 1e-6);
+            let k_normed = backend::rmsnorm(&k_pre, &blk.k_norm.w, rows * self.n_heads, self.head_dim, 1e-6);
+
+            let (u_raw, u_all, q_attn, k_attn, v_attn) = if let Some(ref uw) = blk.u_w {
+                let ur = backend::linear(&h1, &uw.w, rows, d, 2 * d);
+                let (qt, kt, vt, ua) = backend::gga_fwd(&q_normed, &k_normed, &v_pre, &ur, batch, seq_len, d);
+                (Some(ur), Some(ua), qt, kt, vt)
+            } else {
+                let mut qr = Buf::uninit(q_normed.len());
+                qr.copy_range_from(0, &q_normed, 0, q_normed.len());
+                let mut kr = Buf::uninit(k_normed.len());
+                kr.copy_range_from(0, &k_normed, 0, k_normed.len());
+                let mut vr = Buf::uninit(v_pre.len());
+                vr.copy_range_from(0, &v_pre, 0, v_pre.len());
+                backend::rope_qk_inplace_batched(&mut qr, &mut kr, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
+                (None, None, qr, kr, vr)
+            };
+
+            let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(
+                &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, None,
+            );
+
+            let o_post = if let Some(ref ua) = u_all {
+                backend::gga_push_fwd(ua, &o_attn, batch, seq_len, d)
+            } else {
+                let mut op = Buf::uninit(o_attn.len());
+                op.copy_range_from(0, &o_attn, 0, o_attn.len());
+                op
+            };
+
+            let proj = backend::linear(&o_post, &blk.o_w.w, rows, d, d);
+            let x_mid = backend::axpy(&x, &proj, 1.0);
+
+            let h2 = backend::rmsnorm(&x_mid, &blk.norm2.w, rows, d, 1e-6);
+            let f1 = backend::linear(&h2, &blk.ffn_w1.w, rows, d, ffn_d);
+            let f_act = backend::relu2(&f1);
+            let f2 = backend::linear(&f_act, &blk.ffn_w2.w, rows, ffn_d, d);
+            x = backend::axpy(&x_mid, &f2, 1.0);
+
+            tapes.push(BlockTape {
+                x_in, h1, q_pre, k_pre, v_pre, q_normed, k_normed,
+                u_raw, u_all, q_attn, k_attn, v_attn, o_attn, lse, o_post,
+                x_mid, h2, f1, f_act,
+            });
+        }
+
+        let h_f = backend::rmsnorm(&x, &self.norm_f.w, rows, d, 1e-6);
+        let logits = backend::linear(&h_f, &self.head_w.w, rows, d, self.out_vocab);
+        (logits, x, h_f, tapes)
+    }
+
+    fn train_step(
+        &mut self, tokens: &[usize], targets: &[usize], mask: Option<&[f32]>,
+        batch: usize, seq_len: usize, lr: f32, wd: f32, step: usize,
+    ) -> f32 {
+        let rows = batch * seq_len;
+        let d = self.dim;
+        let ffn_d = 4 * d;
+
+        self.zero_grad();
+        let (logits, x_last, h_f, tapes) = self.forward_logits(tokens, batch, seq_len);
+
+        // Compute cross-entropy loss & dlogits (optionally masked to specific positions)
+        let (loss, dlogits) = if let Some(m) = mask {
+            let l_host = logits.to_vec();
+            let mut dl = vec![0.0f32; rows * self.out_vocab];
+            let mut loss_sum = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for r in 0..rows {
+                let w = m[r];
+                if w <= 0.0 { continue; }
+                w_sum += w as f64;
+                let row = &l_host[r * self.out_vocab..(r + 1) * self.out_vocab];
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut exps = vec![0.0f32; self.out_vocab];
+                let mut s = 0.0f32;
+                for c in 0..self.out_vocab {
+                    let e = (row[c] - mx).exp();
+                    exps[c] = e;
+                    s += e;
+                }
+                let tgt = targets[r];
+                loss_sum += -(exps[tgt] / s).max(1e-12).ln() as f64 * (w as f64);
+                for c in 0..self.out_vocab {
+                    let mut p = exps[c] / s;
+                    if c == tgt { p -= 1.0; }
+                    dl[r * self.out_vocab + c] = p * w;
+                }
+            }
+            let inv_w = if w_sum > 0.0 { (1.0 / w_sum) as f32 } else { 0.0 };
+            for v in &mut dl { *v *= inv_w; }
+            ((loss_sum / w_sum.max(1.0)) as f32, Buf::from_slice(&dl))
+        } else {
+            backend::cross_entropy(&logits, targets, rows, self.out_vocab)
+        };
+
+        let dh_f = backend::linear_backward(&dlogits, &h_f, &self.head_w.w, &mut self.head_w.g, rows, d, self.out_vocab);
+        let mut dx = backend::rmsnorm_backward(&x_last, &self.norm_f.w, &dh_f, &mut self.norm_f.g, rows, d, 1e-6);
+
+        for (blk, tape) in self.blocks.iter_mut().zip(tapes.iter()).rev() {
+            let df_act = backend::linear_backward(&dx, &tape.f_act, &blk.ffn_w2.w, &mut blk.ffn_w2.g, rows, ffn_d, d);
+            let df1 = backend::relu2_backward(&tape.f1, &df_act);
+            let dh2 = backend::linear_backward(&df1, &tape.h2, &blk.ffn_w1.w, &mut blk.ffn_w1.g, rows, d, ffn_d);
+            let dx_ffn = backend::rmsnorm_backward(&tape.x_mid, &blk.norm2.w, &dh2, &mut blk.norm2.g, rows, d, 1e-6);
+            let dx_mid = backend::axpy(&dx, &dx_ffn, 1.0);
+
+            let do_post = backend::linear_backward(&dx_mid, &tape.o_post, &blk.o_w.w, &mut blk.o_w.g, rows, d, d);
+
+            let do_attn = if let Some(ref ua) = tape.u_all {
+                backend::gga_push_bwd(ua, &do_post, batch, seq_len, d)
+            } else {
+                let mut d_a = Buf::uninit(do_post.len());
+                d_a.copy_range_from(0, &do_post, 0, do_post.len());
+                d_a
+            };
+
+            let (mut dq_attn, mut dk_attn, dv_attn) = backend::online_sdpa_backward_batched(
+                &tape.q_attn, &tape.k_attn, &tape.v_attn, &tape.o_attn, &do_attn, &tape.lse,
+                batch, seq_len, self.n_heads, self.head_dim, None,
+            );
+
+            let (dq_normed, dk_normed, dv_pre, dh1_u) = if let (Some(ref ur), Some(ref ua), Some(ref mut uw)) = (&tape.u_raw, &tape.u_all, &mut blk.u_w) {
+                let (dqn, dkn, dvp, dur) = backend::gga_bwd(
+                    &tape.q_normed, &tape.k_normed, &tape.v_pre, &tape.o_attn, ur, ua,
+                    &do_post, &dq_attn, &dk_attn, &dv_attn, batch, seq_len, d,
+                );
+                let dh1_from_u = backend::linear_backward(&dur, &tape.h1, &uw.w, &mut uw.g, rows, d, 2 * d);
+                (dqn, dkn, dvp, Some(dh1_from_u))
+            } else {
+                backend::rope_qk_backward_inplace_batched(&mut dq_attn, &mut dk_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
+                (dq_attn, dk_attn, dv_attn, None)
+            };
+
+            let dq_pre = backend::rmsnorm_backward(&tape.q_pre, &blk.q_norm.w, &dq_normed, &mut blk.q_norm.g, rows * self.n_heads, self.head_dim, 1e-6);
+            let dk_pre = backend::rmsnorm_backward(&tape.k_pre, &blk.k_norm.w, &dk_normed, &mut blk.k_norm.g, rows * self.n_heads, self.head_dim, 1e-6);
+            let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv_pre, rows, d);
+            let mut dh1 = backend::linear_backward(&dqkv, &tape.h1, &blk.qkv_w.w, &mut blk.qkv_w.g, rows, d, 3 * d);
+            if let Some(dhu) = dh1_u {
+                dh1 = backend::axpy(&dh1, &dhu, 1.0);
+            }
+            let dx_attn = backend::rmsnorm_backward(&tape.x_in, &blk.norm1.w, &dh1, &mut blk.norm1.g, rows, d, 1e-6);
+            dx = backend::axpy(&dx_mid, &dx_attn, 1.0);
+        }
+
+        backend::embed_backward(&dx, tokens, &mut self.emb.g, d);
+
+        // Global grad norm clip at 1.0
+        let mut grad_refs: Vec<&Buf> = Vec::new();
+        grad_refs.push(&self.emb.g);
+        for b in &self.blocks {
+            grad_refs.push(&b.norm1.g);
+            grad_refs.push(&b.qkv_w.g);
+            grad_refs.push(&b.q_norm.g);
+            grad_refs.push(&b.k_norm.g);
+            if let Some(ref u) = b.u_w { grad_refs.push(&u.g); }
+            grad_refs.push(&b.o_w.g);
+            grad_refs.push(&b.norm2.g);
+            grad_refs.push(&b.ffn_w1.g);
+            grad_refs.push(&b.ffn_w2.g);
+        }
+        grad_refs.push(&self.norm_f.g);
+        grad_refs.push(&self.head_w.g);
+        let gnorm = backend::global_grad_norm(&grad_refs, 1.0);
+        let gscale = if gnorm > 1.0 { 1.0 / gnorm } else { 1.0 };
+
+        self.emb.step(lr, wd, step, gscale);
+        for b in &mut self.blocks {
+            b.norm1.step(lr, 0.0, step, gscale);
+            b.qkv_w.step(lr, wd, step, gscale);
+            b.q_norm.step(lr, 0.0, step, gscale);
+            b.k_norm.step(lr, 0.0, step, gscale);
+            if let Some(ref mut u) = b.u_w { u.step(lr, wd, step, gscale); }
+            b.o_w.step(lr, wd, step, gscale);
+            b.norm2.step(lr, 0.0, step, gscale);
+            b.ffn_w1.step(lr, wd, step, gscale);
+            b.ffn_w2.step(lr, wd, step, gscale);
+        }
+        self.norm_f.step(lr, 0.0, step, gscale);
+        self.head_w.step(lr, wd, step, gscale);
+        loss
+    }
+}
+
+// =============================================================================
+// Benchmark 1: S_5 Group Word Problem + Zero-Shot Length Extrapolation
+// =============================================================================
+
+fn gen_s5_batch(grp: &S5Group, rng: &mut Rng, batch: usize, seq_len: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut toks = vec![0usize; batch * seq_len];
+    let mut tgts = vec![0usize; batch * seq_len];
+    for b in 0..batch {
+        let off = b * seq_len;
+        toks[off] = 0; // BOS
+        tgts[off] = 0; // identity
+        let mut state = 0usize;
+        for t in 1..seq_len {
+            let g_idx = (rng.next_u64() as usize) % grp.gens.len();
+            toks[off + t] = 1 + g_idx; // 1..11
+            state = grp.compose(grp.gens[g_idx], state);
+            tgts[off + t] = state;
+        }
+    }
+    (toks, tgts)
+}
+
+fn eval_s5_tail_acc(model: &MiniLM, grp: &S5Group, seq_len: usize, n_batches: usize, batch: usize) -> f64 {
+    let mut rng = Rng::new(99991 + seq_len as u64);
+    let mut correct = 0usize;
+    let mut total = 0usize;
+    let tail_start = (seq_len * 3) / 4;
+    for _ in 0..n_batches {
+        let (toks, tgts) = gen_s5_batch(grp, &mut rng, batch, seq_len);
+        let (logits, _, _, _) = model.forward_logits(&toks, batch, seq_len);
+        let l_host = logits.to_vec();
+        for b in 0..batch {
+            for t in tail_start..seq_len {
+                let r = b * seq_len + t;
+                let row = &l_host[r * 120..(r + 1) * 120];
+                let mut best_c = 0usize;
+                let mut best_v = f32::NEG_INFINITY;
+                for (c, &v) in row.iter().enumerate() {
+                    if v > best_v { best_v = v; best_c = c; }
+                }
+                if best_c == tgts[r] { correct += 1; }
+                total += 1;
+            }
+        }
+    }
+    100.0 * (correct as f64) / (total.max(1) as f64)
+}
+
+fn run_s5_benchmark(steps: usize, n_layers: usize, dim: usize, n_heads: usize) {
+    let grp = S5Group::new();
+    let train_len = 32usize;
+    let batch = 32usize;
+    println!("\n=== Benchmark 1: S_5 Group Word Problem (120 classes, chance = 0.83%) ===");
+    println!("Config: L={}, d={}, H={}, train_len={}, steps={}, B={}", n_layers, dim, n_heads, train_len, steps, batch);
+    println!("Eval metric: exact accuracy on final 25% of sequence (zero-shot length extrapolation)\n");
+
+    for &(label, use_gga) in &[("Baseline (RoPE + FA2)", false), ("GGA (SO(8) + FA2)    ", true)] {
+        let mut model = MiniLM::new(12, 120, dim, n_heads, n_layers, use_gga, 2026);
+        let mut rng = Rng::new(202601);
+        let t0 = Instant::now();
+        let mut last_loss = 0.0f32;
+        for step in 1..=steps {
+            let (toks, tgts) = gen_s5_batch(&grp, &mut rng, batch, train_len);
+            // Cosine LR schedule with short warmup
+            let base_lr = 3e-3f32;
+            let lr = if step <= 30 {
+                base_lr * (step as f32 / 30.0)
+            } else {
+                let p = (step - 30) as f32 / (steps.saturating_sub(30).max(1)) as f32;
+                base_lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            last_loss = model.train_step(&toks, &tgts, None, batch, train_len, lr, 0.01, step);
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        let acc32  = eval_s5_tail_acc(&model, &grp, 32,  4, 16);
+        let acc64  = eval_s5_tail_acc(&model, &grp, 64,  4, 16);
+        let acc128 = eval_s5_tail_acc(&model, &grp, 128, 4, 16);
+        let acc256 = eval_s5_tail_acc(&model, &grp, 256, 2, 16);
+        let acc512 = eval_s5_tail_acc(&model, &grp, 512, 2, 8);
+        println!(
+            "{} | {:5.1}s | loss={:.4} | T=32: {:5.1}% | T=64: {:5.1}% | T=128: {:5.1}% | T=256: {:5.1}% | T=512: {:5.1}%",
+            label, secs, last_loss, acc32, acc64, acc128, acc256, acc512
+        );
+    }
+}
+
+// =============================================================================
+// Benchmark 2: Permutation-Tracked MQAR (5 slots x 16 values + K swaps)
+// =============================================================================
+// Tokens:
+//   0..16   : VALUE_0..VALUE_15
+//   16..21  : SLOT_0..SLOT_4 (initial bindings)
+//   21..32  : SWAP_0..SWAP_10 (id + 10 transpositions of S_5)
+//   32..37  : QUERY_0..QUERY_4 (query slot 0..4 -> predict current value 0..15)
+
+fn gen_perm_mqar_batch(grp: &S5Group, rng: &mut Rng, batch: usize, n_swaps: usize) -> (Vec<usize>, Vec<usize>, Vec<f32>) {
+    // Sequence: [SLOT_0, v0, ..., SLOT_4, v4] (10) + [SWAP x n_swaps] + [QUERY_0..4] (5)
+    let seq_len = 10 + n_swaps + 5;
+    let mut toks = vec![0usize; batch * seq_len];
+    let mut tgts = vec![0usize; batch * seq_len];
+    let mut mask = vec![0.0f32; batch * seq_len];
+
+    for b in 0..batch {
+        let off = b * seq_len;
+        let mut slots = [0usize; 5];
+        for s in 0..5 {
+            let v = (rng.next_u64() as usize) % 16;
+            slots[s] = v;
+            toks[off + 2 * s] = 16 + s;
+            toks[off + 2 * s + 1] = v;
+        }
+        for k in 0..n_swaps {
+            let g_idx = (rng.next_u64() as usize) % grp.gens.len();
+            toks[off + 10 + k] = 21 + g_idx;
+            let p = grp.perms[grp.gens[g_idx]];
+            let old = slots;
+            for s in 0..5 {
+                slots[s] = old[p[s] as usize];
+            }
+        }
+        // Query all 5 slots in random order at the end
+        let mut order = [0usize, 1, 2, 3, 4];
+        for i in (1..5).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        for q_i in 0..5 {
+            let slot = order[q_i];
+            let pos = off + 10 + n_swaps + q_i;
+            toks[pos] = 32 + slot;
+            tgts[pos] = slots[slot];
+            mask[pos] = 1.0;
+        }
+    }
+    (toks, tgts, mask)
+}
+
+fn eval_perm_mqar(model: &MiniLM, grp: &S5Group, n_swaps: usize, n_batches: usize, batch: usize) -> f64 {
+    let mut rng = Rng::new(77777 + n_swaps as u64);
+    let seq_len = 10 + n_swaps + 5;
+    let mut correct = 0usize;
+    let mut total = 0usize;
+    for _ in 0..n_batches {
+        let (toks, tgts, mask) = gen_perm_mqar_batch(grp, &mut rng, batch, n_swaps);
+        let (logits, _, _, _) = model.forward_logits(&toks, batch, seq_len);
+        let l_host = logits.to_vec();
+        for r in 0..(batch * seq_len) {
+            if mask[r] <= 0.0 { continue; }
+            let row = &l_host[r * 16..(r + 1) * 16];
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (c, &v) in row.iter().enumerate() {
+                if v > best_v { best_v = v; best_c = c; }
+            }
+            if best_c == tgts[r] { correct += 1; }
+            total += 1;
+        }
+    }
+    100.0 * (correct as f64) / (total.max(1) as f64)
+}
+
+fn run_perm_mqar_benchmark(steps: usize, n_layers: usize, dim: usize, n_heads: usize) {
+    let grp = S5Group::new();
+    let max_train_swaps = 16usize;
+    let batch = 32usize;
+    println!("\n=== Benchmark 2: Permutation-Tracked MQAR (16 values, chance = 6.25%) ===");
+    println!("Config: L={}, d={}, H={}, train_swaps=0..={}, steps={}, B={}", n_layers, dim, n_heads, max_train_swaps, steps, batch);
+
+    for &(label, use_gga) in &[("Baseline (RoPE + FA2)", false), ("GGA (SO(8) + FA2)    ", true)] {
+        let mut model = MiniLM::new(37, 16, dim, n_heads, n_layers, use_gga, 3030);
+        let mut rng = Rng::new(303001);
+        let t0 = Instant::now();
+        let mut last_loss = 0.0f32;
+        for step in 1..=steps {
+            let k_tr = (rng.next_u64() as usize) % (max_train_swaps + 1);
+            let tr_len = 10 + k_tr + 5;
+            let (toks, tgts, mask) = gen_perm_mqar_batch(&grp, &mut rng, batch, k_tr);
+            let base_lr = 3e-3f32;
+            let lr = if step <= 40 {
+                base_lr * (step as f32 / 40.0)
+            } else {
+                let p = (step - 40) as f32 / (steps.saturating_sub(40).max(1)) as f32;
+                base_lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            last_loss = model.train_step(&toks, &tgts, Some(&mask), batch, tr_len, lr, 0.01, step);
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        let a4   = eval_perm_mqar(&model, &grp, 4,   4, 16);
+        let a16  = eval_perm_mqar(&model, &grp, 16,  4, 16);
+        let a32  = eval_perm_mqar(&model, &grp, 32,  4, 16);
+        let a64  = eval_perm_mqar(&model, &grp, 64,  4, 16);
+        let a128 = eval_perm_mqar(&model, &grp, 128, 4, 16);
+        println!(
+            "{} | {:5.1}s | loss={:.4} | K=4: {:5.1}% | K=16: {:5.1}% | K=32: {:5.1}% | K=64: {:5.1}% | K=128: {:5.1}%",
+            label, secs, last_loss, a4, a16, a32, a64, a128
+        );
+    }
+}
+
+// =============================================================================
+// Benchmark 3: RTX 5060 Ti Throughput Microbenchmark (GGA + FA2 vs bare FA2)
+// =============================================================================
+
+fn run_throughput_bench() {
+    println!("\n=== Benchmark 3: RTX 5060 Ti Kernel Overhead (d=512, H=8, hd=64, B=4) ===");
+    let b = 4usize;
+    let d = 512usize;
+    let h = 8usize;
+    let hd = 64usize;
+    let mut rng = Rng::new(77);
+    for &t in &[512usize, 1024, 2048] {
+        let q = rng.normal_buf(b * t * d, 1.0);
+        let k = rng.normal_buf(b * t * d, 1.0);
+        let v = rng.normal_buf(b * t * d, 1.0);
+        let do_buf = rng.normal_buf(b * t * d, 1.0);
+        let u_raw = rng.normal_buf(b * t * 2 * d, 0.1);
+
+        // Warmup
+        for _ in 0..3 {
+            let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q, &k, &v, b, t, h, hd, None);
+            let _ = backend::online_sdpa_backward_batched(&q, &k, &v, &o, &do_buf, &lse, b, t, h, hd, None);
+        }
+        backend::sync();
+
+        let reps = 15;
+        let t0 = Instant::now();
+        for _ in 0..reps {
+            let (o, lse) = backend::online_sdpa_fwd_lse_batched(&q, &k, &v, b, t, h, hd, None);
+            let _ = backend::online_sdpa_backward_batched(&q, &k, &v, &o, &do_buf, &lse, b, t, h, hd, None);
+        }
+        backend::sync();
+        let fa2_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+
+        // Warmup GGA + FA2
+        for _ in 0..3 {
+            let (qt, kt, vt, ua) = backend::gga_fwd(&q, &k, &v, &u_raw, b, t, d);
+            let (ot, lse) = backend::online_sdpa_fwd_lse_batched(&qt, &kt, &vt, b, t, h, hd, None);
+            let _o = backend::gga_push_fwd(&ua, &ot, b, t, d);
+            let dot = backend::gga_push_bwd(&ua, &do_buf, b, t, d);
+            let (dqt, dkt, dvt) = backend::online_sdpa_backward_batched(&qt, &kt, &vt, &ot, &dot, &lse, b, t, h, hd, None);
+            let _ = backend::gga_bwd(&q, &k, &v, &ot, &u_raw, &ua, &do_buf, &dqt, &dkt, &dvt, b, t, d);
+        }
+        backend::sync();
+
+        let t1 = Instant::now();
+        for _ in 0..reps {
+            let (qt, kt, vt, ua) = backend::gga_fwd(&q, &k, &v, &u_raw, b, t, d);
+            let (ot, lse) = backend::online_sdpa_fwd_lse_batched(&qt, &kt, &vt, b, t, h, hd, None);
+            let _o = backend::gga_push_fwd(&ua, &ot, b, t, d);
+            let dot = backend::gga_push_bwd(&ua, &do_buf, b, t, d);
+            let (dqt, dkt, dvt) = backend::online_sdpa_backward_batched(&qt, &kt, &vt, &ot, &dot, &lse, b, t, h, hd, None);
+            let _ = backend::gga_bwd(&q, &k, &v, &ot, &u_raw, &ua, &do_buf, &dqt, &dkt, &dvt, b, t, d);
+        }
+        backend::sync();
+        let gga_ms = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+
+        println!(
+            "T={:4} | FA2 Fwd+Bwd: {:6.2} ms | GGA+FA2 Fwd+Bwd: {:6.2} ms | Overhead: {:+5.1}%",
+            t, fa2_ms, gga_ms, 100.0 * (gga_ms - fa2_ms) / fa2_ms
+        );
+    }
+}
+
+pub fn run_gga_bench_cli(args: &[String]) {
+    let mut steps = 600usize;
+    let mut n_layers = 1usize;
+    let mut dim = 128usize;
+    let mut n_heads = 2usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+            "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
+            "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
+            "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+    println!("Project Galois — Galois-Gauge Attention (GGA: Non-Abelian SO(8)) Benchmark");
+    println!("Backend: {}", backend::backend_name());
+    run_s5_benchmark(steps, n_layers, dim, n_heads);
+    run_perm_mqar_benchmark(steps, n_layers, dim, n_heads);
+    run_throughput_bench();
+}

@@ -13,6 +13,7 @@ const CUDA_SOURCES: &[&str] = &[
     "kernels/kv_merge.cu",
     "kernels/mes_kv.cu",
     "kernels/infer_kernels.cu",
+    "kernels/gga.cu",
 ];
 
 fn mtime(p: &Path) -> Option<SystemTime> {

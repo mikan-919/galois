@@ -350,4 +350,24 @@
             aux_logits: *const f32, tokens_host: *const i32, out_surp: *mut f32,
             batch: i32, seq_len: i32,
         );
+        pub fn galois_cuda_gga_fwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, u_raw: *const f32,
+            q_tilde: *mut f32, k_tilde: *mut f32, v_tilde: *mut f32, u_all: *mut f32,
+            b: i32, t: i32, g: i32,
+        );
+        pub fn galois_cuda_gga_push_fwd_f32(
+            u_all: *const f32, o_tilde: *const f32, o: *mut f32,
+            b: i32, t: i32, g: i32,
+        );
+        pub fn galois_cuda_gga_push_bwd_f32(
+            u_all: *const f32, d_o: *const f32, d_o_tilde: *mut f32,
+            b: i32, t: i32, g: i32,
+        );
+        pub fn galois_cuda_gga_bwd_f32(
+            q: *const f32, k: *const f32, v: *const f32, o_tilde: *const f32,
+            u_raw: *const f32, u_all: *const f32,
+            d_o: *const f32, d_q_tilde: *const f32, d_k_tilde: *const f32, d_v_tilde: *const f32,
+            d_q: *mut f32, d_k: *mut f32, d_v: *mut f32, d_u_raw: *mut f32,
+            b: i32, t: i32, g: i32,
+        );
     }

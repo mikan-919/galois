@@ -9,6 +9,7 @@ mod data;
 mod ffn_grid;
 mod galois_engram;
 mod galois_hnet;
+mod gga_bench;
 mod hnet_arena;
 mod infer;
 mod lda_bench;
@@ -1174,6 +1175,10 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "mes-bench" {
         mes_bench::run_mes_bench_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "gga-bench" {
+        gga_bench::run_gga_bench_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "looped-mes-bench" {
