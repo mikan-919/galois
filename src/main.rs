@@ -8,6 +8,7 @@ mod checkpoint;
 mod data;
 mod ffn_grid;
 mod galois_engram;
+mod hnet_arena;
 mod infer;
 mod lda_bench;
 mod mes_paper_bench;
@@ -1244,6 +1245,10 @@ fn main() {
     }
     if args.len() > 1 && args[1] == "bench" {
         bench_cli::run_generic_bench_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "hnet-arena" {
+        hnet_arena::run_hnet_arena_cli(&args[2..]);
         return;
     }
     if args.len() > 1 && args[1] == "probe-merge" {
