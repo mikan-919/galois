@@ -1120,7 +1120,7 @@ fn run_synth_suite() {
 // PART 2: Unified Iso-Param Equal Wall-Clock Natural Language BPB Arena
 // =============================================================================
 
-fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Option<usize>, dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize, suite: &str, curve_every: f64) {
+fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Option<usize>, dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize, suite: &str, curve_every: f64, eval_lens: &[usize]) {
     let mut train_shard = TokenShard::open_u8(train_path).expect("Failed to open train.bin");
     let mut val_shard = TokenShard::open_u8(val_path).expect("Failed to open val.bin");
 
@@ -1150,7 +1150,38 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         (0..n_layers).map(|l| if l % 2 == 1 { (k, rope_k, fd_k) } else { (LayerKind::Baseline, true, fd_b) }).collect()
     };
 
-    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = if suite == "tpr-v2" {
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = if suite == "extrap" {
+        let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
+        let mla64 = LayerKind::Mla { kv_rank: 64 };
+        let fd_tpr = iso_ffn_d(TPR_DEFAULT, dim, n_heads, 4);
+        let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
+        let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
+        let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
+            .collect();
+        let make_galois_rope: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+            .map(|l| match l {
+                2 | 4 => (mes, true, fd_mes),
+                5 => (mla64, true, fd_mla64),
+                _ => (TPR_DEFAULT, false, fd_tpr),
+            })
+            .collect();
+        let make_galois_nope: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+            .map(|l| match l {
+                2 | 4 => (mes, true, fd_mes),
+                5 => (mla64, false, fd_mla64),
+                _ => (TPR_DEFAULT, false, fd_tpr),
+            })
+            .collect();
+        vec![
+            ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
+            ("MES-KV (Full, O1)",       make_full(mes, true)),
+            ("Tri-Delta TPR (Sig r2)",  make_full(TPR_DEFAULT, false)),
+            ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
+            ("Galois (3:2:1 RoPE MLA)", make_galois_rope),
+            ("Galois (3:2:1 NoPE MLA)", make_galois_nope),
+        ]
+    } else if suite == "tpr-v2" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
         let mla64 = LayerKind::Mla { kv_rank: 64 };
         let tpr_sig = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false };
@@ -1342,6 +1373,27 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         };
         println!("{:<24} | {:>5.2}M | {:>7} | {:>9.0} | {:>8.4} | {:>+8.4} | {}",
             label, n_params as f64 / 1e6, step, bps, val_bpb, delta, note);
+
+        if !eval_lens.is_empty() {
+            let mut parts = Vec::with_capacity(eval_lens.len());
+            for &elen in eval_lens {
+                let n_win = ((val_shard.num_tokens as usize).saturating_sub(1) / elen).clamp(1, 4);
+                let mut erng = Rng::new(88888 ^ (elen as u64));
+                let mut sum = 0.0f32;
+                for _ in 0..n_win {
+                    let max_off = val_shard.num_tokens - (elen as u64 + 1);
+                    let off = erng.next_u64() % max_off;
+                    let (seq, tgt) = val_shard.read_window(off, elen).unwrap();
+                    let (logits, _, _, _, _) = model.forward_logits(&seq, 1, elen);
+                    let (loss, _) = backend::cross_entropy(&logits, &tgt, elen, 256);
+                    sum += loss / std::f32::consts::LN_2;
+                }
+                backend::sync();
+                parts.push(format!("L={}: {:.4}", elen, sum / n_win as f32));
+                backend::clear_pool();
+            }
+            println!("EXTRAP | {:<24} | {}", label, parts.join(" | "));
+        }
         drop(model);
         backend::clear_pool();
     }
@@ -1474,6 +1526,7 @@ pub fn run_arch_arena_cli(args: &[String]) {
     let mut batch_opt: Option<usize> = None;
     let mut iters: usize = 20;
     let mut curve_every: f64 = 0.0;
+    let mut eval_lens: Vec<usize> = Vec::new();
     let mut train_path = "/home/nixos/.hyph/data/train.bin".to_string();
     let mut val_path = "/home/nixos/.hyph/data/val.bin".to_string();
     let mut i = 1;
@@ -1485,6 +1538,10 @@ pub fn run_arch_arena_cli(args: &[String]) {
             "--batch" if i + 1 < args.len() => { batch_opt = Some(args[i + 1].parse().unwrap()); i += 2; }
             "--iters" if i + 1 < args.len() => { iters = args[i + 1].parse().unwrap(); i += 2; }
             "--curve-every" if i + 1 < args.len() => { curve_every = args[i + 1].parse().unwrap(); i += 2; }
+            "--eval-lens" if i + 1 < args.len() => {
+                eval_lens = args[i + 1].split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                i += 2;
+            }
             "--train" if i + 1 < args.len() => { train_path = args[i + 1].clone(); i += 2; }
             "--val" if i + 1 < args.len() => { val_path = args[i + 1].clone(); i += 2; }
             _ => { i += 1; }
@@ -1495,16 +1552,20 @@ pub fn run_arch_arena_cli(args: &[String]) {
         run_synth_suite();
     }
     if mode == "lm" || mode == "all" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "all", curve_every);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "all", curve_every, &eval_lens);
     }
     if mode == "tpr-mes" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-mes", curve_every);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-mes", curve_every, &eval_lens);
     }
     if mode == "tpr-v2" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-v2", curve_every);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-v2", curve_every, &eval_lens);
+    }
+    if mode == "extrap" {
+        let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "extrap", curve_every, &lens);
     }
     if mode == "mla" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every, &eval_lens);
     }
     if mode == "speed" {
         run_speed_bench(256, 4, 6, seq_len, batch, iters, false);
