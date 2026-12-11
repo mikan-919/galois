@@ -1229,6 +1229,18 @@ fn main() {
         mes_paper_bench::run_merge_stats_cli(&args[2..]);
         return;
     }
+    if args.len() > 1 && args[1] == "mes-paper-plan-a" {
+        mes_paper_bench::run_plan_a_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-plan-b" {
+        mes_paper_bench::run_plan_b_cli(&args[2..]);
+        return;
+    }
+    if args.len() > 1 && args[1] == "mes-paper-plan-c" {
+        mes_paper_bench::run_plan_c_cli(&args[2..]);
+        return;
+    }
     if args.len() > 1 && args[1] == "probe-merge" {
         let ckpt = &args[2];
         let val_path = &args[3];

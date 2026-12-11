@@ -1780,3 +1780,298 @@ pub fn run_merge_stats_cli(args: &[String]) {
         }
     }
 }
+
+pub fn run_plan_a_cli(args: &[String]) {
+    let steps: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(600);
+    let seq_len = 4096usize;
+    let batch = 1usize;
+    let lr = 2e-3f32;
+    println!("==========================================================================================");
+    println!("PLAN A: 38M LONG-CONTEXT TRAINING & RATIO SHOWDOWN (d=512, H=8 [hd=64], 12L, W=128)");
+    println!("  Train: seq={}, B={} ({} tok/step), {} steps | Corpus: /home/nixos/.hyph/data/{{train,val}}.bin", seq_len, batch, batch * seq_len, steps);
+    println!("  Eval : 1x (4096), 2x (8192), 4x (16384) + WC@45s | All +KS");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_4k  = load_fixed_windows(&mut val_shard, 8, 4096);
+    let val_8k  = load_fixed_windows(&mut val_shard, 4, 8192);
+    let val_16k = load_fixed_windows(&mut val_shard, 2, 16384);
+
+    let specs: [(&str, AttnKind, usize, Option<usize>); 5] = [
+        ("FullCausal-38M (+KS)",        AttnKind::FullCausal, 0,  None),
+        ("SWA-Only-38M (+KS)",          AttnKind::MesKv,      12, None),
+        ("MES-KV-38M (3/12, 4:1, +KS)", AttnKind::MesKv,      0,  Some(4)),
+        ("MES-KV-38M (4/12, 3:1, +KS)", AttnKind::MesKv,      0,  Some(3)),
+        ("MES-KV-38M (10/12, p=2,+KS)", AttnKind::MesKv,      2,  None),
+    ];
+
+    let mut summary = Vec::new();
+    let n_specs = specs.len();
+    for (spec_i, &(name, attn, swa_p, stride_opt)) in specs.iter().enumerate() {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        if attn == AttnKind::MesKv && (swa_p < 12 || stride_opt.is_some()) {
+            tr.set_mes_ablation(256, 0.85, true, None);
+        }
+        tr.set_global_key_shift(true, 99);
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut wc45: Option<(usize, f32)> = None;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * seq_len);
+            let mut b_y = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, seq_len).expect("plan_a read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
+
+            if wc45.is_none() && train_secs >= 45.0 {
+                pb.status("eval @WC45s...");
+                wc45 = Some((step + 1, eval_windows(&mut tr, &val_4k)));
+            }
+        }
+        pb.status("eval 4K/8K/16K...");
+        let v4k  = eval_windows(&mut tr, &val_4k);
+        let v8k  = eval_windows(&mut tr, &val_8k);
+        let v16k = eval_windows(&mut tr, &val_16k);
+        pb.finish();
+        let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+        let s45 = wc45.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", v4k));
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | 1x(4K)={:.4} | 2x(8K)={:.4} | 4x(16K)={:.4} | WC45: {} ({:.1}s)",
+            name, params_m, tok_s, v4k, v8k, v16k, s45, t0.elapsed().as_secs_f64()
+        );
+        summary.push((name, params_m, tok_s, v4k, v8k, v16k, s45));
+    }
+
+    let f4 = summary[0].3;
+    let f8 = summary[0].4;
+    let f16 = summary[0].5;
+    println!("\n--- Plan A Summary (Delta vs FullCausal-38M +KS) ---");
+    for (name, pm, tps, v4, v8, v16, s45) in &summary {
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | 4K: {:.4} ({:+.4}) | 8K: {:.4} ({:+.4}) | 16K: {:.4} ({:+.4}) | WC45: {}",
+            name, pm, tps, v4, v4 - f4, v8, v8 - f8, v16, v16 - f16, s45
+        );
+    }
+}
+
+pub fn run_plan_b_cli(args: &[String]) {
+    let steps: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(600);
+    let seq_len = 4096usize;
+    let batch = 1usize;
+    let lr = 2e-3f32;
+    println!("==========================================================================================");
+    println!("PLAN B: 38M MES-KV (4/12, 3:1) ARCHITECTURE ABLATION (d=512, H=8 [hd=64], 12L, W=128)");
+    println!("  Train: seq={}, B={} ({} tok/step), {} steps | Eval: 4K / 8K / 16K (+ zero-shot C=512)", seq_len, batch, batch * seq_len, steps);
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_4k  = load_fixed_windows(&mut val_shard, 8, 4096);
+    let val_8k  = load_fixed_windows(&mut val_shard, 4, 8192);
+    let val_16k = load_fixed_windows(&mut val_shard, 2, 16384);
+
+    // (name, tau, indep_ks, use_lse)
+    let specs: [(&str, f32, bool, bool); 5] = [
+        ("B0: Base (tau=0.85, Add)",    0.85, false, false),
+        ("B1: LSE-Merge (tau=0.85)",    0.85, false, true),
+        ("B2: IndepKS + Add (0.85)",    0.85, true,  false),
+        ("B3: AggMerge (tau=0.70,Add)", 0.70, false, false),
+        ("B4: CrispEvict (tau=0.95)",   0.95, false, false),
+    ];
+
+    let mut summary = Vec::new();
+    let n_specs = specs.len();
+    for (spec_i, &(name, tau, indep_ks, use_lse)) in specs.iter().enumerate() {
+        let cfg = make_cfg(256, 512, 8, 12, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, AttnKind::MesKv, FfnKind::Relu2);
+        tr.set_global_stride(3); // 4/12 MES-KV
+        tr.set_mes_ablation(256, tau, true, None);
+        tr.set_mes_v29(indep_ks, use_lse);
+        tr.set_global_key_shift(true, 99);
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * seq_len);
+            let mut b_y = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, seq_len).expect("plan_b read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
+        }
+        pb.status("eval C=256 (4K/8K/16K)...");
+        let v4k  = eval_windows(&mut tr, &val_4k);
+        let v8k  = eval_windows(&mut tr, &val_8k);
+        let v16k = eval_windows(&mut tr, &val_16k);
+        pb.status("eval zero-shot C=512 (16K)...");
+        tr.set_mes_ablation(512, tau, true, None);
+        let v16k_512 = eval_windows(&mut tr, &val_16k);
+        pb.finish();
+        let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | 4K={:.4} | 8K={:.4} | 16K={:.4} | 16K(C512)={:.4} ({:.1}s)",
+            name, params_m, tok_s, v4k, v8k, v16k, v16k_512, t0.elapsed().as_secs_f64()
+        );
+        summary.push((name, params_m, tok_s, v4k, v8k, v16k, v16k_512));
+    }
+
+    let b4 = summary[0].3;
+    let b8 = summary[0].4;
+    let b16 = summary[0].5;
+    println!("\n--- Plan B Summary (Delta vs B0 Base) ---");
+    for (name, pm, tps, v4, v8, v16, v16_512) in &summary {
+        println!(
+            "  {:<28} | {:5.2}M | {:6.0} t/s | 4K: {:.4} ({:+.4}) | 8K: {:.4} ({:+.4}) | 16K: {:.4} ({:+.4}) | C512@16K: {:.4}",
+            name, pm, tps, v4, v4 - b4, v8, v8 - b8, v16, v16 - b16, v16_512
+        );
+    }
+}
+
+pub fn run_plan_c_cli(args: &[String]) {
+    let steps: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(500);
+    let seq_len = 4096usize;
+    let batch = 1usize;
+    let lr = 1.5e-3f32;
+    println!("==========================================================================================");
+    println!("PLAN C: ~114M SCALE-UP SHOWDOWN (d=768, H=12 [hd=64], 16L, W=128)");
+    println!("  Train: seq={}, B={} ({} tok/step), {} steps | Winner config from Plan A+B (4/16, tau=0.70)", seq_len, batch, batch * seq_len, steps);
+    println!("  Eval : 1x (4096), 2x (8192), 4x (16384) + WC@90s | All +KS");
+    println!("==========================================================================================");
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+    let val_4k  = load_fixed_windows(&mut val_shard, 8, 4096);
+    let val_8k  = load_fixed_windows(&mut val_shard, 4, 8192);
+    let val_16k = load_fixed_windows(&mut val_shard, 2, 16384);
+
+    let specs: [(&str, AttnKind, usize, Option<usize>, f32); 3] = [
+        ("FullCausal-114M (+KS)",            AttnKind::FullCausal, 0,  None,    0.70),
+        ("SWA-Only-114M (+KS)",              AttnKind::MesKv,      16, None,    0.70),
+        ("MES-KV-114M (4/16, tau=0.70,+KS)", AttnKind::MesKv,      0,  Some(4), 0.70),
+    ];
+
+    let mut summary = Vec::new();
+    let n_specs = specs.len();
+    for (spec_i, &(name, attn, swa_p, stride_opt, tau)) in specs.iter().enumerate() {
+        let cfg = make_cfg(256, 768, 12, 16, 128);
+        let lut: Vec<usize> = (0..256).collect();
+        let mut tr = FfnGridTrainer::new(cfg, 42, lut, attn, FfnKind::Relu2);
+        if let Some(st) = stride_opt {
+            tr.set_global_stride(st);
+        } else {
+            tr.set_swa_prefix(swa_p);
+        }
+        let is_mes = attn == AttnKind::MesKv && (swa_p < 16 || stride_opt.is_some());
+        if is_mes {
+            tr.set_mes_ablation(256, tau, true, None);
+        }
+        tr.set_global_key_shift(true, 99);
+        let params_m = tr.num_params() as f64 / 1e6;
+
+        let mut rng = Rng::new(2026);
+        let max_off = train_shard.num_tokens.saturating_sub((seq_len + 1) as u64);
+        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut wc90: Option<(usize, f32)> = None;
+        let mut pb = RichProgress::new(format!("[{}/{}] {}", spec_i + 1, n_specs, name), steps);
+
+        for step in 0..steps {
+            let mut b_x = Vec::with_capacity(batch * seq_len);
+            let mut b_y = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let off = rng.next_u64() % max_off.max(1);
+                let (x, y) = train_shard.read_window(off, seq_len).expect("plan_c read");
+                b_x.extend_from_slice(&x);
+                b_y.extend_from_slice(&y);
+            }
+            let ts = Instant::now();
+            tr.zero_grad();
+            let loss = tr.forward_backward_batched_accum(&b_x, &b_y, batch, seq_len, 1.0);
+            let cur_lr = cosine_lr(step, steps, lr, 50);
+            tr.step_opt(cur_lr, 0.01, 1.0, 1.0);
+            backend::sync();
+            train_secs += ts.elapsed().as_secs_f64();
+            let cur_tps = ((step + 1) * batch * seq_len) as f64 / train_secs.max(1e-6);
+            pb.update(step + 1, Some(loss), cur_tps);
+
+            if wc90.is_none() && train_secs >= 90.0 {
+                pb.status("eval @WC90s...");
+                wc90 = Some((step + 1, eval_windows(&mut tr, &val_4k)));
+            }
+        }
+        pb.status("eval 4K/8K/16K...");
+        let v4k  = eval_windows(&mut tr, &val_4k);
+        let v8k  = eval_windows(&mut tr, &val_8k);
+        let v16k = eval_windows(&mut tr, &val_16k);
+        let v16k_512 = if is_mes {
+            pb.status("eval zero-shot C=512 (16K)...");
+            tr.set_mes_ablation(512, tau, true, None);
+            Some(eval_windows(&mut tr, &val_16k))
+        } else {
+            None
+        };
+        pb.finish();
+        let tok_s = (steps * batch * seq_len) as f64 / train_secs.max(1e-6);
+        let s90 = wc90.map(|(st, v)| format!("s={:3}/{:.4}", st, v)).unwrap_or_else(|| format!("fin/{:.4}", v4k));
+        let c512_s = v16k_512.map(|v| format!(" | C512@16K={:.4}", v)).unwrap_or_default();
+        println!(
+            "  {:<32} | {:6.2}M | {:6.0} t/s | 4K={:.4} | 8K={:.4} | 16K={:.4}{} | WC90: {} ({:.1}s)",
+            name, params_m, tok_s, v4k, v8k, v16k, c512_s, s90, t0.elapsed().as_secs_f64()
+        );
+        summary.push((name, params_m, tok_s, v4k, v8k, v16k, s90));
+    }
+
+    let f4 = summary[0].3;
+    let f8 = summary[0].4;
+    let f16 = summary[0].5;
+    println!("\n--- Plan C Summary (Delta vs FullCausal-114M +KS) ---");
+    for (name, pm, tps, v4, v8, v16, s90) in &summary {
+        println!(
+            "  {:<32} | {:6.2}M | {:6.0} t/s | 4K: {:.4} ({:+.4}) | 8K: {:.4} ({:+.4}) | 16K: {:.4} ({:+.4}) | WC90: {}",
+            name, pm, tps, v4, v4 - f4, v8, v8 - f8, v16, v16 - f16, s90
+        );
+    }
+}
