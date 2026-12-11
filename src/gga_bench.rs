@@ -8,6 +8,7 @@
 use std::time::Instant;
 
 use crate::backend::{self, Buf};
+use crate::data::TokenShard;
 use crate::model::Rng;
 
 // =============================================================================
@@ -144,8 +145,10 @@ struct BlockTape {
 struct MiniLM {
     out_vocab: usize,
     dim: usize,
+    ffn_d: usize,
     n_heads: usize,
     head_dim: usize,
+    use_rope: bool,
     emb: Param,
     blocks: Vec<Block>,
     norm_f: Param,
@@ -153,13 +156,12 @@ struct MiniLM {
 }
 
 impl MiniLM {
-    fn new(in_vocab: usize, out_vocab: usize, dim: usize, n_heads: usize, n_layers: usize, use_gga: bool, seed: u64) -> Self {
+    fn new(in_vocab: usize, out_vocab: usize, dim: usize, ffn_d: usize, n_heads: usize, n_layers: usize, use_gga: bool, use_rope: bool, seed: u64) -> Self {
         assert_eq!(dim % n_heads, 0);
         let head_dim = dim / n_heads;
         assert_eq!(dim % 8, 0);
         let mut rng = Rng::new(seed);
         let std_d = 1.0 / (dim as f32).sqrt();
-        let ffn_d = 4 * dim;
 
         let emb = Param::new(rng.normal_buf(in_vocab * dim, 0.05));
         let mut blocks = Vec::with_capacity(n_layers);
@@ -183,7 +185,17 @@ impl MiniLM {
         let norm_f = Param::new(Buf::from_slice(&vec![1.0f32; dim]));
         let head_w = Param::new(rng.normal_buf(dim * out_vocab, std_d));
 
-        Self { out_vocab, dim, n_heads, head_dim, emb, blocks, norm_f, head_w }
+        Self { out_vocab, dim, ffn_d, n_heads, head_dim, use_rope, emb, blocks, norm_f, head_w }
+    }
+
+    fn param_count(&self) -> usize {
+        let mut n = self.emb.w.len() + self.norm_f.w.len() + self.head_w.w.len();
+        for b in &self.blocks {
+            n += b.norm1.w.len() + b.qkv_w.w.len() + b.q_norm.w.len() + b.k_norm.w.len()
+                + b.o_w.w.len() + b.norm2.w.len() + b.ffn_w1.w.len() + b.ffn_w2.w.len();
+            if let Some(ref u) = b.u_w { n += u.w.len(); }
+        }
+        n
     }
 
     fn zero_grad(&mut self) {
@@ -206,7 +218,7 @@ impl MiniLM {
     fn forward_logits(&self, tokens: &[usize], batch: usize, seq_len: usize) -> (Buf, Buf, Buf, Vec<BlockTape>) {
         let rows = batch * seq_len;
         let d = self.dim;
-        let ffn_d = 4 * d;
+        let ffn_d = self.ffn_d;
         let mut x = backend::embed_lookup(&self.emb.w, tokens, d);
         let mut tapes = Vec::with_capacity(self.blocks.len());
 
@@ -221,7 +233,7 @@ impl MiniLM {
             let q_normed = backend::rmsnorm(&q_pre, &blk.q_norm.w, rows * self.n_heads, self.head_dim, 1e-6);
             let k_normed = backend::rmsnorm(&k_pre, &blk.k_norm.w, rows * self.n_heads, self.head_dim, 1e-6);
 
-            let (u_raw, u_all, q_attn, k_attn, v_attn) = if let Some(ref uw) = blk.u_w {
+            let (u_raw, u_all, mut q_attn, mut k_attn, v_attn) = if let Some(ref uw) = blk.u_w {
                 let ur = backend::linear(&h1, &uw.w, rows, d, 2 * d);
                 let (qt, kt, vt, ua) = backend::gga_fwd(&q_normed, &k_normed, &v_pre, &ur, batch, seq_len, d);
                 (Some(ur), Some(ua), qt, kt, vt)
@@ -232,9 +244,11 @@ impl MiniLM {
                 kr.copy_range_from(0, &k_normed, 0, k_normed.len());
                 let mut vr = Buf::uninit(v_pre.len());
                 vr.copy_range_from(0, &v_pre, 0, v_pre.len());
-                backend::rope_qk_inplace_batched(&mut qr, &mut kr, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
                 (None, None, qr, kr, vr)
             };
+            if self.use_rope {
+                backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
+            }
 
             let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(
                 &q_attn, &k_attn, &v_attn, batch, seq_len, self.n_heads, self.head_dim, None,
@@ -275,7 +289,7 @@ impl MiniLM {
     ) -> f32 {
         let rows = batch * seq_len;
         let d = self.dim;
-        let ffn_d = 4 * d;
+        let ffn_d = self.ffn_d;
 
         self.zero_grad();
         let (logits, x_last, h_f, tapes) = self.forward_logits(tokens, batch, seq_len);
@@ -338,6 +352,9 @@ impl MiniLM {
                 &tape.q_attn, &tape.k_attn, &tape.v_attn, &tape.o_attn, &do_attn, &tape.lse,
                 batch, seq_len, self.n_heads, self.head_dim, None,
             );
+            if self.use_rope {
+                backend::rope_qk_backward_inplace_batched(&mut dq_attn, &mut dk_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
+            }
 
             let (dq_normed, dk_normed, dv_pre, dh1_u) = if let (Some(ref ur), Some(ref ua), Some(ref mut uw)) = (&tape.u_raw, &tape.u_all, &mut blk.u_w) {
                 let (dqn, dkn, dvp, dur) = backend::gga_bwd(
@@ -347,7 +364,6 @@ impl MiniLM {
                 let dh1_from_u = backend::linear_backward(&dur, &tape.h1, &uw.w, &mut uw.g, rows, d, 2 * d);
                 (dqn, dkn, dvp, Some(dh1_from_u))
             } else {
-                backend::rope_qk_backward_inplace_batched(&mut dq_attn, &mut dk_attn, batch, seq_len, self.n_heads, self.head_dim, 0, 10000.0);
                 (dq_attn, dk_attn, dv_attn, None)
             };
 
@@ -458,7 +474,7 @@ fn run_s5_benchmark(steps: usize, n_layers: usize, dim: usize, n_heads: usize) {
     println!("Eval metric: exact accuracy on final 25% of sequence (zero-shot length extrapolation)\n");
 
     for &(label, use_gga) in &[("Baseline (RoPE + FA2)", false), ("GGA (SO(8) + FA2)    ", true)] {
-        let mut model = MiniLM::new(12, 120, dim, n_heads, n_layers, use_gga, 2026);
+        let mut model = MiniLM::new(12, 120, dim, 4 * dim, n_heads, n_layers, use_gga, !use_gga, 2026);
         let mut rng = Rng::new(202601);
         let t0 = Instant::now();
         let mut last_loss = 0.0f32;
@@ -571,7 +587,7 @@ fn run_perm_mqar_benchmark(steps: usize, n_layers: usize, dim: usize, n_heads: u
     println!("Config: L={}, d={}, H={}, train_swaps=0..={}, steps={}, B={}", n_layers, dim, n_heads, max_train_swaps, steps, batch);
 
     for &(label, use_gga) in &[("Baseline (RoPE + FA2)", false), ("GGA (SO(8) + FA2)    ", true)] {
-        let mut model = MiniLM::new(37, 16, dim, n_heads, n_layers, use_gga, 3030);
+        let mut model = MiniLM::new(37, 16, dim, 4 * dim, n_heads, n_layers, use_gga, !use_gga, 3030);
         let mut rng = Rng::new(303001);
         let t0 = Instant::now();
         let mut last_loss = 0.0f32;
@@ -686,4 +702,117 @@ pub fn run_gga_bench_cli(args: &[String]) {
     run_s5_benchmark(steps, n_layers, dim, n_heads);
     run_perm_mqar_benchmark(steps, n_layers, dim, n_heads);
     run_throughput_bench();
+}
+
+// =============================================================================
+// Benchmark 4: Natural Language Byte-Level BPB Showdown (Strictly Iso-Param)
+// =============================================================================
+
+fn eval_lm_bpb(model: &MiniLM, val_wins: &[(Vec<usize>, Vec<usize>)], seq_len: usize) -> (f64, f64) {
+    let batch = 8usize;
+    let mut total_loss = 0.0f64;
+    let mut n_chunks = 0usize;
+    let mut idx = 0usize;
+    while idx + batch <= val_wins.len() {
+        let mut toks = Vec::with_capacity(batch * seq_len);
+        let mut tgts = Vec::with_capacity(batch * seq_len);
+        for b in 0..batch {
+            toks.extend_from_slice(&val_wins[idx + b].0);
+            tgts.extend_from_slice(&val_wins[idx + b].1);
+        }
+        let (logits, _, _, _) = model.forward_logits(&toks, batch, seq_len);
+        let (loss, _) = backend::cross_entropy(&logits, &tgts, batch * seq_len, 256);
+        total_loss += loss as f64;
+        n_chunks += 1;
+        idx += batch;
+    }
+    let avg_loss = total_loss / (n_chunks.max(1) as f64);
+    (avg_loss, avg_loss / std::f64::consts::LN_2)
+}
+
+pub fn run_gga_lm_cli(args: &[String]) {
+    let mut steps = 1000usize;
+    let mut dim = 256usize;
+    let mut n_heads = 4usize;
+    let mut n_layers = 6usize;
+    let mut seq_len = 512usize;
+    let mut batch = 8usize;
+    let mut lr_max = 3e-3f32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--steps" if i + 1 < args.len() => { steps = args[i + 1].parse().unwrap(); i += 2; }
+            "--dim" if i + 1 < args.len() => { dim = args[i + 1].parse().unwrap(); i += 2; }
+            "--heads" if i + 1 < args.len() => { n_heads = args[i + 1].parse().unwrap(); i += 2; }
+            "--layers" if i + 1 < args.len() => { n_layers = args[i + 1].parse().unwrap(); i += 2; }
+            "--seq" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
+            "--batch" if i + 1 < args.len() => { batch = args[i + 1].parse().unwrap(); i += 2; }
+            "--lr" if i + 1 < args.len() => { lr_max = args[i + 1].parse().unwrap(); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let mut train_shard = TokenShard::open_u8("/home/nixos/.hyph/data/train.bin").expect("open train.bin");
+    let mut val_shard = TokenShard::open_u8("/home/nixos/.hyph/data/val.bin").expect("open val.bin");
+
+    // 32 fixed validation windows
+    let mut val_wins = Vec::with_capacity(32);
+    let val_stride = (val_shard.num_tokens.saturating_sub(seq_len as u64 + 2)) / 32;
+    for w in 0..32 {
+        val_wins.push(val_shard.read_window(w as u64 * val_stride, seq_len).expect("read val window"));
+    }
+
+    println!("==========================================================================================");
+    println!("GGA Natural Language Byte-Level BPB Showdown (Strictly Iso-Param: 12*d^2 / layer)");
+    println!("  Config: d={}, H={}, L={}, seq={}, B={}, steps={} ({:.2}M fresh UTF-8 bytes)",
+        dim, n_heads, n_layers, seq_len, batch, steps, (steps * batch * seq_len) as f64 / 1e6);
+    println!("  Corpus: /home/nixos/.hyph/data/train.bin & val.bin (32 val windows = {} bytes)", 32 * seq_len);
+    println!("==========================================================================================");
+
+    let specs = [
+        ("Baseline (RoPE + 4d FFN)    ", false, true,  4 * dim),
+        ("GGA-NoPE (SO8 + 3d FFN)     ", true,  false, 3 * dim),
+        ("GGA+RoPE (SO8+RoPE + 3d FFN)", true,  true,  3 * dim),
+    ];
+
+    let max_start = train_shard.num_tokens.saturating_sub(seq_len as u64 + 2);
+    let mut base_bpb = 0.0f64;
+
+    for (s_idx, &(label, use_gga, use_rope, ffn_d)) in specs.iter().enumerate() {
+        let mut model = MiniLM::new(256, 256, dim, ffn_d, n_heads, n_layers, use_gga, use_rope, 2026);
+        let params_m = model.param_count() as f64 / 1e6;
+        let mut rng = Rng::new(424242);
+        let t0 = Instant::now();
+        let mut mid_bpb = 0.0f64;
+        for step in 1..=steps {
+            let mut toks = Vec::with_capacity(batch * seq_len);
+            let mut tgts = Vec::with_capacity(batch * seq_len);
+            for _ in 0..batch {
+                let pos = rng.next_u64() % max_start;
+                let (x, y) = train_shard.read_window(pos, seq_len).expect("read train window");
+                toks.extend_from_slice(&x);
+                tgts.extend_from_slice(&y);
+            }
+            let lr = if step <= 50 {
+                lr_max * (step as f32 / 50.0)
+            } else {
+                let p = (step - 50) as f32 / (steps.saturating_sub(50).max(1)) as f32;
+                lr_max * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let _ = model.train_step(&toks, &tgts, None, batch, seq_len, lr, 0.01, step);
+            if step == steps / 2 {
+                let (_, bpb) = eval_lm_bpb(&model, &val_wins, seq_len);
+                mid_bpb = bpb;
+            }
+        }
+        backend::sync();
+        let secs = t0.elapsed().as_secs_f64();
+        let tok_s = (steps * batch * seq_len) as f64 / secs;
+        let (val_loss, val_bpb) = eval_lm_bpb(&model, &val_wins, seq_len);
+        if s_idx == 0 { base_bpb = val_bpb; }
+        println!(
+            "{} | {:5.2}M | {:6.1}s ({:7.0} B/s) | BPB@50%={:.4} | ValLoss={:.4} | ValBPB={:.4} ({:+.4})",
+            label, params_m, secs, tok_s, mid_bpb, val_loss, val_bpb, val_bpb - base_bpb
+        );
+    }
 }
