@@ -999,11 +999,11 @@ fn run_synth_suite() {
 // PART 2: Unified Iso-Param Equal Wall-Clock Natural Language BPB Arena
 // =============================================================================
 
-fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Option<usize>, dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize, tpr_mes_focus: bool) {
+fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Option<usize>, dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize, tpr_mes_focus: bool, curve_every: f64) {
     let mut train_shard = TokenShard::open_u8(train_path).expect("Failed to open train.bin");
     let mut val_shard = TokenShard::open_u8(val_path).expect("Failed to open val.bin");
 
-    let n_val_batches = 8;
+    let n_val_batches = (32768 / (batch * seq_len)).clamp(2, 8);
     let mut val_batches = Vec::with_capacity(n_val_batches);
     let mut vrng = Rng::new(77777);
     for _ in 0..n_val_batches {
@@ -1084,22 +1084,34 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
     let mut base_bpb = 0.0f32;
     let lr_max = 3e-3f32;
 
+    let eval_val = |model: &mut ArenaLM| -> f32 {
+        let mut val_loss = 0.0f32;
+        for (in_t, tg_t) in &val_batches {
+            let (logits, _, _, _, _) = model.forward_logits(in_t, batch, seq_len);
+            let (l, _) = backend::cross_entropy(&logits, tg_t, batch * seq_len, 256);
+            val_loss += l;
+        }
+        (val_loss / val_batches.len() as f32) / std::f32::consts::LN_2
+    };
+
     for (idx, (label, layer_cfg)) in configs.iter().enumerate() {
         let mut model = ArenaLM::new(256, 256, dim, n_heads, layer_cfg, 42);
         let n_params = model.param_count();
         let mut trng = Rng::new(12345);
 
-        let t0 = Instant::now();
+        let mut train_secs = 0.0f64;
+        let mut next_curve = curve_every;
         let mut step = 0usize;
         let mut depth_acc = 0.0f32;
         let mut depth_cnt = 0usize;
 
-        while if let Some(max_st) = fixed_steps { step < max_st } else { t0.elapsed().as_secs_f64() < seconds } {
+        while if let Some(max_st) = fixed_steps { step < max_st } else { train_secs < seconds } {
+            let st_t0 = Instant::now();
             step += 1;
             let frac = if let Some(max_st) = fixed_steps {
                 (step as f32 / max_st as f32).min(1.0)
             } else {
-                (t0.elapsed().as_secs_f64() / seconds).min(1.0) as f32
+                (train_secs / seconds).min(1.0) as f32
             };
             let lr = if frac < 0.05 {
                 lr_max * (frac / 0.05).max(0.05)
@@ -1125,19 +1137,21 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             let (_loss, dlogits) = backend::cross_entropy(&logits, &tg_t, batch * seq_len, 256);
             model.backward(&in_t, batch, seq_len, &dlogits, &x_pre, &x_f, &tapes);
             model.step(lr, 0.01, step);
-        }
-        backend::sync();
-        let elapsed = t0.elapsed().as_secs_f64();
-        let bps = (step * batch * seq_len) as f64 / elapsed;
+            backend::sync();
+            train_secs += st_t0.elapsed().as_secs_f64();
 
-        let mut val_loss = 0.0f32;
-        for (in_t, tg_t) in &val_batches {
-            let (logits, _, _, _, _) = model.forward_logits(in_t, batch, seq_len);
-            let (l, _) = backend::cross_entropy(&logits, tg_t, batch * seq_len, 256);
-            val_loss += l;
+            if curve_every > 0.0 && train_secs >= next_curve && train_secs < seconds {
+                let vb = eval_val(&mut model);
+                println!("CURVE | {:<24} | t={:6.2} | step={:5} | bpb={:.4}", label, train_secs, step, vb);
+                while next_curve <= train_secs { next_curve += curve_every; }
+            }
         }
-        val_loss /= val_batches.len() as f32;
-        let val_bpb = val_loss / std::f32::consts::LN_2;
+        let elapsed = train_secs.max(1e-6);
+        let bps = (step * batch * seq_len) as f64 / elapsed;
+        let val_bpb = eval_val(&mut model);
+        if curve_every > 0.0 {
+            println!("CURVE | {:<24} | t={:6.2} | step={:5} | bpb={:.4}", label, elapsed, step, val_bpb);
+        }
         if idx == 0 { base_bpb = val_bpb; }
         let delta = val_bpb - base_bpb;
         let note = if label.contains("ASQE") {
@@ -1245,6 +1259,7 @@ pub fn run_arch_arena_cli(args: &[String]) {
     let mut seq_len: usize = 512;
     let mut batch_opt: Option<usize> = None;
     let mut iters: usize = 20;
+    let mut curve_every: f64 = 0.0;
     let mut train_path = "/home/nixos/.hyph/data/train.bin".to_string();
     let mut val_path = "/home/nixos/.hyph/data/val.bin".to_string();
     let mut i = 1;
@@ -1255,6 +1270,7 @@ pub fn run_arch_arena_cli(args: &[String]) {
             "--seq-len" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
             "--batch" if i + 1 < args.len() => { batch_opt = Some(args[i + 1].parse().unwrap()); i += 2; }
             "--iters" if i + 1 < args.len() => { iters = args[i + 1].parse().unwrap(); i += 2; }
+            "--curve-every" if i + 1 < args.len() => { curve_every = args[i + 1].parse().unwrap(); i += 2; }
             "--train" if i + 1 < args.len() => { train_path = args[i + 1].clone(); i += 2; }
             "--val" if i + 1 < args.len() => { val_path = args[i + 1].clone(); i += 2; }
             _ => { i += 1; }
@@ -1265,10 +1281,10 @@ pub fn run_arch_arena_cli(args: &[String]) {
         run_synth_suite();
     }
     if mode == "lm" || mode == "all" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, false);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, false, curve_every);
     }
     if mode == "tpr-mes" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, true);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, true, curve_every);
     }
     if mode == "speed" {
         run_speed_bench(256, 4, 6, seq_len, batch, iters);
