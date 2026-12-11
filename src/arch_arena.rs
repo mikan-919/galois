@@ -1150,10 +1150,101 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
     }
 }
 
+fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, batch: usize, iters: usize) {
+    let make_full = |k: LayerKind, rope: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, rope, fd)).collect()
+    };
+    let make_hyb50 = |k: LayerKind, rope_k: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd_b = iso_ffn_d(LayerKind::Baseline, dim, n_heads, 4);
+        let fd_k = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|l| if l % 2 == 1 { (k, rope_k, fd_k) } else { (LayerKind::Baseline, true, fd_b) }).collect()
+    };
+    let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
+    let fd_tpr = iso_ffn_d(LayerKind::TriDeltaTpr, dim, n_heads, 4);
+    let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
+    let fd_gga = iso_ffn_d(LayerKind::Gga, dim, n_heads, 4);
+    let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .collect();
+    let make_tpr_mes_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .collect();
+    let make_tpr_gga_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
+        .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (LayerKind::TriDeltaTpr, false, fd_tpr) })
+        .collect();
+
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = vec![
+        ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
+        ("Hybrid GGA-50% (SO8)",    make_hyb50(LayerKind::Gga, false)),
+        ("MES-KV (Full, O1)",       make_full(mes, true)),
+        ("Tri-Delta TPR (Full WY)", make_full(LayerKind::TriDeltaTpr, false)),
+        ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
+        ("TPR + MES-KV (3:3, O1)",  make_tpr_mes_33),
+        ("TPR + GGA (3:3)",         make_tpr_gga_33),
+    ];
+
+    let rows = batch * seq_len;
+    let mut rng = Rng::new(2048);
+    let in_t: Vec<usize> = (0..rows).map(|_| (rng.next_u64() % 256) as usize).collect();
+    let tg_t: Vec<usize> = (0..rows).map(|_| (rng.next_u64() % 256) as usize).collect();
+
+    println!("\n==========================================================================================================");
+    println!("  SPEED BENCHMARK (no training, d={}, H={}, L={}, T={}, B={}, {} tok/step, {} iters)",
+        dim, n_heads, n_layers, seq_len, batch, rows, iters);
+    println!("==========================================================================================================");
+    println!("{:<24} | {:>10} | {:>8} | {:>10} | {:>8} | {:>7}",
+        "Architecture", "Fwd B/s", "Fwd ms", "F+B B/s", "F+B ms", "vs FA2");
+    println!("{}", "-".repeat(82));
+
+    let mut base_fb_bps = 0.0f64;
+    for (idx, (label, layer_cfg)) in configs.iter().enumerate() {
+        let mut model = ArenaLM::new(256, 256, dim, n_heads, layer_cfg, 42);
+        // Warmup
+        for _ in 0..3 {
+            let (logits, x_pre, x_f, tapes, _) = model.forward_logits(&in_t, batch, seq_len);
+            let (_, dlogits) = backend::cross_entropy(&logits, &tg_t, rows, 256);
+            model.backward(&in_t, batch, seq_len, &dlogits, &x_pre, &x_f, &tapes);
+            model.zero_grad();
+        }
+        backend::sync();
+
+        // Forward-only timing
+        let t_f0 = Instant::now();
+        for _ in 0..iters {
+            let _ = model.forward_logits(&in_t, batch, seq_len);
+        }
+        backend::sync();
+        let f_el = t_f0.elapsed().as_secs_f64();
+        let fwd_bps = (iters * rows) as f64 / f_el;
+        let fwd_ms = f_el * 1000.0 / iters as f64;
+
+        // Forward + Backward timing
+        let t_fb0 = Instant::now();
+        for _ in 0..iters {
+            model.zero_grad();
+            let (logits, x_pre, x_f, tapes, _) = model.forward_logits(&in_t, batch, seq_len);
+            let (_, dlogits) = backend::cross_entropy(&logits, &tg_t, rows, 256);
+            model.backward(&in_t, batch, seq_len, &dlogits, &x_pre, &x_f, &tapes);
+        }
+        backend::sync();
+        let fb_el = t_fb0.elapsed().as_secs_f64();
+        let fb_bps = (iters * rows) as f64 / fb_el;
+        let fb_ms = fb_el * 1000.0 / iters as f64;
+
+        if idx == 0 { base_fb_bps = fb_bps; }
+        println!("{:<24} | {:>10.0} | {:>7.2}ms | {:>10.0} | {:>7.2}ms | {:>6.2}x",
+            label, fwd_bps, fwd_ms, fb_bps, fb_ms, fb_bps / base_fb_bps);
+    }
+}
+
 pub fn run_arch_arena_cli(args: &[String]) {
     let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
     let mut seconds = 30.0f64;
     let mut fixed_steps: Option<usize> = None;
+    let mut seq_len: usize = 512;
+    let mut batch_opt: Option<usize> = None;
+    let mut iters: usize = 20;
     let mut train_path = "/home/nixos/.hyph/data/train.bin".to_string();
     let mut val_path = "/home/nixos/.hyph/data/val.bin".to_string();
     let mut i = 1;
@@ -1161,18 +1252,25 @@ pub fn run_arch_arena_cli(args: &[String]) {
         match args[i].as_str() {
             "--seconds" if i + 1 < args.len() => { seconds = args[i + 1].parse().unwrap(); i += 2; }
             "--steps" if i + 1 < args.len() => { fixed_steps = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--seq-len" if i + 1 < args.len() => { seq_len = args[i + 1].parse().unwrap(); i += 2; }
+            "--batch" if i + 1 < args.len() => { batch_opt = Some(args[i + 1].parse().unwrap()); i += 2; }
+            "--iters" if i + 1 < args.len() => { iters = args[i + 1].parse().unwrap(); i += 2; }
             "--train" if i + 1 < args.len() => { train_path = args[i + 1].clone(); i += 2; }
             "--val" if i + 1 < args.len() => { val_path = args[i + 1].clone(); i += 2; }
             _ => { i += 1; }
         }
     }
+    let batch = batch_opt.unwrap_or_else(|| (4096 / seq_len).max(1));
     if mode == "synth" || mode == "all" {
         run_synth_suite();
     }
     if mode == "lm" || mode == "all" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, 512, 8, false);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, false);
     }
     if mode == "tpr-mes" {
-        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, 512, 8, true);
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, true);
+    }
+    if mode == "speed" {
+        run_speed_bench(256, 4, 6, seq_len, batch, iters);
     }
 }
