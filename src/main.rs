@@ -8,6 +8,7 @@ mod checkpoint;
 mod data;
 mod ffn_grid;
 mod galois_engram;
+mod galois_hnet;
 mod hnet_arena;
 mod infer;
 mod lda_bench;

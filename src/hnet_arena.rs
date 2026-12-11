@@ -12,6 +12,7 @@ use crate::backend;
 use crate::bpe::BpeTokenizer;
 use crate::byte_hnet::ByteHnetTrainer;
 use crate::ffn_grid::{AttnKind, FfnGridTrainer, FfnKind};
+use crate::galois_hnet::GaloisHNetTrainer;
 use crate::mes_paper_bench::{make_cfg, RichProgress};
 use crate::model::Rng;
 
@@ -131,6 +132,23 @@ fn eval_hnet_bpb(tr: &mut ByteHnetTrainer, wins: &[ValWindow]) -> f64 {
         // ByteHnet requires seq_len divisible by 4
         let n = ((w.raw_bytes.len() - 1) / 4) * 4;
         if n < 64 {
+            continue;
+        }
+        let x = &w.raw_bytes[..n];
+        let y = &w.raw_bytes[1..=n];
+        let loss_per_byte = tr.eval_loss(x, y) as f64;
+        total_nats += loss_per_byte * (n as f64);
+        total_bytes += n + 1;
+    }
+    total_nats / (total_bytes as f64 * LN2)
+}
+
+fn eval_galois_hnet_bpb(tr: &mut GaloisHNetTrainer, wins: &[ValWindow]) -> f64 {
+    let mut total_nats = 0.0f64;
+    let mut total_bytes = 0usize;
+    for w in wins {
+        let n = ((w.raw_bytes.len() - 1) / 256) * 256;
+        if n < 256 {
             continue;
         }
         let x = &w.raw_bytes[..n];
@@ -403,6 +421,61 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 println!("  [ByteHnet-v0 (DSCA)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
                 rows.push(ArenaRow { name: "ByteHnet-v0 (DSCA)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+            }
+            "hnet_v1" | "galois_hnet" => {
+                // Match GaloisHNet-v1 total params strictly to bpe_target_params (~42M)
+                // Sparse tables + Slim Local ~ 9.2M; each trunk layer ~ 3.15M
+                let v1_layers = ((bpe_target_params.saturating_sub(9_200_000)) / (12 * dim * dim)).max(4);
+                let mut cfg = make_cfg(256, dim, n_heads, v1_layers, 64);
+                cfg.adaptive_head = 0;
+                let mut tr = GaloisHNetTrainer::new(cfg, 42);
+                let params = tr.num_params();
+                let mut rng = Rng::new(2026);
+                let mut pb = RichProgress::new("GaloisHNet-v1 (LIF+MES)", seconds as usize);
+                let t0 = Instant::now();
+                let mut steps = 0usize;
+                let mut mid_done = false;
+                let mut bpb_mid = 0.0;
+                let mut bytes_seen = 0usize;
+                let max_start = raw_train_u8.len().saturating_sub(byte_seq + 2);
+                let mut x_batch = vec![0usize; batch * byte_seq];
+                let mut y_batch = vec![0usize; batch * byte_seq];
+
+                while t0.elapsed().as_secs_f64() < seconds {
+                    let el = t0.elapsed().as_secs_f64();
+                    if !mid_done && el >= seconds * 0.5 {
+                        mid_done = true;
+                        bpb_mid = eval_galois_hnet_bpb(&mut tr, &val_wins);
+                        pb.status(&format!("mid@{:.0}s BPB={:.4} tau={:.2} len={:.2}B", el, bpb_mid, tr.tau_pi, tr.last_mean_chunk_len));
+                    }
+                    for bi in 0..batch {
+                        let off = (rng.next_u64() as usize) % max_start;
+                        let dst = bi * byte_seq;
+                        for j in 0..byte_seq {
+                            x_batch[dst + j] = raw_train_u8[off + j] as usize;
+                            y_batch[dst + j] = raw_train_u8[off + j + 1] as usize;
+                        }
+                    }
+                    tr.zero_grad();
+                    let loss = tr.forward_backward_batched_accum(&x_batch, &y_batch, batch, byte_seq, 1.0);
+                    let cur_lr = cosine_lr_time(el / seconds, lr);
+                    tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
+                    steps += 1;
+                    bytes_seen += batch * byte_seq;
+                    if steps % 5 == 0 {
+                        let b_s = (bytes_seen as f64) / t0.elapsed().as_secs_f64().max(1e-6);
+                        pb.update(el as usize, Some(loss), b_s);
+                    }
+                }
+                backend::sync();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let kb_s = (bytes_seen as f64) / (1024.0 * elapsed);
+                let bpb_final = eval_galois_hnet_bpb(&mut tr, &val_wins);
+                let vram_mb = backend::vram_used_mb();
+                pb.finish();
+                println!("  [GaloisHNet-v1 (LIF+MES)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
+                         params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, vram_mb);
+                rows.push(ArenaRow { name: "GaloisHNet-v1 (LIF+MES)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             other => eprintln!("Unknown model in --models: {}", other),
         }
