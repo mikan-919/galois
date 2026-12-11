@@ -450,8 +450,8 @@ impl GaloisHNetTrainer {
     pub fn new(cfg: ModelConfig, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let d_trunk = cfg.dim;
-        // Fast Asymmetric Hybrid Local: 1L O(T) Conv-Enc (Canon-4 + FFN + Engram) + 1L SWA(64)+Canon-4 Dec
-        let d_local = (d_trunk / 2).max(128);
+        // Full-width Local (d_local = d_trunk = 512): removes the 2x rank-256 bottleneck at both Trunk boundaries
+        let d_local = d_trunk;
         let h_local = (d_local / 64).max(2);
         let use_nm = cfg.use_normuon;
 
