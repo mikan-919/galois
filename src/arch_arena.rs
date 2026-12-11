@@ -57,6 +57,7 @@ enum LayerKind {
 }
 
 const TPR_V1: LayerKind = LayerKind::TriDeltaTpr { r2_act: 0, out_gate: false, use_conv: false };
+const TPR_DEFAULT: LayerKind = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false };
 
 struct ArenaBlock {
     kind: LayerKind,
@@ -1081,7 +1082,7 @@ fn run_synth_suite() {
     }
 
     println!("\n[Task 4] 1-Layer 2D Mutable Relational State Tracking (4x4 cells, 24 overwrites, OOD W=48, L=1, d=64)");
-    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("Tri-Delta TPR (hd=16)", TPR_V1)] {
+    for &(label, kind) in &[("Baseline (RoPE+FA2)", LayerKind::Baseline), ("Tri-Delta TPR (hd=16)", TPR_DEFAULT)] {
         let mut m = ArenaLM::new(80, 4, 64, 4, &[(kind, true, 128)], 42);
         let mut rng = Rng::new(4004);
         for step in 1..=800 {
@@ -1180,54 +1181,54 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
         let mla64 = LayerKind::Mla { kv_rank: 64 };
         let mla128 = LayerKind::Mla { kv_rank: 128 };
-        let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
+        let fd_tpr = iso_ffn_d(TPR_DEFAULT, dim, n_heads, 4);
         let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
         let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
         let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
+            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
             .collect();
         let make_galois_321: Vec<(LayerKind, bool, usize)> = (0..n_layers)
             .map(|l| match l {
                 2 | 4 => (mes, true, fd_mes),
                 5 => (mla64, true, fd_mla64),
-                _ => (TPR_V1, false, fd_tpr),
+                _ => (TPR_DEFAULT, false, fd_tpr),
             })
             .collect();
         let make_galois_411: Vec<(LayerKind, bool, usize)> = (0..n_layers)
             .map(|l| match l {
                 2 => (mes, true, fd_mes),
                 5 => (mla64, true, fd_mla64),
-                _ => (TPR_V1, false, fd_tpr),
+                _ => (TPR_DEFAULT, false, fd_tpr),
             })
             .collect();
         vec![
             ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
             ("MLA Full (r=64, 8x KV)",   make_full(mla64, true)),
             ("MLA Full (r=128, 4x KV)",  make_full(mla128, true)),
-            ("Tri-Delta TPR (Full WY)",  make_full(TPR_V1, false)),
+            ("Tri-Delta TPR (Sig r2)",   make_full(TPR_DEFAULT, false)),
             ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
-            ("TPR+MES+MLA (3:2:1, r64)", make_galois_321),
-            ("TPR+MES+MLA (4:1:1, r64)", make_galois_411),
+            ("Galois (3:2:1, r64)",      make_galois_321),
+            ("Galois (4:1:1, r64)",      make_galois_411),
         ]
     } else if suite == "tpr-mes" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
-        let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
+        let fd_tpr = iso_ffn_d(TPR_DEFAULT, dim, n_heads, 4);
         let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
         let fd_gga = iso_ffn_d(LayerKind::Gga, dim, n_heads, 4);
         let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
+            .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
             .collect();
         let make_tpr_mes_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
+            .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
             .collect();
         let make_tpr_gga_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-            .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_V1, false, fd_tpr) })
+            .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_DEFAULT, false, fd_tpr) })
             .collect();
         vec![
             ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
             ("Hybrid GGA-50% (SO8)",    make_hyb50(LayerKind::Gga, false)),
             ("MES-KV (Full, O1)",       make_full(mes, true)),
-            ("Tri-Delta TPR (Full WY)", make_full(TPR_V1, false)),
+            ("Tri-Delta TPR (Sig r2)",  make_full(TPR_DEFAULT, false)),
             ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
             ("TPR + MES-KV (3:3, O1)",  make_tpr_mes_33),
             ("TPR + GGA (3:3)",         make_tpr_gga_33),
@@ -1239,8 +1240,8 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("DPB-FA (Full, 0-exp)",  make_full(LayerKind::DpbFa, true)),
             ("CREA (Hybrid-50%)",     make_hyb50(LayerKind::Crea, true)),
             ("ASQE (Hyb-50%, K=3)",   make_hyb50(LayerKind::Asqe { k_max: 3, tau: 0.08 }, true)),
-            ("Tri-Delta TPR (Full)",  make_full(TPR_V1, false)),
-            ("Tri-Delta TPR (Hyb50)", make_hyb50(TPR_V1, false)),
+            ("Tri-Delta TPR (Full)",  make_full(TPR_DEFAULT, false)),
+            ("Tri-Delta TPR (Hyb50)", make_hyb50(TPR_DEFAULT, false)),
             ("WS-DPS (Full, D=32)",   make_full(LayerKind::WsDps, false)),
             ("WS-DPS (Hyb-50%)",      make_hyb50(LayerKind::WsDps, false)),
         ]
@@ -1359,31 +1360,31 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
     let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
     let mla64 = LayerKind::Mla { kv_rank: 64 };
     let mla128 = LayerKind::Mla { kv_rank: 128 };
-    let fd_tpr = iso_ffn_d(TPR_V1, dim, n_heads, 4);
+    let fd_tpr = iso_ffn_d(TPR_DEFAULT, dim, n_heads, 4);
     let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
     let fd_gga = iso_ffn_d(LayerKind::Gga, dim, n_heads, 4);
     let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
     let make_tpr_mes_42: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
+        .map(|l| if l == 2 || l == 5 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
         .collect();
     let make_tpr_mes_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_V1, false, fd_tpr) })
+        .map(|l| if l % 2 == 1 { (mes, true, fd_mes) } else { (TPR_DEFAULT, false, fd_tpr) })
         .collect();
     let make_tpr_gga_33: Vec<(LayerKind, bool, usize)> = (0..n_layers)
-        .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_V1, false, fd_tpr) })
+        .map(|l| if l % 2 == 1 { (LayerKind::Gga, false, fd_gga) } else { (TPR_DEFAULT, false, fd_tpr) })
         .collect();
     let make_galois_321: Vec<(LayerKind, bool, usize)> = (0..n_layers)
         .map(|l| match l {
             2 | 4 => (mes, true, fd_mes),
             5 => (mla64, true, fd_mla64),
-            _ => (TPR_V1, false, fd_tpr),
+            _ => (TPR_DEFAULT, false, fd_tpr),
         })
         .collect();
     let make_galois_411: Vec<(LayerKind, bool, usize)> = (0..n_layers)
         .map(|l| match l {
             2 => (mes, true, fd_mes),
             5 => (mla64, true, fd_mla64),
-            _ => (TPR_V1, false, fd_tpr),
+            _ => (TPR_DEFAULT, false, fd_tpr),
         })
         .collect();
 
@@ -1392,17 +1393,17 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
             ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
             ("MLA Full (r=64, 8x KV)",   make_full(mla64, true)),
             ("MLA Full (r=128, 4x KV)",  make_full(mla128, true)),
-            ("Tri-Delta TPR (Full WY)",  make_full(TPR_V1, false)),
+            ("Tri-Delta TPR (Sig r2)",   make_full(TPR_DEFAULT, false)),
             ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
-            ("TPR+MES+MLA (3:2:1, r64)", make_galois_321),
-            ("TPR+MES+MLA (4:1:1, r64)", make_galois_411),
+            ("Galois (3:2:1, r64)",      make_galois_321),
+            ("Galois (4:1:1, r64)",      make_galois_411),
         ]
     } else {
         vec![
             ("Baseline (RoPE + FA2)",   make_full(LayerKind::Baseline, true)),
             ("Hybrid GGA-50% (SO8)",    make_hyb50(LayerKind::Gga, false)),
             ("MES-KV (Full, O1)",       make_full(mes, true)),
-            ("Tri-Delta TPR (Full WY)", make_full(TPR_V1, false)),
+            ("Tri-Delta TPR (Sig r2)",  make_full(TPR_DEFAULT, false)),
             ("TPR + MES-KV (4:2, O1)",  make_tpr_mes_42),
             ("TPR + MES-KV (3:3, O1)",  make_tpr_mes_33),
             ("TPR + GGA (3:3)",         make_tpr_gga_33),
