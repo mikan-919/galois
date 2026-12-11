@@ -422,8 +422,8 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
                 rows.push(ArenaRow { name: "ByteHnet-v0 (DSCA)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
-            "hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "hnet_v7" | "galois_hnet" => {
-                // GaloisHNet-v7: 1L Conv-Enc + 2L Conv-Dec (7B RF, zero T=1024 attn) + 96% Slot Fill + 7L x 3d Trunk (~37.7M)
+            "hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "hnet_v7" | "hnet_v8" | "galois_hnet" => {
+                // GaloisHNet-v8: 1L Conv-Enc + 1L Conv-Dec + 7L x 3d-FFN Trunk + BPE-matched m_max=448 (~2.52 B/chunk)
                 let v7_layers = ((bpe_target_params.saturating_sub(19_680_000)) / (12 * dim * dim)).max(4);
                 // swa_window = 0 -> Full Causal FA2 + Shared Key-Shift + V-Res on compressed chunk trunk
                 let mut cfg = make_cfg(256, dim, n_heads, v7_layers, 0);
@@ -431,7 +431,7 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let mut tr = GaloisHNetTrainer::new(cfg, 42);
                 let params = tr.num_params();
                 let mut rng = Rng::new(2026);
-                let mut pb = RichProgress::new("GaloisHNet-v7 (Fused+BNM)", seconds as usize);
+                let mut pb = RichProgress::new("GaloisHNet-v8 (448+Fused)", seconds as usize);
                 let t0 = Instant::now();
                 let mut steps = 0usize;
                 let mut mid_done = false;

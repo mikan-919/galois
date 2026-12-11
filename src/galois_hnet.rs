@@ -24,9 +24,9 @@ const MAX_CHUNK_BYTES: usize = 12;
 const AUX_LOSS_WEIGHT: f32 = 0.10;
 const LIF_KAPPA: f32 = 1.5;
 
-/// Compute FA2-aligned (multiple of 64) chunk slot capacity targeting ~3.0 B/chunk (BPE-matched resolution).
+/// Compute FA2-aligned (multiple of 64) chunk slot capacity targeting ~2.48 B/chunk (BPE-exact 448 slots at seq=1024).
 fn compute_m_max(seq_len: usize) -> usize {
-    (((seq_len * 3 + 7) / 8 + 63) / 64 * 64).max(64)
+    (((seq_len * 7 + 15) / 16 + 63) / 64 * 64).max(64)
 }
 
 fn clone_buf(src: &Buf) -> Buf {
@@ -960,8 +960,8 @@ impl GaloisHNetTrainer {
         let (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, uncapped_rate) =
             self.run_surprisal_lif_router(tokens, &surp_cpu, batch, seq_len, m_max);
 
-        // Uncapped PI Controller: target 88% of m_max (~3.03 B/chunk at seq=1024, m_max=384) so val windows never overflow m_max
-        let target_rate = 0.88f32 * (m_max as f32) / (seq_len.max(1) as f32);
+        // Uncapped PI Controller: target 92% of m_max (~2.48 B/chunk at seq=1024, m_max=448) matching BPE's 2.43 B/tok
+        let target_rate = 0.92f32 * (m_max as f32) / (seq_len.max(1) as f32);
         let err = uncapped_rate - target_rate;
         self.tau_pi = (self.tau_pi * (1.0 + 0.15 * err) + 0.8 * err).clamp(1.0, 48.0);
         self.last_mean_chunk_len = 1.0 / uncapped_rate.max(1e-3);
