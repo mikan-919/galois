@@ -271,8 +271,8 @@ impl MesTrunkBlock {
             gate_w: rng.normal_buf(gate_rows * dim, 0.02),
             out_proj_w: rng.normal_buf(dim * dim, s * 0.5),
             norm2: Buf::from_slice(&vec![1.0; dim]),
-            w1: rng.normal_buf(4 * dim * dim, s),
-            w2: rng.normal_buf(dim * 4 * dim, s * 0.5),
+            w1: rng.normal_buf(3 * dim * dim, s),
+            w2: rng.normal_buf(dim * 3 * dim, s * 0.5),
         }
     }
     fn num_params(&self) -> usize {
@@ -324,8 +324,8 @@ impl MesTrunkOpt {
             gate_w: Opt2D::new(gate_rows, d, false),
             out_proj_w: Opt2D::new(d, d, use_nm),
             norm2: Opt1D::new(d),
-            w1: Opt2D::new(4 * d, d, use_nm),
-            w2: Opt2D::new(d, 4 * d, use_nm),
+            w1: Opt2D::new(3 * d, d, use_nm),
+            w2: Opt2D::new(d, 3 * d, use_nm),
         }
     }
     fn step(&mut self, b: &mut MesTrunkBlock, g: &MesTrunkGrads, lr: f32, wd: f32, s: usize, eff: f32) {
@@ -384,6 +384,10 @@ pub struct GaloisHNetTrainer {
     w_span_proj: Buf,       // [d_trunk, 2 * span_hd]
     span_gate: Buf,         // [d_trunk]
 
+    // Zero-Drop Strictly Causal Chunk Mean-Pool
+    pool_norm: Buf,         // [d_local]
+    pool_scale: Buf,        // [d_local]
+
     w_up: Buf,              // [d_trunk, d_local]
     trunk_blocks: Vec<MesTrunkBlock>,
     w_down: Buf,            // [d_local, d_trunk]
@@ -405,6 +409,8 @@ pub struct GaloisHNetTrainer {
     g_span_tables: Vec<Buf>,
     g_w_span_proj: Buf,
     g_span_gate: Buf,
+    g_pool_norm: Buf,
+    g_pool_scale: Buf,
     g_w_up: Buf,
     g_trunk: Vec<MesTrunkGrads>,
     g_w_down: Buf,
@@ -426,6 +432,8 @@ pub struct GaloisHNetTrainer {
     o_span: Vec<Opt1D>,
     o_w_span_proj: Opt2D,
     o_span_gate: Opt1D,
+    o_pool_norm: Opt1D,
+    o_pool_scale: Opt1D,
     o_w_up: Opt2D,
     o_trunk: Vec<MesTrunkOpt>,
     o_w_down: Opt2D,
@@ -468,6 +476,9 @@ impl GaloisHNetTrainer {
         let w_span_proj = rng.normal_buf(d_trunk * span_in, (1.0 / span_in as f32).sqrt() * 0.5);
         let span_gate = Buf::from_slice(&vec![0.25; d_trunk]);
 
+        let pool_norm = Buf::from_slice(&vec![1.0; d_local]);
+        let pool_scale = Buf::from_slice(&vec![0.50; d_local]);
+
         let w_up = rng.normal_buf(d_trunk * d_local, (1.0 / d_local as f32).sqrt());
         let w_down = rng.normal_buf(d_local * d_trunk, (1.0 / d_trunk as f32).sqrt() * 0.5);
         let coarse_scale = Buf::from_slice(&vec![0.5; d_local]);
@@ -495,6 +506,8 @@ impl GaloisHNetTrainer {
         let g_span_tables: Vec<Buf> = span_tables.iter().map(|t| Buf::zeros(t.len())).collect();
         let g_w_span_proj = Buf::zeros(w_span_proj.len());
         let g_span_gate = Buf::zeros(span_gate.len());
+        let g_pool_norm = Buf::zeros(pool_norm.len());
+        let g_pool_scale = Buf::zeros(pool_scale.len());
         let g_w_up = Buf::zeros(w_up.len());
         let g_trunk: Vec<MesTrunkGrads> = trunk_blocks.iter().map(MesTrunkGrads::new).collect();
         let g_w_down = Buf::zeros(w_down.len());
@@ -514,6 +527,8 @@ impl GaloisHNetTrainer {
         let o_span: Vec<Opt1D> = span_tables.iter().map(|t| Opt1D::new(t.len())).collect();
         let o_w_span_proj = Opt2D::new(d_trunk, span_in, use_nm);
         let o_span_gate = Opt1D::new(d_trunk);
+        let o_pool_norm = Opt1D::new(d_local);
+        let o_pool_scale = Opt1D::new(d_local);
         let o_w_up = Opt2D::new(d_trunk, d_local, use_nm);
         let o_trunk: Vec<MesTrunkOpt> = trunk_blocks.iter().map(|b| MesTrunkOpt::new(b, use_nm)).collect();
         let o_w_down = Opt2D::new(d_local, d_trunk, use_nm);
@@ -530,21 +545,22 @@ impl GaloisHNetTrainer {
             tau_pi: 11.0, // calibrated for ~3.0B x ~3.7 nats/byte
             last_mean_chunk_len: 3.1,
             tok_emb, engram_tables, enc_blocks, aux_norm, w_aux,
-            span_tables, w_span_proj, span_gate, w_up, trunk_blocks, w_down, coarse_scale, chunk_pos_emb,
+            span_tables, w_span_proj, span_gate, pool_norm, pool_scale, w_up, trunk_blocks, w_down, coarse_scale, chunk_pos_emb,
             dec_blocks, out_engram_proj, out_engram_gate, norm_f, lm_head,
             g_emb, g_engram_tables, g_enc, g_aux_norm, g_w_aux,
-            g_span_tables, g_w_span_proj, g_span_gate, g_w_up, g_trunk, g_w_down, g_coarse_scale, g_chunk_pos_emb,
+            g_span_tables, g_w_span_proj, g_span_gate, g_pool_norm, g_pool_scale, g_w_up, g_trunk, g_w_down, g_coarse_scale, g_chunk_pos_emb,
             g_dec, g_out_engram_proj, g_out_engram_gate, g_norm_f, g_lm_head,
             step: 0,
             o_emb, o_engram, o_enc, o_aux_norm, o_w_aux,
-            o_span, o_w_span_proj, o_span_gate, o_w_up, o_trunk, o_w_down, o_coarse_scale, o_chunk_pos_emb,
+            o_span, o_w_span_proj, o_span_gate, o_pool_norm, o_pool_scale, o_w_up, o_trunk, o_w_down, o_coarse_scale, o_chunk_pos_emb,
             o_dec, o_out_engram_proj, o_out_engram_gate, o_norm_f, o_lm_head,
         }
     }
 
     pub fn num_params(&self) -> usize {
         let mut n = self.tok_emb.len() + self.aux_norm.len() + self.w_aux.len()
-            + self.w_span_proj.len() + self.span_gate.len() + self.w_up.len() + self.w_down.len()
+            + self.w_span_proj.len() + self.span_gate.len() + self.pool_norm.len() + self.pool_scale.len()
+            + self.w_up.len() + self.w_down.len()
             + self.coarse_scale.len() + self.chunk_pos_emb.len()
             + self.out_engram_proj.len() + self.out_engram_gate.len() + self.norm_f.len() + self.lm_head.len();
         for t in &self.engram_tables { n += t.len(); }
@@ -564,6 +580,8 @@ impl GaloisHNetTrainer {
         for g in &mut self.g_span_tables { g.zero_fill(); }
         self.g_w_span_proj.zero_fill();
         self.g_span_gate.zero_fill();
+        self.g_pool_norm.zero_fill();
+        self.g_pool_scale.zero_fill();
         self.g_w_up.zero_fill();
         for g in &mut self.g_trunk { g.zero_fill(); }
         self.g_w_down.zero_fill();
@@ -715,9 +733,9 @@ impl GaloisHNetTrainer {
         let x1 = backend::axpy(x, &attn_out, 1.0);
 
         let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
-        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 4 * d);
+        let ffn_u = backend::linear(&h2, &b.w1, rows, d, 3 * d);
         let ffn_a = backend::relu2(&ffn_u);
-        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 4 * d, d);
+        let ffn_out = backend::linear(&ffn_a, &b.w2, rows, 3 * d, d);
         let x_out = backend::axpy(&x1, &ffn_out, 1.0);
 
         let tape = MesTrunkTape {
@@ -739,9 +757,9 @@ impl GaloisHNetTrainer {
         let hd = b.head_dim;
 
         // FFN backward
-        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 4 * d, d);
+        let da = backend::linear_backward(dout, &t.ffn_a, &b.w2, &mut g.w2, rows, 3 * d, d);
         let du = backend::relu2_backward(&t.ffn_u, &da);
-        let dh2 = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 4 * d);
+        let dh2 = backend::linear_backward(&du, &t.h2, &b.w1, &mut g.w1, rows, d, 3 * d);
         let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
 
@@ -811,6 +829,7 @@ impl GaloisHNetTrainer {
     }
 
     /// 1-Sync Online Surprisal-LIF Router using GPU-computed surprisals + uncapped rate PI control.
+    /// Also builds `pool_dst` mapping every byte of completed chunk m-1 (strictly < t_m) into slot m.
     fn run_surprisal_lif_router(
         &self,
         tokens: &[usize],
@@ -818,13 +837,14 @@ impl GaloisHNetTrainer {
         batch: usize,
         seq_len: usize,
         m_max: usize,
-    ) -> (Vec<i32>, Vec<f32>, Vec<i32>, Vec<usize>, Vec<i32>, Vec<i32>, Vec<i32>, f32) {
+    ) -> (Vec<i32>, Vec<f32>, Vec<i32>, Vec<usize>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, f32) {
         let total_slots = batch * m_max;
         let rows = batch * seq_len;
         let mut sel_idx = vec![0i32; total_slots];
         let mut p_sel = vec![0.0f32; total_slots];
         let mut chunk_of_tok = vec![0i32; rows];
         let mut chunk_pos = vec![0usize; rows];
+        let mut pool_dst = vec![total_slots as i32; rows]; // default sink row at index total_slots
         let mut seq_offs = Vec::with_capacity(batch + 1);
         let mut span_h0 = vec![0i32; total_slots];
         let mut span_h1 = vec![0i32; total_slots];
@@ -855,6 +875,11 @@ impl GaloisHNetTrainer {
                         let slot = slot_base + m;
                         sel_idx[slot] = row as i32;
                         p_sel[slot] = if m == 0 { 1.0 } else { p_t.clamp(0.05, 0.995) };
+                        if m > 0 {
+                            for r_prev in (row_base + chunk_start)..row {
+                                pool_dst[r_prev] = slot as i32;
+                            }
+                        }
                         let (sh0, sh1) = hash_span_2head(&tokens[row_base + chunk_start..=row], self.span_n_slots);
                         span_h0[slot] = sh0;
                         span_h1[slot] = sh1;
@@ -881,7 +906,7 @@ impl GaloisHNetTrainer {
         }
         seq_offs.push(total_slots as i32);
         let uncapped_rate = (uncapped_fires as f32) / (rows.max(1) as f32);
-        (sel_idx, p_sel, chunk_of_tok, chunk_pos, seq_offs, span_h0, span_h1, uncapped_rate)
+        (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, uncapped_rate)
     }
 
     pub fn forward_backward_batched_accum(
@@ -911,7 +936,7 @@ impl GaloisHNetTrainer {
         let aux_logits = backend::linear(&h_aux, &self.w_aux, rows, dl, 256);
         let surp_cpu = backend::byte_surprisal_causal(&aux_logits, tokens, batch, seq_len);
 
-        let (sel_idx, p_sel, chunk_of_tok, chunk_pos, seq_offs, span_h0, span_h1, uncapped_rate) =
+        let (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, uncapped_rate) =
             self.run_surprisal_lif_router(tokens, &surp_cpu, batch, seq_len, m_max);
 
         // Uncapped PI Controller: target 88% of m_max (~3.03 B/chunk at seq=1024, m_max=384)
@@ -920,8 +945,12 @@ impl GaloisHNetTrainer {
         self.tau_pi = (self.tau_pi * (1.0 + 0.15 * err) + 0.8 * err).clamp(1.0, 48.0);
         self.last_mean_chunk_len = 1.0 / uncapped_rate.max(1e-3);
 
-        // 3. Context-Gated Two-Tier Chunk-Span Engram + Up-Proj -> Full-Causal + Key-Shift + V-Res Trunk
-        let c_byte = backend::gather_rows(&x_enc, &sel_idx, dl);
+        // 3. Zero-Drop Strictly Causal Chunk Mean-Pool + Two-Tier Chunk-Span Engram -> Full-Causal + KS + V-Res Trunk
+        let c_bnd = backend::gather_rows(&x_enc, &sel_idx, dl);
+        let mut c_pool_sum = Buf::zeros((total_slots + 1) * dl);
+        backend::scatter_add_rows(&x_enc, &pool_dst, &mut c_pool_sum, dl);
+        let c_pool_norm = backend::rmsnorm(&c_pool_sum, &self.pool_norm, total_slots, dl, 1e-6);
+        let c_byte = backend::vec_scale_add_fwd(&c_bnd, &c_pool_norm, &self.pool_scale, total_slots, dl);
         let c_up = backend::linear(&c_byte, &self.w_up, total_slots, dl, dt);
         let s0 = backend::gather_rows(&self.span_tables[0], &span_h0, self.span_hd);
         let s1 = backend::gather_rows(&self.span_tables[1], &span_h1, self.span_hd);
@@ -1007,10 +1036,15 @@ impl GaloisHNetTrainer {
         backend::scatter_add_rows(&ds0, &span_h0, &mut self.g_span_tables[0], self.span_hd);
         backend::scatter_add_rows(&ds1, &span_h1, &mut self.g_span_tables[1], self.span_hd);
 
-        // Up-Proj backward -> scatter into x_enc grad
+        // Up-Proj + Zero-Drop Causal Chunk Mean-Pool backward -> scatter + gather into x_enc grad
         let dc_up_tot = backend::axpy(&dc, &dc_up_ctx, 1.0);
         let dc_byte = backend::linear_backward(&dc_up_tot, &c_byte, &self.w_up, &mut self.g_w_up, total_slots, dl, dt);
-        let mut dx_enc = dx;
+        let dc_pool_norm = backend::vec_scale_bwd(&c_pool_norm, &self.pool_scale, &dc_byte, &mut self.g_pool_scale, total_slots, dl);
+        let dc_pool_sum = backend::rmsnorm_backward(&c_pool_sum, &self.pool_norm, &dc_pool_norm, &mut self.g_pool_norm, total_slots, dl, 1e-6);
+        let mut dc_pool_pad = Buf::zeros((total_slots + 1) * dl);
+        dc_pool_pad.copy_range_from(0, &dc_pool_sum, 0, total_slots * dl);
+        let dx_pool = backend::gather_rows(&dc_pool_pad, &pool_dst, dl);
+        let mut dx_enc = backend::axpy(&dx, &dx_pool, 1.0);
         backend::scatter_add_rows(&dc_byte, &sel_idx, &mut dx_enc, dl);
 
         // Auxiliary Next-Byte Head backward
@@ -1044,6 +1078,7 @@ impl GaloisHNetTrainer {
         all_g.extend([
             &self.g_aux_norm, &self.g_w_aux,
             &self.g_w_span_proj, &self.g_span_gate,
+            &self.g_pool_norm, &self.g_pool_scale,
             &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
         ]);
         for g in &self.g_trunk {
@@ -1065,11 +1100,12 @@ impl GaloisHNetTrainer {
         let eff = grad_scale * clip;
 
         self.o_emb.step(&mut self.tok_emb, &self.g_emb, lr * 2.0, 0.0, s, eff);
+        // Regularized sparse Engram tables (wd=0.02, lr*5.0) to prevent 2nd-half overfitting
         for i in 0..self.engram_tables.len() {
-            self.o_engram[i].step(&mut self.engram_tables[i], &self.g_engram_tables[i], lr * 8.0, 0.0, s, eff);
+            self.o_engram[i].step(&mut self.engram_tables[i], &self.g_engram_tables[i], lr * 5.0, 0.02, s, eff);
         }
         for i in 0..self.span_tables.len() {
-            self.o_span[i].step(&mut self.span_tables[i], &self.g_span_tables[i], lr * 8.0, 0.0, s, eff);
+            self.o_span[i].step(&mut self.span_tables[i], &self.g_span_tables[i], lr * 5.0, 0.02, s, eff);
         }
         for i in 0..self.enc_blocks.len() {
             self.o_enc[i].step(&mut self.enc_blocks[i], &self.g_enc[i], lr, wd, s, eff);
@@ -1078,6 +1114,8 @@ impl GaloisHNetTrainer {
         self.o_w_aux.step(&mut self.w_aux, &self.g_w_aux, lr * 2.0, wd, s, eff);
         self.o_w_span_proj.step(&mut self.w_span_proj, &self.g_w_span_proj, lr, wd, s, eff);
         self.o_span_gate.step(&mut self.span_gate, &self.g_span_gate, lr, 0.0, s, eff);
+        self.o_pool_norm.step(&mut self.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
+        self.o_pool_scale.step(&mut self.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
         self.o_w_up.step(&mut self.w_up, &self.g_w_up, lr, wd, s, eff);
         for i in 0..self.trunk_blocks.len() {
             self.o_trunk[i].step(&mut self.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff);
@@ -1113,10 +1151,14 @@ impl GaloisHNetTrainer {
         let h_aux = backend::rmsnorm(&x_enc, &self.aux_norm, l, dl, 1e-6);
         let aux_logits = backend::linear(&h_aux, &self.w_aux, l, dl, 256);
         let surp_cpu = backend::byte_surprisal_causal(&aux_logits, tokens, 1, l);
-        let (sel_idx, p_sel, chunk_of_tok, chunk_pos, seq_offs, span_h0, span_h1, _) =
+        let (sel_idx, p_sel, chunk_of_tok, chunk_pos, pool_dst, seq_offs, span_h0, span_h1, _) =
             self.run_surprisal_lif_router(tokens, &surp_cpu, 1, l, m_max);
 
-        let c_byte = backend::gather_rows(&x_enc, &sel_idx, dl);
+        let c_bnd = backend::gather_rows(&x_enc, &sel_idx, dl);
+        let mut c_pool_sum = Buf::zeros((m_max + 1) * dl);
+        backend::scatter_add_rows(&x_enc, &pool_dst, &mut c_pool_sum, dl);
+        let c_pool_norm = backend::rmsnorm(&c_pool_sum, &self.pool_norm, m_max, dl, 1e-6);
+        let c_byte = backend::vec_scale_add_fwd(&c_bnd, &c_pool_norm, &self.pool_scale, m_max, dl);
         let c_up = backend::linear(&c_byte, &self.w_up, m_max, dl, dt);
         let s0 = backend::gather_rows(&self.span_tables[0], &span_h0, self.span_hd);
         let s1 = backend::gather_rows(&self.span_tables[1], &span_h1, self.span_hd);
