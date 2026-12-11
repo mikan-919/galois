@@ -2,6 +2,7 @@
     extern "C" {
         pub fn galois_cuda_malloc(bytes: usize) -> *mut c_void;
         pub fn galois_cuda_free(ptr: *mut c_void);
+        pub fn galois_cuda_pool_clear();
         pub fn galois_cuda_memset_zero(ptr: *mut c_void, bytes: usize);
         pub fn galois_cuda_h2d(dst: *mut c_void, src: *const c_void, bytes: usize);
         pub fn galois_cuda_d2h(dst: *mut c_void, src: *const c_void, bytes: usize);

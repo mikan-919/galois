@@ -201,3 +201,10 @@ pub fn set_tf32(enabled: bool) {
     }
 }
 
+pub fn clear_pool() {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_pool_clear();
+    }
+}
+

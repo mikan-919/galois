@@ -28,6 +28,16 @@ static inline size_t round_up_pool(size_t bytes) {
     return (bytes + step - 1) & ~(step - 1);
 }
 
+void pool_clear() {
+    for (auto& kv : g_free_pool) {
+        for (void* p : kv.second) {
+            g_alloc_sizes.erase(p);
+            cudaFree(p);
+        }
+        kv.second.clear();
+    }
+}
+
 void* pool_alloc(size_t bytes) {
     size_t key = round_up_pool(bytes);
     auto& vec = g_free_pool[key];
@@ -36,16 +46,18 @@ void* pool_alloc(size_t bytes) {
         vec.pop_back();
         return ptr;
     }
+    // Proactively flush cached free slabs before cudaMalloc if free VRAM is getting low,
+    // preventing silent spilling to slow host shared memory on WDDM/unified-fallback drivers.
+    size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+        if (free_mem < key + (512ULL << 20)) {
+            pool_clear();
+        }
+    }
     void* ptr = nullptr;
     cudaError_t err = cudaMalloc(&ptr, key);
     if (err != cudaSuccess) {
-        for (auto& kv : g_free_pool) {
-            for (void* p : kv.second) {
-                g_alloc_sizes.erase(p);
-                cudaFree(p);
-            }
-            kv.second.clear();
-        }
+        pool_clear();
         cudaMalloc(&ptr, key);
     }
     g_alloc_sizes[ptr] = key;
@@ -202,6 +214,7 @@ extern "C" {
 
 void* galois_cuda_malloc(size_t bytes) { return pool_alloc(bytes); }
 void  galois_cuda_free(void* ptr) { evict_w_bf16(ptr); pool_free(ptr); }
+void  galois_cuda_pool_clear() { cudaDeviceSynchronize(); invalidate_all_w_bf16(); pool_clear(); }
 void  galois_cuda_memset_zero(void* ptr, size_t bytes) { cudaMemsetAsync(ptr, 0, bytes, 0); }
 void  galois_cuda_h2d(void* dst, const void* src, size_t bytes) { invalidate_w_bf16((const float*)dst); cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice); }
 void  galois_cuda_d2h(void* dst, const void* src, size_t bytes) { cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost); }

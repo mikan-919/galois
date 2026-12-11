@@ -1161,6 +1161,8 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
         };
         println!("{:<24} | {:>5.2}M | {:>7} | {:>9.0} | {:>8.4} | {:>+8.4} | {}",
             label, n_params as f64 / 1e6, step, bps, val_bpb, delta, note);
+        drop(model);
+        backend::clear_pool();
     }
 }
 
@@ -1249,6 +1251,8 @@ fn run_speed_bench(dim: usize, n_heads: usize, n_layers: usize, seq_len: usize, 
         if idx == 0 { base_fb_bps = fb_bps; }
         println!("{:<24} | {:>10.0} | {:>7.2}ms | {:>10.0} | {:>7.2}ms | {:>6.2}x",
             label, fwd_bps, fwd_ms, fb_bps, fb_ms, fb_bps / base_fb_bps);
+        drop(model);
+        backend::clear_pool();
     }
 }
 
