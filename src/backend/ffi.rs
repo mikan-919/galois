@@ -416,6 +416,20 @@
             ds_out: *const f32, ds_in: *mut f32, dcand: *mut f32, dalpha_raw: *mut f32,
             bt: i32, h: i32, hd: i32,
         );
+        pub fn galois_cuda_tpr_prep_fwd_f32(
+            proj: *const f32, gates_raw: *const f32,
+            r1: *mut f32, r1_inv: *mut f32, r2: *mut f32, r2_inv: *mut f32,
+            q1: *mut f32, q1_inv: *mut f32, q2: *mut f32, q2_inv: *mut f32,
+            f: *mut f32, gamma: *mut f32, beta: *mut f32, rows: i32, h: i32,
+        );
+        pub fn galois_cuda_tpr_prep_bwd_f32(
+            r1: *const f32, r1_inv: *const f32, r2: *const f32, r2_inv: *const f32,
+            q1: *const f32, q1_inv: *const f32, q2: *const f32, q2_inv: *const f32,
+            gamma: *const f32, beta: *const f32,
+            dr1_n: *const f32, dr2_n: *const f32, dq1_n: *const f32, dq2_n: *const f32,
+            df: *const f32, dgam: *const f32, dbet: *const f32,
+            dproj: *mut f32, dgates_raw: *mut f32, rows: i32, h: i32,
+        );
         pub fn galois_cuda_tri_delta_tpr_fwd_f32(
             r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
             gamma: *const f32, beta: *const f32, y: *mut f32, s_ckpt: *mut f32,

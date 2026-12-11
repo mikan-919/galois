@@ -1032,6 +1032,13 @@ __global__ void asqe_update_bwd_kernel(
 
 #define TPR_CHUNK 16
 
+// =============================================================================
+// 4. Tri-Delta TPR: Chunkwise WY Parallel 3rd-Order Kronecker Delta-Rule (hd=16)
+//    Thread layout: tid = (m, a) in [0..15]x[0..15]; each thread holds s[0..15]
+//    for b-axis in registers -> half-warp (width=16) reduction with ZERO
+//    __syncthreads() inside contractions, and ZERO s_work HBM buffer in bwd!
+// =============================================================================
+
 __global__ void tri_delta_tpr_fwd_kernel(
     const float* __restrict__ r1,     // [B, T, H, 16] (L2-normalized)
     const float* __restrict__ r2,     // [B, T, H, 16] (L2-normalized)
@@ -1048,75 +1055,138 @@ __global__ void tri_delta_tpr_fwd_kernel(
     int b = bh / H;
     int h = bh % H;
     int tid = threadIdx.x; // 0..255
-    int a = tid >> 4;      // 0..15
-    int bb = tid & 15;     // 0..15
-    int lane = tid & 31;
-    int wid = tid >> 5;    // 0..7
+    int m = tid >> 4;      // 0..15 (also row i for 16x16 matrices)
+    int a = tid & 15;      // 0..15 (also col j for 16x16 matrices)
     int D = H * 16;
     int n_c = (T + TPR_CHUNK - 1) / TPR_CHUNK;
 
     float s[16];
     #pragma unroll
-    for (int m = 0; m < 16; ++m) s[m] = 0.0f;
+    for (int bb = 0; bb < 16; ++bb) s[bb] = 0.0f;
 
-    __shared__ float r1_s[16], r2_s[16], q1_s[16], q2_s[16], f_s[16];
-    __shared__ float warp_red[8][16];
-    __shared__ float vec_out[16];
+    __shared__ float r1_s[16][16], r2_s[16][16], q1_s[16][16], q2_s[16][16], f_s[16][16];
+    __shared__ float gam_s[16], bet_s[16], g_s[16], Gamma_s[16];
+    __shared__ float P_s[16][16], H_s[16][16], U_s[16][16];
+    __shared__ float D_s[16][16], L_s[16][16], Q_s[16][16];
 
-    for (int t = 0; t < T; ++t) {
-        if ((t % TPR_CHUNK) == 0) {
-            int c = t / TPR_CHUNK;
-            float* dst = s_ckpt + (((size_t)bh * n_c + c) * 256 + tid) * 16;
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) dst[m] = s[m];
-        }
+    for (int c = 0; c < n_c; ++c) {
+        int t0 = c * TPR_CHUNK;
+        int clen = min(TPR_CHUNK, T - t0);
 
-        size_t off = ((size_t)(b * T + t) * D) + h * 16;
-        if (tid < 16) {
-            r1_s[tid] = r1[off + tid];
-            r2_s[tid] = r2[off + tid];
-            q1_s[tid] = q1[off + tid];
-            q2_s[tid] = q2[off + tid];
-            f_s[tid]  = f[off + tid];
-        }
-        __syncthreads();
-
-        float gam = gamma[(size_t)(b * T + t) * H + h];
-        float bet = beta[(size_t)(b * T + t) * H + h];
-        float phi = r1_s[a] * r2_s[bb];
-        float psi = q1_s[a] * q2_s[bb];
-
-        // 1. f_hat[m] = gam * sum_tid s[m] * phi
+        // 1. Vectorized checkpoint save of S_[c] (in (m, a, bb) layout)
+        float4* dst4 = reinterpret_cast<float4*>(s_ckpt + (((size_t)bh * n_c + c) * 256 + tid) * 16);
         #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            float v = s[m] * phi;
-            for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
-            if (lane == 0) warp_red[wid][m] = v;
+        for (int q = 0; q < 4; ++q) {
+            dst4[q] = make_float4(s[q * 4 + 0], s[q * 4 + 1], s[q * 4 + 2], s[q * 4 + 3]);
         }
-        __syncthreads();
-        if (tid < 16) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) tot += warp_red[w][tid];
-            vec_out[tid] = f_s[tid] - gam * tot; // e_t[tid]
+
+        // 2. Coalesced load of chunk inputs into SMEM (m = token i, a = dim j)
+        if (m < clen) {
+            size_t off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+            r1_s[m][a] = r1[off];
+            r2_s[m][a] = r2[off];
+            q1_s[m][a] = q1[off];
+            q2_s[m][a] = q2[off];
+            f_s[m][a]  = f[off];
+        }
+        if (tid < clen) {
+            size_t g_off = (size_t)(b * T + t0 + tid) * H + h;
+            gam_s[tid] = gamma[g_off];
+            bet_s[tid] = beta[g_off];
         }
         __syncthreads();
 
-        // 2. State update + readout y_t[m] = sum_tid s_new[m] * psi
-        #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            float sn = gam * s[m] + bet * vec_out[m] * phi;
-            s[m] = sn;
-            float vy = sn * psi;
-            for (int sh = 16; sh > 0; sh >>= 1) vy += __shfl_down_sync(0xffffffff, vy, sh);
-            if (lane == 0) warp_red[wid][m] = vy;
+        // 3. Prefix log-decay (tid == 0) + parallel S_[c] @ phi_k, S_[c] @ psi_k (all 256 threads)
+        if (tid == 0) {
+            float acc_g = 0.0f;
+            for (int k = 0; k < clen; ++k) {
+                acc_g += logf(fmaxf(gam_s[k], 1e-7f));
+                g_s[k] = acc_g;
+                Gamma_s[k] = expf(acc_g);
+            }
+        }
+        for (int k = 0; k < clen; ++k) {
+            float sr2 = 0.0f, sq2 = 0.0f;
+            #pragma unroll
+            for (int bb = 0; bb < 16; ++bb) {
+                sr2 += s[bb] * r2_s[k][bb];
+                sq2 += s[bb] * q2_s[k][bb];
+            }
+            float vp = sr2 * r1_s[k][a];
+            float vh = sq2 * q1_s[k][a];
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) {
+                vp += __shfl_down_sync(0xffffffff, vp, sh, 16);
+                vh += __shfl_down_sync(0xffffffff, vh, sh, 16);
+            }
+            if (a == 0) {
+                P_s[k][m] = vp;
+                H_s[k][m] = vh;
+            }
         }
         __syncthreads();
-        if (tid < 16) {
-            float tot = 0.0f;
+
+        // 4. 16x16 intra-chunk matrices D, L, Q (256 threads = 1-to-1 (i=m, j=a))
+        if (m < clen && a < clen && a <= m) {
+            float d_ij = (m == a) ? 1.0f : expf(g_s[m] - g_s[a]);
+            D_s[m][a] = d_ij;
+            float t1 = 0.0f, t2 = 0.0f;
             #pragma unroll
-            for (int w = 0; w < 8; ++w) tot += warp_red[w][tid];
-            y[off + tid] = tot;
+            for (int d = 0; d < 16; ++d) {
+                t1 += r1_s[a][d] * q1_s[m][d];
+                t2 += r2_s[a][d] * q2_s[m][d];
+            }
+            Q_s[m][a] = t1 * t2;
+            if (a < m) {
+                float s1 = 0.0f, s2 = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    s1 += r1_s[a][d] * r1_s[m][d];
+                    s2 += r2_s[a][d] * r2_s[m][d];
+                }
+                L_s[m][a] = bet_s[m] * d_ij * (s1 * s2);
+            } else {
+                L_s[m][a] = 1.0f;
+            }
+        } else {
+            D_s[m][a] = 0.0f;
+            L_s[m][a] = 0.0f;
+            Q_s[m][a] = 0.0f;
+        }
+        __syncthreads();
+
+        // 5. Lower-triangular forward substitution L U = B (16 parallel filler cols)
+        if (tid < 16) {
+            for (int i = 0; i < clen; ++i) {
+                float rhs = bet_s[i] * (f_s[i][tid] - Gamma_s[i] * P_s[i][tid]);
+                for (int j = 0; j < i; ++j) {
+                    rhs -= L_s[i][j] * U_s[j][tid];
+                }
+                U_s[i][tid] = rhs;
+            }
+        }
+        __syncthreads();
+
+        // 6. Parallel output readout Y (i=m, filler_dim=a)
+        if (m < clen) {
+            float yv = Gamma_s[m] * H_s[m][a];
+            for (int k = 0; k <= m; ++k) {
+                yv += D_s[m][k] * Q_s[m][k] * U_s[k][a];
+            }
+            size_t off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+            y[off] = yv;
+        }
+
+        // 7. Register-resident chunk state update S_[c+1] (all 256 threads (m, a))
+        float g_last = Gamma_s[clen - 1];
+        #pragma unroll
+        for (int bb = 0; bb < 16; ++bb) s[bb] *= g_last;
+        for (int k = 0; k < clen; ++k) {
+            float coef = D_s[clen - 1][k] * U_s[k][m] * r1_s[k][a];
+            #pragma unroll
+            for (int bb = 0; bb < 16; ++bb) {
+                s[bb] += coef * r2_s[k][bb];
+            }
         }
         __syncthreads();
     }
@@ -1132,7 +1202,6 @@ __global__ void tri_delta_tpr_bwd_kernel(
     const float* __restrict__ beta,
     const float* __restrict__ s_ckpt,   // [B*H, N_c, 256, 16]
     const float* __restrict__ dy,       // [B, T, H, 16]
-    float* __restrict__ s_work,         // [B*H, TPR_CHUNK+1, 256, 16] scratch
     float* __restrict__ dr1,
     float* __restrict__ dr2,
     float* __restrict__ dq1,
@@ -1146,172 +1215,348 @@ __global__ void tri_delta_tpr_bwd_kernel(
     int b = bh / H;
     int h = bh % H;
     int tid = threadIdx.x; // 0..255
-    int a = tid >> 4;
-    int bb = tid & 15;
+    int m = tid >> 4;      // 0..15 (also i)
+    int a = tid & 15;      // 0..15 (also j)
     int lane = tid & 31;
     int wid = tid >> 5;
     int D = H * 16;
     int n_c = (T + TPR_CHUNK - 1) / TPR_CHUNK;
-    float* sw = s_work + (size_t)bh * (TPR_CHUNK + 1) * 256 * 16;
 
     float ds[16];
     #pragma unroll
-    for (int m = 0; m < 16; ++m) ds[m] = 0.0f;
+    for (int bb = 0; bb < 16; ++bb) ds[bb] = 0.0f;
 
-    __shared__ float r1_s[16], r2_s[16], q1_s[16], q2_s[16], f_s[16], dy_s[16];
-    __shared__ float e_s[TPR_CHUNK][16];
-    __shared__ float fhat_div_g_s[TPR_CHUNK][16]; // S_{t-1} @ phi_t
-    __shared__ float warp_red[8][16];
-    __shared__ float u_s[16];
-    __shared__ float dphi_s[256], dpsi_s[256];
-    __shared__ float scalar_red[8];
+    __shared__ float r1_s[16][16], r2_s[16][16], q1_s[16][16], q2_s[16][16], f_s[16][16], dy_s[16][16];
+    __shared__ float gam_s[16], bet_s[16], g_s[16], Gamma_s[16], dg_s[16], dbet_s[16];
+    __shared__ float P_s[16][16], H_s[16][16], U_s[16][16], V_s[16][16];
+    __shared__ float dU_s[16][16], dB_s[16][16], dP_s[16][16], dH_s[16][16];
+    __shared__ float s1_s[16][16], s2_s[16][16], t1_s[16][16], t2_s[16][16];
+    __shared__ float D_s[16][16], L_s[16][16], Q_s[16][16], dK_s[16][16], dQ_s[16][16];
+    __shared__ float dr1_s[16][16], dr2_s[16][16], dq1_s[16][16], dq2_s[16][16];
+    __shared__ float warp_scalar[8];
 
     for (int c = n_c - 1; c >= 0; --c) {
         int t0 = c * TPR_CHUNK;
         int clen = min(TPR_CHUNK, T - t0);
 
-        // 1. Recompute forward states S[0..clen] for this chunk into sw
+        // 1. Vectorized load of S_[c] into registers (ZERO s_work HBM!)
         float s[16];
-        const float* ck = s_ckpt + (((size_t)bh * n_c + c) * 256 + tid) * 16;
+        const float4* ck4 = reinterpret_cast<const float4*>(s_ckpt + (((size_t)bh * n_c + c) * 256 + tid) * 16);
         #pragma unroll
-        for (int m = 0; m < 16; ++m) {
-            s[m] = ck[m];
-            sw[(0 * 256 + tid) * 16 + m] = s[m];
+        for (int q = 0; q < 4; ++q) {
+            float4 v = ck4[q];
+            s[q * 4 + 0] = v.x; s[q * 4 + 1] = v.y; s[q * 4 + 2] = v.z; s[q * 4 + 3] = v.w;
         }
+
+        // 2. Coalesced load of chunk inputs + dy
+        if (m < clen) {
+            size_t off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+            r1_s[m][a] = r1[off];
+            r2_s[m][a] = r2[off];
+            q1_s[m][a] = q1[off];
+            q2_s[m][a] = q2[off];
+            f_s[m][a]  = f[off];
+            dy_s[m][a] = dy[off];
+        }
+        if (tid < clen) {
+            size_t g_off = (size_t)(b * T + t0 + tid) * H + h;
+            gam_s[tid] = gamma[g_off];
+            bet_s[tid] = beta[g_off];
+            dg_s[tid] = 0.0f;
+            dbet_s[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        // 3. Recompute g, Gamma, P = S@phi, H = S@psi, V = dS_next@phi, and <dS_next, S>
+        if (tid == 0) {
+            float acc_g = 0.0f;
+            for (int k = 0; k < clen; ++k) {
+                acc_g += logf(fmaxf(gam_s[k], 1e-7f));
+                g_s[k] = acc_g;
+                Gamma_s[k] = expf(acc_g);
+            }
+        }
+        float ds_dot_s = 0.0f;
+        #pragma unroll
+        for (int bb = 0; bb < 16; ++bb) ds_dot_s += ds[bb] * s[bb];
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) ds_dot_s += __shfl_down_sync(0xffffffff, ds_dot_s, sh);
+        if (lane == 0) warp_scalar[wid] = ds_dot_s;
 
         for (int k = 0; k < clen; ++k) {
-            int t = t0 + k;
-            size_t off = ((size_t)(b * T + t) * D) + h * 16;
-            if (tid < 16) {
-                r1_s[tid] = r1[off + tid];
-                r2_s[tid] = r2[off + tid];
-                f_s[tid]  = f[off + tid];
-            }
-            __syncthreads();
-
-            float gam = gamma[(size_t)(b * T + t) * H + h];
-            float bet = beta[(size_t)(b * T + t) * H + h];
-            float phi = r1_s[a] * r2_s[bb];
-
+            float sr2 = 0.0f, sq2 = 0.0f, dsr2 = 0.0f;
             #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                float v = s[m] * phi;
-                for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
-                if (lane == 0) warp_red[wid][m] = v;
+            for (int bb = 0; bb < 16; ++bb) {
+                sr2  += s[bb]  * r2_s[k][bb];
+                sq2  += s[bb]  * q2_s[k][bb];
+                dsr2 += ds[bb] * r2_s[k][bb];
             }
-            __syncthreads();
-            if (tid < 16) {
-                float tot = 0.0f;
+            float vp = sr2  * r1_s[k][a];
+            float vh = sq2  * q1_s[k][a];
+            float vv = dsr2 * r1_s[k][a];
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) {
+                vp += __shfl_down_sync(0xffffffff, vp, sh, 16);
+                vh += __shfl_down_sync(0xffffffff, vh, sh, 16);
+                vv += __shfl_down_sync(0xffffffff, vv, sh, 16);
+            }
+            if (a == 0) {
+                P_s[k][m] = vp;
+                H_s[k][m] = vh;
+                V_s[k][m] = vv;
+            }
+        }
+        __syncthreads();
+
+        // 4. Recompute D, s1, s2, t1, t2, L, Q (256 threads 1-to-1)
+        if (m < clen && a < clen && a <= m) {
+            float d_ij = (m == a) ? 1.0f : expf(g_s[m] - g_s[a]);
+            D_s[m][a] = d_ij;
+            float t1 = 0.0f, t2 = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                t1 += r1_s[a][d] * q1_s[m][d];
+                t2 += r2_s[a][d] * q2_s[m][d];
+            }
+            t1_s[m][a] = t1;
+            t2_s[m][a] = t2;
+            Q_s[m][a]  = t1 * t2;
+            if (a < m) {
+                float s1 = 0.0f, s2 = 0.0f;
                 #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += warp_red[w][tid];
-                fhat_div_g_s[k][tid] = tot;
-                e_s[k][tid] = f_s[tid] - gam * tot;
+                for (int d = 0; d < 16; ++d) {
+                    s1 += r1_s[a][d] * r1_s[m][d];
+                    s2 += r2_s[a][d] * r2_s[m][d];
+                }
+                s1_s[m][a] = s1;
+                s2_s[m][a] = s2;
+                L_s[m][a]  = bet_s[m] * d_ij * (s1 * s2);
+            } else {
+                s1_s[m][a] = 0.0f;
+                s2_s[m][a] = 0.0f;
+                L_s[m][a]  = 1.0f;
             }
-            __syncthreads();
+        } else {
+            D_s[m][a] = 0.0f; L_s[m][a] = 0.0f; Q_s[m][a] = 0.0f;
+            s1_s[m][a] = 0.0f; s2_s[m][a] = 0.0f; t1_s[m][a] = 0.0f; t2_s[m][a] = 0.0f;
+        }
+        __syncthreads();
 
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                s[m] = gam * s[m] + bet * e_s[k][m] * phi;
-                sw[((k + 1) * 256 + tid) * 16 + m] = s[m];
+        // 5. Recompute U via forward substitution L U = B
+        if (tid < 16) {
+            for (int i = 0; i < clen; ++i) {
+                float rhs = bet_s[i] * (f_s[i][tid] - Gamma_s[i] * P_s[i][tid]);
+                for (int j = 0; j < i; ++j) {
+                    rhs -= L_s[i][j] * U_s[j][tid];
+                }
+                U_s[i][tid] = rhs;
             }
-            __syncthreads();
+        }
+        __syncthreads();
+
+        // 6. Backprop Steps 7 & 6: dQ_s, dU_s, dH_s
+        if (m < clen && a < clen && a <= m) {
+            float cij = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) cij += dy_s[m][d] * U_s[a][d];
+            dQ_s[m][a] = D_s[m][a] * cij;
+        } else {
+            dQ_s[m][a] = 0.0f;
+        }
+        if (m < clen) {
+            // m = token j, a = filler dim
+            float du = D_s[clen - 1][m] * V_s[m][a];
+            for (int i = m; i < clen; ++i) {
+                du += D_s[i][m] * Q_s[i][m] * dy_s[i][a];
+            }
+            dU_s[m][a] = du;
+            dH_s[m][a] = Gamma_s[m] * dy_s[m][a];
+        }
+        __syncthreads();
+
+        // 7. Backprop Step 5: Upper-triangular solve L^T dB = dU
+        if (tid < 16) {
+            for (int i = clen - 1; i >= 0; --i) {
+                float acc = dU_s[i][tid];
+                for (int k = i + 1; k < clen; ++k) {
+                    acc -= L_s[k][i] * dB_s[k][tid];
+                }
+                dB_s[i][tid] = acc;
+            }
+        }
+        __syncthreads();
+
+        // 8. Backprop L, b_i -> dK_s, dL (reusing L_s), df, dP_s
+        if (m < clen && a < clen && a < m) {
+            float dL_ij = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) dL_ij -= dB_s[m][d] * U_s[a][d];
+            L_s[m][a] = dL_ij; // overwrite L_s with dL_ij (L_s no longer needed)
+            dK_s[m][a] = bet_s[m] * D_s[m][a] * dL_ij;
+        } else {
+            L_s[m][a] = 0.0f;
+            dK_s[m][a] = 0.0f;
+        }
+        if (m < clen) {
+            size_t off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+            df[off] = bet_s[m] * dB_s[m][a];
+            dP_s[m][a] = -bet_s[m] * Gamma_s[m] * dB_s[m][a];
+        }
+        __syncthreads();
+
+        // 8b. Compute dg_s[i] and dbet_s[i] (16 parallel threads, zero atomics!)
+        if (tid < clen) {
+            int i = tid;
+            float dg = 0.0f;
+            float db = 0.0f;
+
+            // Step 7: from S_[c+1]
+            if (i == clen - 1) {
+                float tot_ds_s = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot_ds_s += warp_scalar[w];
+                dg += Gamma_s[clen - 1] * tot_ds_s;
+                for (int j = 0; j < clen; ++j) {
+                    float vu = 0.0f;
+                    #pragma unroll
+                    for (int d = 0; d < 16; ++d) vu += V_s[j][d] * U_s[j][d];
+                    dg += D_s[clen - 1][j] * vu;
+                }
+            }
+            {
+                float vu = 0.0f;
+                #pragma unroll
+                for (int d = 0; d < 16; ++d) vu += V_s[i][d] * U_s[i][d];
+                dg -= D_s[clen - 1][i] * vu;
+            }
+
+            // Step 6: H_i and Q_{i,j}
+            float h_dy = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) h_dy += H_s[i][d] * dy_s[i][d];
+            dg += Gamma_s[i] * h_dy;
+            for (int j = 0; j <= i; ++j) dg += dQ_s[i][j] * Q_s[i][j];
+            for (int k = i; k < clen; ++k) dg -= dQ_s[k][i] * Q_s[k][i];
+
+            // Step 5: L_{i,j} and b_i
+            for (int j = 0; j < i; ++j) {
+                float kij = s1_s[i][j] * s2_s[i][j];
+                dg += dK_s[i][j] * kij;
+                db += L_s[i][j] * D_s[i][j] * kij;
+            }
+            for (int k = i + 1; k < clen; ++k) {
+                dg -= dK_s[k][i] * (s1_s[k][i] * s2_s[k][i]);
+            }
+            float db_p = 0.0f, db_fp = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                db_p  += dB_s[i][d] * P_s[i][d];
+                db_fp += dB_s[i][d] * (f_s[i][d] - Gamma_s[i] * P_s[i][d]);
+            }
+            dg -= bet_s[i] * Gamma_s[i] * db_p;
+            db += db_fp;
+
+            dg_s[i] = dg;
+            dbet_s[i] = db;
+        }
+        __syncthreads();
+
+        // Reverse prefix sum of dg_s -> dgamma, dbeta
+        if (tid < clen) {
+            float suf = 0.0f;
+            for (int i = tid; i < clen; ++i) suf += dg_s[i];
+            size_t g_off = (size_t)(b * T + t0 + tid) * H + h;
+            dgamma[g_off] = suf / fmaxf(gam_s[tid], 1e-7f);
+            dbeta[g_off]  = dbet_s[tid];
         }
 
-        // 2. Reverse scan through chunk
-        for (int k = clen - 1; k >= 0; --k) {
-            int t = t0 + k;
-            size_t off = ((size_t)(b * T + t) * D) + h * 16;
-            if (tid < 16) {
-                r1_s[tid] = r1[off + tid];
-                r2_s[tid] = r2[off + tid];
-                q1_s[tid] = q1[off + tid];
-                q2_s[tid] = q2[off + tid];
-                dy_s[tid] = dy[off + tid];
+        // 9. Backprop Step 2 (Gram dK_s, dQ_s -> dr1_s, dr2_s, dq1_s, dq2_s)
+        if (m < clen) {
+            float gr1 = 0.0f, gr2 = 0.0f, gq1 = 0.0f, gq2 = 0.0f;
+            for (int j = 0; j < m; ++j) {
+                float dk = dK_s[m][j];
+                gr1 += dk * s2_s[m][j] * r1_s[j][a];
+                gr2 += dk * s1_s[m][j] * r2_s[j][a];
             }
-            __syncthreads();
-
-            float gam = gamma[(size_t)(b * T + t) * H + h];
-            float bet = beta[(size_t)(b * T + t) * H + h];
-            float phi = r1_s[a] * r2_s[bb];
-            float psi = q1_s[a] * q2_s[bb];
-
-            // Load S_t = sw[k+1] and S_{t-1} = sw[k]
-            const float* s_cur = sw + ((k + 1) * 256 + tid) * 16;
-            const float* s_prv = sw + (k * 256 + tid) * 16;
-
-            // From y_t = S_t @ psi_t
-            float dpsi_val = 0.0f;
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                dpsi_val += s_cur[m] * dy_s[m];
-                ds[m] += dy_s[m] * psi;
+            for (int k = m + 1; k < clen; ++k) {
+                float dk = dK_s[k][m];
+                gr1 += dk * s2_s[k][m] * r1_s[k][a];
+                gr2 += dk * s1_s[k][m] * r2_s[k][a];
             }
-            dpsi_s[tid] = dpsi_val;
-
-            // u_t[m] = sum_tid ds[m] * phi
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                float v = ds[m] * phi;
-                for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
-                if (lane == 0) warp_red[wid][m] = v;
+            for (int k = m; k < clen; ++k) {
+                float dq = dQ_s[k][m];
+                gr1 += dq * t2_s[k][m] * q1_s[k][a];
+                gr2 += dq * t1_s[k][m] * q2_s[k][a];
             }
-            __syncthreads();
-            if (tid < 16) {
-                float tot = 0.0f;
-                #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += warp_red[w][tid];
-                u_s[tid] = tot;
-                df[off + tid] = bet * tot;
+            for (int j = 0; j <= m; ++j) {
+                float dq = dQ_s[m][j];
+                gq1 += dq * t2_s[m][j] * r1_s[j][a];
+                gq2 += dq * t1_s[m][j] * r2_s[j][a];
             }
-            __syncthreads();
-
-            // dgamma_loc = sum_m ds[m] * s_prv[m], dphi = bet * (ds^T e - gam * s_prv^T u)
-            float dg_loc = 0.0f;
-            float dphi_val = 0.0f;
-            #pragma unroll
-            for (int m = 0; m < 16; ++m) {
-                float sp = s_prv[m];
-                dg_loc += ds[m] * sp;
-                dphi_val += bet * (ds[m] * e_s[k][m] - gam * sp * u_s[m]);
-                ds[m] = gam * (ds[m] - bet * u_s[m] * phi);
-            }
-            dphi_s[tid] = dphi_val;
-
-            for (int sh = 16; sh > 0; sh >>= 1) dg_loc += __shfl_down_sync(0xffffffff, dg_loc, sh);
-            if (lane == 0) scalar_red[wid] = dg_loc;
-            __syncthreads();
-
-            if (tid == 0) {
-                float dgam = 0.0f;
-                #pragma unroll
-                for (int w = 0; w < 8; ++w) dgam += scalar_red[w];
-                float dbet = 0.0f;
-                #pragma unroll
-                for (int m = 0; m < 16; ++m) {
-                    dgam -= bet * u_s[m] * fhat_div_g_s[k][m];
-                    dbet += e_s[k][m] * u_s[m];
-                }
-                dgamma[(size_t)(b * T + t) * H + h] = dgam;
-                dbeta[(size_t)(b * T + t) * H + h]  = dbet;
-            }
-
-            // Contract dphi[a, bb] -> dr1[a], dr2[bb], and dpsi[a, bb] -> dq1[a], dq2[bb]
-            if (tid < 16) {
-                float gr1 = 0.0f, gr2 = 0.0f, gq1 = 0.0f, gq2 = 0.0f;
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    gr1 += dphi_s[tid * 16 + j] * r2_s[j];
-                    gr2 += dphi_s[j * 16 + tid] * r1_s[j];
-                    gq1 += dpsi_s[tid * 16 + j] * q2_s[j];
-                    gq2 += dpsi_s[j * 16 + tid] * q1_s[j];
-                }
-                dr1[off + tid] = gr1;
-                dr2[off + tid] = gr2;
-                dq1[off + tid] = gq1;
-                dq2[off + tid] = gq2;
-            }
-            __syncthreads();
+            dr1_s[m][a] = gr1;
+            dr2_s[m][a] = gr2;
+            dq1_s[m][a] = gq1;
+            dq2_s[m][a] = gq2;
         }
+        __syncthreads();
+
+        // 10. Backprop Steps 4 & 7: S_[c] and dS_next contributions to dr1, dr2, dq1, dq2
+        for (int j = 0; j < clen; ++j) {
+            float sr2 = 0.0f, dsr2 = 0.0f, sq2 = 0.0f;
+            #pragma unroll
+            for (int bb = 0; bb < 16; ++bb) {
+                sr2  += s[bb]  * r2_s[j][bb];
+                dsr2 += ds[bb] * r2_s[j][bb];
+                sq2  += s[bb]  * q2_s[j][bb];
+            }
+            float du_last = D_s[clen - 1][j] * U_s[j][m];
+            float c_r1 = dP_s[j][m] * sr2 + du_last * dsr2;
+            float c_q1 = dH_s[j][m] * sq2;
+            atomicAdd(&dr1_s[j][a], c_r1);
+            atomicAdd(&dq1_s[j][a], c_q1);
+
+            float coef_sr  = dP_s[j][m] * r1_s[j][a];
+            float coef_dsr = du_last    * r1_s[j][a];
+            float coef_sq  = dH_s[j][m] * q1_s[j][a];
+            #pragma unroll
+            for (int bb = 0; bb < 16; ++bb) {
+                float vr2 = coef_sr * s[bb] + coef_dsr * ds[bb];
+                float vq2 = coef_sq * s[bb];
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) {
+                    vr2 += __shfl_down_sync(0xffffffff, vr2, sh, 16);
+                    vq2 += __shfl_down_sync(0xffffffff, vq2, sh, 16);
+                }
+                if (a == 0) {
+                    atomicAdd(&dr2_s[j][bb], vr2);
+                    atomicAdd(&dq2_s[j][bb], vq2);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Coalesced write of dr1, dr2, dq1, dq2 to HBM
+        if (m < clen) {
+            size_t off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+            dr1[off] = dr1_s[m][a];
+            dr2[off] = dr2_s[m][a];
+            dq1[off] = dq1_s[m][a];
+            dq2[off] = dq2_s[m][a];
+        }
+
+        // 11. Update register-resident dS_[c] for previous chunk
+        float g_last = Gamma_s[clen - 1];
+        #pragma unroll
+        for (int bb = 0; bb < 16; ++bb) ds[bb] *= g_last;
+        for (int j = 0; j < clen; ++j) {
+            float cp = dP_s[j][m] * r1_s[j][a];
+            float ch = dH_s[j][m] * q1_s[j][a];
+            #pragma unroll
+            for (int bb = 0; bb < 16; ++bb) {
+                ds[bb] += cp * r2_s[j][bb] + ch * q2_s[j][bb];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1637,6 +1882,125 @@ void galois_cuda_asqe_update_bwd_f32(
     );
 }
 
+__global__ void tpr_prep_fwd_kernel(
+    const float* __restrict__ proj,      // [rows, 5 * D]
+    const float* __restrict__ gates_raw, // [rows, 2 * H]
+    float* __restrict__ r1, float* __restrict__ r1_inv,
+    float* __restrict__ r2, float* __restrict__ r2_inv,
+    float* __restrict__ q1, float* __restrict__ q1_inv,
+    float* __restrict__ q2, float* __restrict__ q2_inv,
+    float* __restrict__ f,
+    float* __restrict__ gamma, float* __restrict__ beta,
+    int rows, int H
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int rh = idx >> 4;
+    int d16 = idx & 15;
+    if (rh >= rows * H) return;
+    int row = rh / H;
+    int h = rh % H;
+    int D = H * 16;
+    size_t out_off = (size_t)row * D + h * 16 + d16;
+    size_t p_base = (size_t)row * 5 * D + h * 16 + d16;
+
+    auto norm_store = [&](int k, float* out, float* inv_out) {
+        float v = proj[p_base + (size_t)k * D];
+        float sq = v * v;
+        #pragma unroll
+        for (int sh = 8; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffff, sq, sh, 16);
+        float inv = rsqrtf(sq + 1e-6f);
+        out[out_off] = v * inv;
+        if (d16 == 0) inv_out[rh] = inv;
+    };
+    norm_store(0, r1, r1_inv);
+    norm_store(1, r2, r2_inv);
+    norm_store(2, q1, q1_inv);
+    norm_store(3, q2, q2_inv);
+    f[out_off] = proj[p_base + (size_t)4 * D];
+
+    if (d16 == 0) {
+        float gr = gates_raw[(size_t)row * 2 * H + h];
+        float br = gates_raw[(size_t)row * 2 * H + H + h];
+        gamma[rh] = 1.0f / (1.0f + expf(-(gr + 2.0f)));
+        beta[rh]  = 2.0f / (1.0f + expf(-br));
+    }
+}
+
+__global__ void tpr_prep_bwd_kernel(
+    const float* __restrict__ r1, const float* __restrict__ r1_inv,
+    const float* __restrict__ r2, const float* __restrict__ r2_inv,
+    const float* __restrict__ q1, const float* __restrict__ q1_inv,
+    const float* __restrict__ q2, const float* __restrict__ q2_inv,
+    const float* __restrict__ gamma, const float* __restrict__ beta,
+    const float* __restrict__ dr1_n, const float* __restrict__ dr2_n,
+    const float* __restrict__ dq1_n, const float* __restrict__ dq2_n,
+    const float* __restrict__ df,
+    const float* __restrict__ dgam, const float* __restrict__ dbet,
+    float* __restrict__ dproj, float* __restrict__ dgates_raw,
+    int rows, int H
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int rh = idx >> 4;
+    int d16 = idx & 15;
+    if (rh >= rows * H) return;
+    int row = rh / H;
+    int h = rh % H;
+    int D = H * 16;
+    size_t off = (size_t)row * D + h * 16 + d16;
+    size_t p_base = (size_t)row * 5 * D + h * 16 + d16;
+
+    auto norm_bwd = [&](int k, const float* y_buf, const float* inv_buf, const float* dy_buf) {
+        float y = y_buf[off];
+        float dy = dy_buf[off];
+        float inv = inv_buf[rh];
+        float dot = y * dy;
+        #pragma unroll
+        for (int sh = 8; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh, 16);
+        dproj[p_base + (size_t)k * D] = (dy - y * dot) * inv;
+    };
+    norm_bwd(0, r1, r1_inv, dr1_n);
+    norm_bwd(1, r2, r2_inv, dr2_n);
+    norm_bwd(2, q1, q1_inv, dq1_n);
+    norm_bwd(3, q2, q2_inv, dq2_n);
+    dproj[p_base + (size_t)4 * D] = df[off];
+
+    if (d16 == 0) {
+        float g = gamma[rh];
+        float s = beta[rh] * 0.5f;
+        dgates_raw[(size_t)row * 2 * H + h]     = dgam[rh] * g * (1.0f - g);
+        dgates_raw[(size_t)row * 2 * H + H + h] = dbet[rh] * 2.0f * s * (1.0f - s);
+    }
+}
+
+void galois_cuda_tpr_prep_fwd_f32(
+    const float* proj, const float* gates_raw,
+    float* r1, float* r1_inv, float* r2, float* r2_inv,
+    float* q1, float* q1_inv, float* q2, float* q2_inv,
+    float* f, float* gamma, float* beta, int rows, int H
+) {
+    int total = rows * H * 16;
+    int grid = (total + 255) / 256;
+    tpr_prep_fwd_kernel<<<grid, 256>>>(
+        proj, gates_raw, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, rows, H
+    );
+}
+
+void galois_cuda_tpr_prep_bwd_f32(
+    const float* r1, const float* r1_inv, const float* r2, const float* r2_inv,
+    const float* q1, const float* q1_inv, const float* q2, const float* q2_inv,
+    const float* gamma, const float* beta,
+    const float* dr1_n, const float* dr2_n, const float* dq1_n, const float* dq2_n,
+    const float* df, const float* dgam, const float* dbet,
+    float* dproj, float* dgates_raw, int rows, int H
+) {
+    int total = rows * H * 16;
+    int grid = (total + 255) / 256;
+    tpr_prep_bwd_kernel<<<grid, 256>>>(
+        r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
+        dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, dproj, dgates_raw, rows, H
+    );
+}
+
 void galois_cuda_tri_delta_tpr_fwd_f32(
     const float* r1, const float* r2, const float* q1, const float* q2, const float* f,
     const float* gamma, const float* beta, float* y, float* s_ckpt,
@@ -1651,10 +2015,8 @@ void galois_cuda_tri_delta_tpr_bwd_f32(
     float* dr1, float* dr2, float* dq1, float* dq2, float* df, float* dgamma, float* dbeta,
     int B, int T, int H
 ) {
-    size_t work_sz = (size_t)B * H * (TPR_CHUNK + 1) * 256 * 16;
-    float* s_work = ensure_buf(g_arena_scratch, g_arena_scratch_cap, work_sz);
     tri_delta_tpr_bwd_kernel<<<B * H, 256>>>(
-        r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy, s_work,
+        r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy,
         dr1, dr2, dq1, dq2, df, dgamma, dbeta, B, T, H
     );
 }

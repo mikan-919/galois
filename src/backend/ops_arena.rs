@@ -231,6 +231,64 @@ pub fn asqe_update_bwd(
 // 4. Tri-Delta TPR: 3rd-Order Kronecker Delta-Rule TPR (hd=16)
 // =============================================================================
 
+pub fn tpr_prep_fwd(
+    proj: &Buf, gates_raw: &Buf, rows: usize, h: usize,
+) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
+    let total = rows * h * 16;
+    let rh = rows * h;
+    let mut r1 = Buf::uninit(total);
+    let mut r1_inv = Buf::uninit(rh);
+    let mut r2 = Buf::uninit(total);
+    let mut r2_inv = Buf::uninit(rh);
+    let mut q1 = Buf::uninit(total);
+    let mut q1_inv = Buf::uninit(rh);
+    let mut q2 = Buf::uninit(total);
+    let mut q2_inv = Buf::uninit(rh);
+    let mut f = Buf::uninit(total);
+    let mut gamma = Buf::uninit(rh);
+    let mut beta = Buf::uninit(rh);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_tpr_prep_fwd_f32(
+            proj.as_ptr(), gates_raw.as_ptr(),
+            r1.as_mut_ptr(), r1_inv.as_mut_ptr(), r2.as_mut_ptr(), r2_inv.as_mut_ptr(),
+            q1.as_mut_ptr(), q1_inv.as_mut_ptr(), q2.as_mut_ptr(), q2_inv.as_mut_ptr(),
+            f.as_mut_ptr(), gamma.as_mut_ptr(), beta.as_mut_ptr(),
+            rows as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (proj, gates_raw, &mut r1, &mut r1_inv, &mut r2, &mut r2_inv, &mut q1, &mut q1_inv, &mut q2, &mut q2_inv, &mut f, &mut gamma, &mut beta); }
+    (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tpr_prep_bwd(
+    r1: &Buf, r1_inv: &Buf, r2: &Buf, r2_inv: &Buf,
+    q1: &Buf, q1_inv: &Buf, q2: &Buf, q2_inv: &Buf,
+    gamma: &Buf, beta: &Buf,
+    dr1_n: &Buf, dr2_n: &Buf, dq1_n: &Buf, dq2_n: &Buf,
+    df: &Buf, dgam: &Buf, dbet: &Buf, rows: usize, h: usize,
+) -> (Buf, Buf) {
+    let mut dproj = Buf::uninit(rows * 5 * h * 16);
+    let mut dgates_raw = Buf::uninit(rows * 2 * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_tpr_prep_bwd_f32(
+            r1.as_ptr(), r1_inv.as_ptr(), r2.as_ptr(), r2_inv.as_ptr(),
+            q1.as_ptr(), q1_inv.as_ptr(), q2.as_ptr(), q2_inv.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(),
+            dr1_n.as_ptr(), dr2_n.as_ptr(), dq1_n.as_ptr(), dq2_n.as_ptr(),
+            df.as_ptr(), dgam.as_ptr(), dbet.as_ptr(),
+            dproj.as_mut_ptr(), dgates_raw.as_mut_ptr(),
+            rows as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta, dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, &mut dproj, &mut dgates_raw); }
+    (dproj, dgates_raw)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tri_delta_tpr_fwd(
     r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
