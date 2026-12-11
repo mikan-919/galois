@@ -2146,9 +2146,9 @@ Preset & Architecture Options:
   --preset <name>         Architecture preset: 38m, 114m (default), 500m, 1b, 3b
                             38m  : d=512,  H=8,  L=12, W=128, seq=4096, B=1, accum=1, lr=2e-3, stride=3
                             114m : d=768,  H=12, L=16, W=128, seq=4096, B=1, accum=1, lr=1.5e-3, stride=4
-                            500m : d=1280, H=20, L=24, W=128, seq=4096, B=1, accum=2, lr=6e-4, stride=4
-                            1b   : d=2048, H=32, L=20, W=128, seq=4096, B=1, accum=4, lr=4e-4, stride=4
-                            3b   : d=2560, H=40, L=36, W=128, seq=4096, B=1, accum=8, lr=3e-4, stride=4
+                            500m : d=1280, H=20, L=24, W=128, seq=4096, B=1, accum=2, lr=2e-4, stride=4
+                            1b   : d=2048, H=32, L=20, W=128, seq=4096, B=1, accum=4, lr=1.5e-4, stride=4
+                            3b   : d=2560, H=40, L=36, W=128, seq=4096, B=1, accum=8, lr=1e-4, stride=4
   --d <N>                 Model hidden dimension (overrides preset)
   --heads <N>             Number of attention heads (d/heads=64 recommended for SMEM64 fast path)
   --layers <N>            Number of Transformer layers
@@ -2211,9 +2211,9 @@ pub fn run_generic_bench_cli(args: &[String]) {
         match preset.as_str() {
             "38m"  => (512usize,  8usize,  12usize, 128usize, 4096usize, 1usize, 1usize, 2.0e-3f32, 3usize),
             "114m" => (768usize,  12usize, 16usize, 128usize, 4096usize, 1usize, 1usize, 1.5e-3f32, 4usize),
-            "500m" => (1280usize, 20usize, 24usize, 128usize, 4096usize, 1usize, 2usize, 6.0e-4f32, 4usize),
-            "1b"   => (2048usize, 32usize, 20usize, 128usize, 4096usize, 1usize, 4usize, 4.0e-4f32, 4usize),
-            "3b"   => (2560usize, 40usize, 36usize, 128usize, 4096usize, 1usize, 8usize, 3.0e-4f32, 4usize),
+            "500m" => (1280usize, 20usize, 24usize, 128usize, 4096usize, 1usize, 2usize, 2.0e-4f32, 4usize),
+            "1b"   => (2048usize, 32usize, 20usize, 128usize, 4096usize, 1usize, 4usize, 1.5e-4f32, 4usize),
+            "3b"   => (2560usize, 40usize, 36usize, 128usize, 4096usize, 1usize, 8usize, 1.0e-4f32, 4usize),
             other => {
                 eprintln!("Error: unknown --preset '{}' (expected: 38m, 114m, 500m, 1b, 3b)", other);
                 std::process::exit(1);

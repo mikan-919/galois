@@ -1741,7 +1741,9 @@ void* galois_cuda_malloc(size_t bytes) { return pool_alloc(bytes); }
 static inline void invalidate_w_bf16(const float* p);
 static inline void invalidate_all_w_bf16();
 
-void  galois_cuda_free(void* ptr) { pool_free(ptr); }
+static inline void evict_w_bf16(const void* p);
+
+void  galois_cuda_free(void* ptr) { evict_w_bf16(ptr); pool_free(ptr); }
 void  galois_cuda_memset_zero(void* ptr, size_t bytes) { cudaMemsetAsync(ptr, 0, bytes, 0); }
 void  galois_cuda_h2d(void* dst, const void* src, size_t bytes) { invalidate_w_bf16((const float*)dst); cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice); }
 void  galois_cuda_d2h(void* dst, const void* src, size_t bytes) { cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost); }
@@ -1785,6 +1787,24 @@ struct Bf16WCacheEntry {
 static Bf16WCacheEntry g_wcache[256];
 static int g_wcache_len = 0;
 static size_t g_wcache_bytes = 0;
+static __nv_bfloat16* g_bf16_w_tmp = nullptr;
+static size_t g_bf16_w_tmp_cap = 0;
+
+static inline void evict_w_bf16(const void* p) {
+    if (p == nullptr) return;
+    if ((const float*)p == g_bf16_w_src) {
+        g_bf16_w_valid = 0;
+        g_bf16_w_src = nullptr;
+    }
+    for (int i = 0; i < g_wcache_len; ++i) {
+        if (g_wcache[i].src == (const float*)p) {
+            cudaFree(g_wcache[i].bf16);
+            g_wcache_bytes -= g_wcache[i].n * sizeof(__nv_bfloat16);
+            g_wcache[i] = g_wcache[--g_wcache_len];
+            return;
+        }
+    }
+}
 
 static inline __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
     if (n >= 65536ULL) {
@@ -1808,7 +1828,7 @@ static inline __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
             }
         }
     }
-    __nv_bfloat16* bf_w = ensure_buf(g_bf16_a, g_bf16_a_cap, n);
+    __nv_bfloat16* bf_w = ensure_buf(g_bf16_w_tmp, g_bf16_w_tmp_cap, n);
     cast_f32_to_bf16(w, bf_w, n);
     return bf_w;
 }
@@ -1918,7 +1938,6 @@ void galois_cuda_ffn_relu2_fwd_bf16(const float* h2, const float* w1, const floa
                                     float* x2_inout, void* u_bf16_out, int rows, int d, int w) {
     const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
     __nv_bfloat16* bf_w1 = get_or_cast_w_bf16(w1, (size_t)w * d);
-    __nv_bfloat16* bf_w2 = get_or_cast_w_bf16(w2, (size_t)d * w);
     __nv_bfloat16* bf_h2 = ensure_buf(g_bf16_b, g_bf16_b_cap, (size_t)rows * d);
     cast_f32_to_bf16(h2, bf_h2, (size_t)rows * d);
 
@@ -1934,6 +1953,7 @@ void galois_cuda_ffn_relu2_fwd_bf16(const float* h2, const float* w1, const floa
         (const __nv_bfloat162*)u_bf16_out, (__nv_bfloat162*)act_bf16, n2);
 
     // x2_inout += act_bf16 @ w2^T (fused residual add via beta=1.0!)
+    __nv_bfloat16* bf_w2 = get_or_cast_w_bf16(w2, (size_t)d * w);
     cublasGemmEx(get_cublas(), CUBLAS_OP_T, CUBLAS_OP_N, d, rows, w, &alpha,
                  bf_w2, CUDA_R_16BF, w, act_bf16, CUDA_R_16BF, w, &beta1,
                  x2_inout, CUDA_R_32F, d, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
