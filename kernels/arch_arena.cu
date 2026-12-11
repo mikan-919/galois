@@ -1076,6 +1076,7 @@ __global__ void __launch_bounds__(256, 2) tri_delta_tpr_fwd_kernel(
     const float* __restrict__ beta,   // [B, T, H] in (0, 2)
     float* __restrict__ y,            // [B, T, H, 16]
     float* __restrict__ s_ckpt_f,     // [B*H, N_macro, 4096] packed bf16
+    float* __restrict__ surp_out,     // optional [B, T, H] Delta-Residual surprisal (nullable)
     int B, int T, int H
 ) {
     int bh = blockIdx.x;
@@ -1196,7 +1197,21 @@ __global__ void __launch_bounds__(256, 2) tri_delta_tpr_fwd_kernel(
         }
         __syncthreads();
 
-        // 6. Parallel output readout Y
+        // 6. Parallel output readout Y (+ optional Delta-Residual surprisal)
+        if (surp_out != nullptr) {
+            float uv = (m < clen) ? U_s[m][a] : 0.0f;
+            float fv = (m < clen) ? f_s[m][a] : 0.0f;
+            float un2 = uv * uv;
+            float fn2 = fv * fv;
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) {
+                un2 += __shfl_down_sync(0xffffffff, un2, sh, 16);
+                fn2 += __shfl_down_sync(0xffffffff, fn2, sh, 16);
+            }
+            if (m < clen && a == 0) {
+                surp_out[(size_t)(b * T + t0 + m) * H + h] = sqrtf(un2) / (sqrtf(fn2) + 1e-5f);
+            }
+        }
         if (m < clen) {
             float yv = Gamma_s[m] * H_s[m][a];
             for (int k = 0; k <= m; ++k) {
@@ -2702,6 +2717,263 @@ __global__ void __launch_bounds__(256, 2) bi_sparse_freeze_tpr_bwd_kernel(
     }
 }
 
+// =============================================================================
+// 4c. MES-TPR: Delta-Residual Overflow Bank + Zero-Projection Kronecker Attn
+//     O(1) ~ O(L) elastic memory sharing L2-normalized (r1, r2, q1, q2, f).
+// =============================================================================
+
+__global__ void kron_bank_select_kernel(
+    const float* __restrict__ surp,  // [B, T, H]
+    int* __restrict__ bank_pos,      // [B*H, T]
+    int* __restrict__ prefix_cnt,    // [B*H, T]
+    int* __restrict__ bank_len,      // [B*H]
+    float tau, int B, int T, int H
+) {
+    int bh = blockIdx.x;
+    int b = bh / H;
+    int h = bh % H;
+    int cnt = 0;
+    size_t bh_base = (size_t)bh * T;
+    for (int t = 0; t < T; ++t) {
+        float s = surp[(size_t)(b * T + t) * H + h];
+        if (s > tau) {
+            bank_pos[bh_base + cnt] = t;
+            ++cnt;
+        }
+        prefix_cnt[bh_base + t] = cnt;
+    }
+    bank_len[bh] = cnt;
+}
+
+__global__ void __launch_bounds__(256, 2) kron_overflow_attn_fwd_kernel(
+    const float* __restrict__ r1,        // [B, T, H, 16]
+    const float* __restrict__ r2,        // [B, T, H, 16]
+    const float* __restrict__ q1,        // [B, T, H, 16]
+    const float* __restrict__ q2,        // [B, T, H, 16]
+    const float* __restrict__ f,         // [B, T, H, 16]
+    const float* __restrict__ y_base,    // [B, T, H, 16]
+    const float* __restrict__ alpha_raw, // [B, T, H]
+    const int* __restrict__ bank_pos,    // [B*H, T]
+    const int* __restrict__ prefix_cnt,  // [B*H, T]
+    float* __restrict__ y_out,           // [B, T, H, 16]
+    float* __restrict__ o_bank,          // [B, T, H, 16]
+    float* __restrict__ lse,             // [B, T, H]
+    float alpha_bias, int cap, int B, int T, int H
+) {
+    int q_tile = blockIdx.x;
+    int bh = blockIdx.y;
+    int b = bh / H;
+    int h = bh % H;
+    int tid = threadIdx.x;
+    int m = tid >> 4; // 0..15 query row
+    int a = tid & 15; // 0..15 head dim
+    int D = H * 16;
+    int t0 = q_tile * 16;
+    int qlen = min(16, T - t0);
+    if (qlen <= 0) return;
+
+    size_t bh_base = (size_t)bh * T;
+    int blk_m_end = prefix_cnt[bh_base + (t0 + qlen - 1)];
+    int first_end = prefix_cnt[bh_base + t0];
+    int blk_m_start = (cap > 0 && first_end > cap) ? (first_end - cap) : 0;
+
+    float q1_reg = 0.0f, q2_reg = 0.0f;
+    int my_m_end = 0, my_m_start = 0;
+    if (m < qlen) {
+        size_t q_off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+        q1_reg = q1[q_off];
+        q2_reg = q2[q_off];
+        my_m_end = prefix_cnt[bh_base + (t0 + m)];
+        my_m_start = (cap > 0 && my_m_end > cap) ? (my_m_end - cap) : 0;
+    }
+
+    // Softmax-1 (virtual zero-sink at score=0, value=0)
+    float m_max = 0.0f;
+    float l_sum = 1.0f;
+    float o_acc = 0.0f;
+
+    __shared__ float r1_s[16][16], r2_s[16][16], f_s[16][16];
+
+    for (int k0 = blk_m_start; k0 < blk_m_end; k0 += 16) {
+        int klen = min(16, blk_m_end - k0);
+        if (m < klen) {
+            int pos = bank_pos[bh_base + (k0 + m)];
+            size_t k_off = ((size_t)(b * T + pos) * D) + h * 16 + a;
+            r1_s[m][a] = r1[k_off];
+            r2_s[m][a] = r2[k_off];
+            f_s[m][a]  = f[k_off];
+        }
+        __syncthreads();
+
+        for (int k = 0; k < klen; ++k) {
+            int j_idx = k0 + k;
+            float c1 = q1_reg * r1_s[k][a];
+            float c2 = q2_reg * r2_s[k][a];
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) {
+                c1 += __shfl_xor_sync(0xffffffff, c1, sh, 16);
+                c2 += __shfl_xor_sync(0xffffffff, c2, sh, 16);
+            }
+            if (m < qlen && j_idx >= my_m_start && j_idx < my_m_end) {
+                float score = 16.0f * c1 * c2;
+                float m_new = fmaxf(m_max, score);
+                float exp_old = expf(m_max - m_new);
+                float exp_s = expf(score - m_new);
+                l_sum = l_sum * exp_old + exp_s;
+                o_acc = o_acc * exp_old + exp_s * f_s[k][a];
+                m_max = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (m < qlen) {
+        size_t q_off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+        size_t bth = (size_t)(b * T + t0 + m) * H + h;
+        float o_val = o_acc / l_sum;
+        float lse_val = m_max + logf(l_sum);
+        float a_raw = alpha_raw[bth];
+        float alpha = 1.0f / (1.0f + expf(-(a_raw + alpha_bias)));
+        o_bank[q_off] = o_val;
+        y_out[q_off] = y_base[q_off] + alpha * o_val;
+        if (a == 0) {
+            lse[bth] = lse_val;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) kron_overflow_attn_bwd_kernel(
+    const float* __restrict__ r1,        // [B, T, H, 16]
+    const float* __restrict__ r2,        // [B, T, H, 16]
+    const float* __restrict__ q1,        // [B, T, H, 16]
+    const float* __restrict__ q2,        // [B, T, H, 16]
+    const float* __restrict__ f,         // [B, T, H, 16]
+    const float* __restrict__ alpha_raw, // [B, T, H]
+    const float* __restrict__ o_bank,    // [B, T, H, 16]
+    const float* __restrict__ lse,       // [B, T, H]
+    const int* __restrict__ bank_pos,    // [B*H, T]
+    const int* __restrict__ prefix_cnt,  // [B*H, T]
+    const float* __restrict__ dy,        // [B, T, H, 16]
+    float* __restrict__ dr1,             // [B, T, H, 16] (accumulated via atomicAdd)
+    float* __restrict__ dr2,             // [B, T, H, 16] (accumulated via atomicAdd)
+    float* __restrict__ dq1,             // [B, T, H, 16] (accumulated in-place)
+    float* __restrict__ dq2,             // [B, T, H, 16] (accumulated in-place)
+    float* __restrict__ df,              // [B, T, H, 16] (accumulated via atomicAdd)
+    float* __restrict__ dalpha_raw,      // [B, T, H] (written)
+    float alpha_bias, int cap, int B, int T, int H
+) {
+    int q_tile = blockIdx.x;
+    int bh = blockIdx.y;
+    int b = bh / H;
+    int h = bh % H;
+    int tid = threadIdx.x;
+    int m = tid >> 4;
+    int a = tid & 15;
+    int D = H * 16;
+    int t0 = q_tile * 16;
+    int qlen = min(16, T - t0);
+    if (qlen <= 0) return;
+
+    size_t bh_base = (size_t)bh * T;
+    int blk_m_end = prefix_cnt[bh_base + (t0 + qlen - 1)];
+    int first_end = prefix_cnt[bh_base + t0];
+    int blk_m_start = (cap > 0 && first_end > cap) ? (first_end - cap) : 0;
+
+    float q1_reg = 0.0f, q2_reg = 0.0f, do_reg = 0.0f;
+    float lse_reg = 0.0f, D_reg = 0.0f, dalpha_val = 0.0f;
+    int my_m_end = 0, my_m_start = 0;
+
+    float dy_o_part = 0.0f;
+    float alpha = 0.0f;
+    if (m < qlen) {
+        size_t q_off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+        size_t bth = (size_t)(b * T + t0 + m) * H + h;
+        q1_reg = q1[q_off];
+        q2_reg = q2[q_off];
+        float dy_v = dy[q_off];
+        float o_v = o_bank[q_off];
+        float a_raw = alpha_raw[bth];
+        alpha = 1.0f / (1.0f + expf(-(a_raw + alpha_bias)));
+        do_reg = alpha * dy_v;
+        dy_o_part = dy_v * o_v;
+        lse_reg = lse[bth];
+        my_m_end = prefix_cnt[bh_base + (t0 + m)];
+        my_m_start = (cap > 0 && my_m_end > cap) ? (my_m_end - cap) : 0;
+    }
+    #pragma unroll
+    for (int sh = 8; sh > 0; sh >>= 1) {
+        dy_o_part += __shfl_xor_sync(0xffffffff, dy_o_part, sh, 16);
+    }
+    if (m < qlen) {
+        dalpha_val = dy_o_part * alpha * (1.0f - alpha);
+        D_reg = alpha * dy_o_part;
+    }
+
+    float dq1_acc = 0.0f, dq2_acc = 0.0f;
+
+    __shared__ float r1_s[16][16], r2_s[16][16], f_s[16][16];
+    __shared__ float dr1_s[16][16], dr2_s[16][16], df_s[16][16];
+
+    for (int k0 = blk_m_start; k0 < blk_m_end; k0 += 16) {
+        int klen = min(16, blk_m_end - k0);
+        if (m < klen) {
+            int pos = bank_pos[bh_base + (k0 + m)];
+            size_t k_off = ((size_t)(b * T + pos) * D) + h * 16 + a;
+            r1_s[m][a] = r1[k_off];
+            r2_s[m][a] = r2[k_off];
+            f_s[m][a]  = f[k_off];
+        }
+        dr1_s[m][a] = 0.0f;
+        dr2_s[m][a] = 0.0f;
+        df_s[m][a]  = 0.0f;
+        __syncthreads();
+
+        for (int k = 0; k < klen; ++k) {
+            int j_idx = k0 + k;
+            float c1 = q1_reg * r1_s[k][a];
+            float c2 = q2_reg * r2_s[k][a];
+            float dof = do_reg * f_s[k][a];
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) {
+                c1  += __shfl_xor_sync(0xffffffff, c1,  sh, 16);
+                c2  += __shfl_xor_sync(0xffffffff, c2,  sh, 16);
+                dof += __shfl_xor_sync(0xffffffff, dof, sh, 16);
+            }
+            if (m < qlen && j_idx >= my_m_start && j_idx < my_m_end) {
+                float score = 16.0f * c1 * c2;
+                float p = expf(score - lse_reg);
+                float ds = p * (dof - D_reg);
+                float dc1 = 16.0f * ds * c2;
+                float dc2 = 16.0f * ds * c1;
+                dq1_acc += dc1 * r1_s[k][a];
+                dq2_acc += dc2 * r2_s[k][a];
+                atomicAdd(&dr1_s[k][a], dc1 * q1_reg);
+                atomicAdd(&dr2_s[k][a], dc2 * q2_reg);
+                atomicAdd(&df_s[k][a],  p * do_reg);
+            }
+        }
+        __syncthreads();
+
+        if (m < klen) {
+            int pos = bank_pos[bh_base + (k0 + m)];
+            size_t g_off = ((size_t)(b * T + pos) * D) + h * 16 + a;
+            atomicAdd(&dr1[g_off], dr1_s[m][a]);
+            atomicAdd(&dr2[g_off], dr2_s[m][a]);
+            atomicAdd(&df[g_off],  df_s[m][a]);
+        }
+        __syncthreads();
+    }
+
+    if (m < qlen) {
+        size_t q_off = ((size_t)(b * T + t0 + m) * D) + h * 16 + a;
+        dq1[q_off] += dq1_acc;
+        dq2[q_off] += dq2_acc;
+        if (a == 0) {
+            dalpha_raw[(size_t)(b * T + t0 + m) * H + h] = dalpha_val;
+        }
+    }
+}
+
 void galois_cuda_tpr_prep_fwd_f32(
     const float* proj, const float* gates_raw,
     float* r1, float* r1_inv, float* r2, float* r2_inv,
@@ -2756,7 +3028,44 @@ void galois_cuda_tri_delta_tpr_fwd_f32(
     const float* gamma, const float* beta, float* y, float* s_ckpt,
     int B, int T, int H
 ) {
-    tri_delta_tpr_fwd_kernel<<<B * H, 256>>>(r1, r2, q1, q2, f, gamma, beta, y, s_ckpt, B, T, H);
+    tri_delta_tpr_fwd_kernel<<<B * H, 256>>>(r1, r2, q1, q2, f, gamma, beta, y, s_ckpt, nullptr, B, T, H);
+}
+
+void galois_cuda_tri_delta_tpr_fwd_surp_f32(
+    const float* r1, const float* r2, const float* q1, const float* q2, const float* f,
+    const float* gamma, const float* beta, float* y, float* s_ckpt, float* surp_out,
+    int B, int T, int H
+) {
+    tri_delta_tpr_fwd_kernel<<<B * H, 256>>>(r1, r2, q1, q2, f, gamma, beta, y, s_ckpt, surp_out, B, T, H);
+}
+
+void galois_cuda_kron_overflow_fwd_f32(
+    const float* r1, const float* r2, const float* q1, const float* q2, const float* f,
+    const float* y_base, const float* alpha_raw, const float* surp,
+    float* y_out, float* o_bank, float* lse,
+    int* bank_pos, int* prefix_cnt, int* bank_len,
+    float tau, float alpha_bias, int cap, int B, int T, int H
+) {
+    kron_bank_select_kernel<<<B * H, 1>>>(surp, bank_pos, prefix_cnt, bank_len, tau, B, T, H);
+    dim3 grid((T + 15) / 16, B * H);
+    kron_overflow_attn_fwd_kernel<<<grid, 256>>>(
+        r1, r2, q1, q2, f, y_base, alpha_raw, bank_pos, prefix_cnt,
+        y_out, o_bank, lse, alpha_bias, cap, B, T, H
+    );
+}
+
+void galois_cuda_kron_overflow_bwd_f32(
+    const float* r1, const float* r2, const float* q1, const float* q2, const float* f,
+    const float* alpha_raw, const float* o_bank, const float* lse,
+    const int* bank_pos, const int* prefix_cnt, const float* dy,
+    float* dr1, float* dr2, float* dq1, float* dq2, float* df, float* dalpha_raw,
+    float alpha_bias, int cap, int B, int T, int H
+) {
+    dim3 grid((T + 15) / 16, B * H);
+    kron_overflow_attn_bwd_kernel<<<grid, 256>>>(
+        r1, r2, q1, q2, f, alpha_raw, o_bank, lse, bank_pos, prefix_cnt, dy,
+        dr1, dr2, dq1, dq2, df, dalpha_raw, alpha_bias, cap, B, T, H
+    );
 }
 
 void galois_cuda_tri_delta_tpr_bwd_f32(

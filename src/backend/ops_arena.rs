@@ -388,6 +388,86 @@ pub fn tri_delta_tpr_bwd(
     (dr1, dr2, dq1, dq2, df, dgamma, dbeta)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn tri_delta_tpr_fwd_surp(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
+    b: usize, t: usize, h: usize,
+) -> (Buf, Buf, Buf) {
+    let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
+    let n_macro = (n_c + 1) / 2;
+    let mut y = Buf::uninit(b * t * h * 16);
+    let mut s_ckpt = Buf::uninit((b * h * n_macro * 4096 + 1) / 2);
+    let mut surp = Buf::uninit(b * t * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_tri_delta_tpr_fwd_surp_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(), y.as_mut_ptr(), s_ckpt.as_mut_ptr(),
+            surp.as_mut_ptr(), b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, gamma, beta, &mut y, &mut s_ckpt, &mut surp); }
+    (y, s_ckpt, surp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kron_overflow_fwd(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf,
+    y_base: &Buf, alpha_raw: &Buf, surp: &Buf,
+    tau: f32, alpha_bias: f32, cap: usize, b: usize, t: usize, h: usize,
+) -> (Buf, Buf, Buf, Buf, Buf, Buf) {
+    let total = b * t * h * 16;
+    let mut y_out = Buf::uninit(total);
+    let mut o_bank = Buf::uninit(total);
+    let mut lse = Buf::uninit(b * t * h);
+    let mut bank_pos = Buf::uninit(b * h * t);
+    let mut prefix_cnt = Buf::uninit(b * h * t);
+    let mut bank_len = Buf::uninit(b * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kron_overflow_fwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            y_base.as_ptr(), alpha_raw.as_ptr(), surp.as_ptr(),
+            y_out.as_mut_ptr(), o_bank.as_mut_ptr(), lse.as_mut_ptr(),
+            bank_pos.as_mut_ptr() as *mut i32,
+            prefix_cnt.as_mut_ptr() as *mut i32,
+            bank_len.as_mut_ptr() as *mut i32,
+            tau, alpha_bias, cap as i32, b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, y_base, alpha_raw, surp, tau, alpha_bias, cap, &mut y_out, &mut o_bank, &mut lse, &mut bank_pos, &mut prefix_cnt, &mut bank_len); }
+    (y_out, o_bank, lse, bank_pos, prefix_cnt, bank_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kron_overflow_bwd_accum(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf,
+    alpha_raw: &Buf, o_bank: &Buf, lse: &Buf,
+    bank_pos: &Buf, prefix_cnt: &Buf, dy: &Buf,
+    dr1: &mut Buf, dr2: &mut Buf, dq1: &mut Buf, dq2: &mut Buf, df: &mut Buf,
+    alpha_bias: f32, cap: usize, b: usize, t: usize, h: usize,
+) -> Buf {
+    let mut dalpha_raw = Buf::uninit(b * t * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_kron_overflow_bwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            alpha_raw.as_ptr(), o_bank.as_ptr(), lse.as_ptr(),
+            bank_pos.as_ptr() as *const i32,
+            prefix_cnt.as_ptr() as *const i32,
+            dy.as_ptr(),
+            dr1.as_mut_ptr(), dr2.as_mut_ptr(), dq1.as_mut_ptr(), dq2.as_mut_ptr(), df.as_mut_ptr(),
+            dalpha_raw.as_mut_ptr(),
+            alpha_bias, cap as i32, b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, alpha_raw, o_bank, lse, bank_pos, prefix_cnt, dy, dr1, dr2, dq1, dq2, df, alpha_bias, cap, &mut dalpha_raw); }
+    dalpha_raw
+}
+
 // =============================================================================
 // 5. WS-DPS: Warp-Shift Differentiable Pushdown Scan (D=32)
 // =============================================================================

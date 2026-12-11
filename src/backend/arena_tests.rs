@@ -380,3 +380,83 @@ fn test_ws_dps_gradcheck() {
         dot_f32(&y.to_vec(), &w_v)
     });
 }
+
+#[test]
+fn test_mes_tpr_gradcheck() {
+    let mut rng = Rng::new(707);
+    let (b, t, h) = (2, 37, 2); // crosses Q_TILE=16 and TPR_CHUNK=16 boundaries!
+    let n = b * t * h * 16;
+    let norm16 = |mut v: Vec<f32>| -> Vec<f32> {
+        for ch in v.chunks_exact_mut(16) {
+            let s = ch.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for x in ch.iter_mut() { *x /= s; }
+        }
+        v
+    };
+    let r1_v = norm16(rng.normal_buf(n, 1.0).to_vec());
+    let r2_v = norm16(rng.normal_buf(n, 1.0).to_vec());
+    let q1_v = norm16(rng.normal_buf(n, 1.0).to_vec());
+    let q2_v = norm16(rng.normal_buf(n, 1.0).to_vec());
+    let f_v = rng.normal_buf(n, 0.5).to_vec();
+    let ybase_v = rng.normal_buf(n, 0.4).to_vec();
+    let araw_v = rng.normal_buf(b * t * h, 0.8).to_vec();
+    // Fixed surprisal values spanning above/below tau=0.45
+    let surp_v: Vec<f32> = (0..b * t * h)
+        .map(|i| ((i * 37 + 11) % 100) as f32 / 100.0)
+        .collect();
+    let dy_v = rng.normal_buf(n, 0.5).to_vec();
+
+    let (r1, r2, q1, q2, f, ybase, araw, surp, dy) = (
+        Buf::from_slice(&r1_v), Buf::from_slice(&r2_v),
+        Buf::from_slice(&q1_v), Buf::from_slice(&q2_v),
+        Buf::from_slice(&f_v), Buf::from_slice(&ybase_v),
+        Buf::from_slice(&araw_v), Buf::from_slice(&surp_v),
+        Buf::from_slice(&dy_v),
+    );
+
+    // Test both bounded cap=7 (O(1) sliding overflow bank) and cap=0 (full O(L) overflow bank)
+    for &cap in &[7usize, 0usize] {
+        let tau = 0.45f32;
+        let alpha_bias = -1.2f32;
+        let (_y_out, o_bank, lse, bank_pos, prefix_cnt, _bank_len) = kron_overflow_fwd(
+            &r1, &r2, &q1, &q2, &f, &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h,
+        );
+        let mut dr1 = Buf::zeros(n);
+        let mut dr2 = Buf::zeros(n);
+        let mut dq1 = Buf::zeros(n);
+        let mut dq2 = Buf::zeros(n);
+        let mut df = Buf::zeros(n);
+        let dalpha = kron_overflow_bwd_accum(
+            &r1, &r2, &q1, &q2, &f, &araw, &o_bank, &lse, &bank_pos, &prefix_cnt, &dy,
+            &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, alpha_bias, cap, b, t, h,
+        );
+
+        let idxs = [3, 67, 515, 1122, n - 9];
+        let a_idxs = [0, 7, 35, 73, b * t * h - 1];
+        let tag = if cap == 0 { "mes_tpr_OL" } else { "mes_tpr_cap7" };
+        check_fd(&format!("{}.dr1", tag), &r1_v, &dr1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&Buf::from_slice(x), &r2, &q1, &q2, &f, &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dr2", tag), &r2_v, &dr2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&r1, &Buf::from_slice(x), &q1, &q2, &f, &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dq1", tag), &q1_v, &dq1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&r1, &r2, &Buf::from_slice(x), &q2, &f, &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dq2", tag), &q2_v, &dq2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&r1, &r2, &q1, &Buf::from_slice(x), &f, &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.df", tag), &f_v, &df.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&r1, &r2, &q1, &q2, &Buf::from_slice(x), &ybase, &araw, &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dalpha", tag), &araw_v, &dalpha.to_vec(), &a_idxs, 1e-3, 1.5e-2, |x| {
+            let (y, ..) = kron_overflow_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &Buf::from_slice(x), &surp, tau, alpha_bias, cap, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+    }
+}

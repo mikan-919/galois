@@ -447,6 +447,26 @@
             gamma: *const f32, beta: *const f32, y: *mut f32, s_ckpt: *mut f32,
             b: i32, t: i32, h: i32,
         );
+        pub fn galois_cuda_tri_delta_tpr_fwd_surp_f32(
+            r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
+            gamma: *const f32, beta: *const f32, y: *mut f32, s_ckpt: *mut f32,
+            surp_out: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_kron_overflow_fwd_f32(
+            r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
+            y_base: *const f32, alpha_raw: *const f32, surp: *const f32,
+            y_out: *mut f32, o_bank: *mut f32, lse: *mut f32,
+            bank_pos: *mut i32, prefix_cnt: *mut i32, bank_len: *mut i32,
+            tau: f32, alpha_bias: f32, cap: i32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_kron_overflow_bwd_f32(
+            r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
+            alpha_raw: *const f32, o_bank: *const f32, lse: *const f32,
+            bank_pos: *const i32, prefix_cnt: *const i32, dy: *const f32,
+            dr1: *mut f32, dr2: *mut f32, dq1: *mut f32, dq2: *mut f32, df: *mut f32,
+            dalpha_raw: *mut f32,
+            alpha_bias: f32, cap: i32, b: i32, t: i32, h: i32,
+        );
         pub fn galois_cuda_tri_delta_tpr_bwd_f32(
             r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
             gamma: *const f32, beta: *const f32, s_ckpt: *const f32, dy: *const f32,

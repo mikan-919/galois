@@ -52,6 +52,7 @@ enum LayerKind {
     Crea,
     Asqe { k_max: usize, tau: f32 },
     TriDeltaTpr { r2_act: u8, out_gate: bool, use_conv: bool, topk: u8, freeze: bool },
+    MesTpr { topk: u8, tau: f32, cap: usize },
     WsDps,
     Mla { kv_rank: usize },
 }
@@ -133,6 +134,13 @@ enum MixerTape {
         y_norm: Option<Buf>,
         og_logits: Option<Buf>,
     },
+    MesTpr {
+        r1: Buf, r1_inv: Buf, r2: Buf, r2_inv: Buf,
+        q1: Buf, q1_inv: Buf, q2: Buf, q2_inv: Buf,
+        f: Buf, gamma: Buf, beta: Buf, s_ckpt: Buf,
+        alpha_raw: Buf, o_bank: Buf, lse: Buf,
+        bank_pos: Buf, prefix_cnt: Buf, bank_len: Buf,
+    },
     WsDps {
         v: Buf, gates_raw: Buf, s_ckpt: Buf,
     },
@@ -180,6 +188,10 @@ fn layer_mixer_params(kind: LayerKind, d: usize, h: usize) -> usize {
             5 * d * d + d * (2 * h_tpr) + d * d
                 + if out_gate { 16 + d * h_tpr } else { 0 }
                 + if use_conv { 6 * d } else { 0 }
+        }
+        LayerKind::MesTpr { .. } => {
+            let h_tpr = d / 16;
+            5 * d * d + d * (2 * h_tpr) + d * h_tpr + d * d
         }
         LayerKind::WsDps => d * d + d * (3 * h) + d * d,
         LayerKind::Mla { kv_rank } => 2 * d * d + 3 * d * kv_rank + kv_rank + 2 * hd,
@@ -269,6 +281,16 @@ impl ArenaLM {
                         y_norm, None,
                         Some(Param::new(rng.normal_buf(dim * 2 * h_tpr, 0.1 * std_d))),
                         w_og, conv_w, conv_s,
+                    )
+                }
+                LayerKind::MesTpr { .. } => {
+                    let h_tpr = dim / 16;
+                    (
+                        Param::new(rng.normal_buf(dim * 5 * dim, std_d)),
+                        None, None,
+                        Some(Param::new(rng.normal_buf(dim * 2 * h_tpr, 0.1 * std_d))),
+                        Some(Param::new(rng.normal_buf(dim * h_tpr, 0.1 * std_d))),
+                        None, None,
                     )
                 }
                 LayerKind::WsDps => (
@@ -504,6 +526,25 @@ impl ArenaLM {
                             y_pre: None, y_norm: None, og_logits: None,
                         })
                     }
+                }
+                LayerKind::MesTpr { topk, tau, cap } => {
+                    let h_tpr = d / 16;
+                    let proj = backend::linear(&h1, &blk.w_main.w, rows, d, 5 * d);
+                    let gates_raw = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr);
+                    let alpha_raw = backend::linear(&h1, &blk.extra2.as_ref().unwrap().w, rows, d, h_tpr);
+                    let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta) =
+                        backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr, 1, topk);
+                    let (y_base, s_ckpt, surp) =
+                        backend::tri_delta_tpr_fwd_surp(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr);
+                    let (y_out, o_bank, lse, bank_pos, prefix_cnt, bank_len) = backend::kron_overflow_fwd(
+                        &r1, &r2, &q1, &q2, &f, &y_base, &alpha_raw, &surp,
+                        tau, -2.0, cap, batch, seq_len, h_tpr,
+                    );
+                    (y_out, MixerTape::MesTpr {
+                        r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv,
+                        f, gamma, beta, s_ckpt,
+                        alpha_raw, o_bank, lse, bank_pos, prefix_cnt, bank_len,
+                    })
                 }
                 LayerKind::WsDps => {
                     let v = backend::linear(&h1, &blk.w_main.w, rows, d, d);
@@ -747,6 +788,31 @@ impl ArenaLM {
                     }
                     dh1
                 }
+                (LayerKind::MesTpr { topk, cap, .. }, MixerTape::MesTpr {
+                    r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv,
+                    f, gamma, beta, s_ckpt,
+                    alpha_raw, o_bank, lse, bank_pos, prefix_cnt, ..
+                }) => {
+                    let h_tpr = d / 16;
+                    let (mut dr1_n, mut dr2_n, mut dq1_n, mut dq2_n, mut df, dgam, dbet) =
+                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, &do_post, batch, seq_len, h_tpr);
+                    let dalpha_raw = backend::kron_overflow_bwd_accum(
+                        r1, r2, q1, q2, f, alpha_raw, o_bank, lse, bank_pos, prefix_cnt, &do_post,
+                        &mut dr1_n, &mut dr2_n, &mut dq1_n, &mut dq2_n, &mut df,
+                        -2.0, *cap, batch, seq_len, h_tpr,
+                    );
+                    let (dproj, dgates) = backend::tpr_prep_bwd(
+                        r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
+                        &dr1_n, &dr2_n, &dq1_n, &dq2_n, &df, &dgam, &dbet, rows, h_tpr, 1, *topk,
+                    );
+                    let dh_proj = backend::linear_backward(&dproj, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 5 * d);
+                    let gw = blk.extra1.as_mut().unwrap();
+                    let dh_g = backend::linear_backward(&dgates, &tp.h1, &gw.w, &mut gw.g, rows, d, 2 * h_tpr);
+                    let aw = blk.extra2.as_mut().unwrap();
+                    let dh_a = backend::linear_backward(&dalpha_raw, &tp.h1, &aw.w, &mut aw.g, rows, d, h_tpr);
+                    let dh_pg = backend::axpy(&dh_proj, &dh_g, 1.0);
+                    backend::axpy(&dh_pg, &dh_a, 1.0)
+                }
                 (LayerKind::WsDps, MixerTape::WsDps { v, gates_raw, s_ckpt }) => {
                     let (dv, dgates) = backend::ws_dps_bwd(v, gates_raw, s_ckpt, &do_post, batch, seq_len, h, hd);
                     let dh1 = backend::linear_backward(&dv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, d);
@@ -866,7 +932,22 @@ impl ArenaLM {
     }
 
     fn eval_masked(&self, tokens: &[usize], targets: &[Option<usize>], batch: usize, seq_len: usize) -> (f32, f32) {
-        let (logits, _, _, _, avg_depth) = self.forward_logits(tokens, batch, seq_len);
+        let (acc, depth, _) = self.eval_masked_with_bank(tokens, targets, batch, seq_len);
+        (acc, depth)
+    }
+
+    fn set_mes_tpr_knobs(&mut self, tau: f32, cap: usize) {
+        for blk in &mut self.blocks {
+            if let LayerKind::MesTpr { tau: ref mut t, cap: ref mut c, .. } = blk.kind {
+                *t = tau;
+                *c = cap;
+            }
+        }
+    }
+
+    /// Evaluates masked accuracy and returns (acc, avg_depth, avg_effective_bank_fraction_of_L).
+    fn eval_masked_with_bank(&self, tokens: &[usize], targets: &[Option<usize>], batch: usize, seq_len: usize) -> (f32, f32, f32) {
+        let (logits, _, _, tapes, avg_depth) = self.forward_logits(tokens, batch, seq_len);
         let lv = logits.to_vec();
         let v = self.out_vocab;
         let mut correct = 0usize;
@@ -883,7 +964,23 @@ impl ArenaLM {
                 count += 1;
             }
         }
-        (correct as f32 / count.max(1) as f32, avg_depth)
+        let mut bank_frac_sum = 0.0f64;
+        let mut bank_layers = 0usize;
+        for (blk, tp) in self.blocks.iter().zip(tapes.iter()) {
+            if let (LayerKind::MesTpr { cap, .. }, MixerTape::MesTpr { bank_len, .. }) = (blk.kind, &tp.mixer) {
+                let raw = bank_len.to_vec();
+                let mut eff_sum = 0.0f64;
+                for &bits_f in &raw {
+                    let bl = bits_f.to_bits() as i32;
+                    let eff = if cap > 0 { bl.min(cap as i32) } else { bl } as f64;
+                    eff_sum += eff;
+                }
+                bank_frac_sum += (eff_sum / raw.len().max(1) as f64) / (seq_len as f64);
+                bank_layers += 1;
+            }
+        }
+        let avg_bank_frac = if bank_layers > 0 { (bank_frac_sum / bank_layers as f64) as f32 } else { 0.0 };
+        (correct as f32 / count.max(1) as f32, avg_depth, avg_bank_frac)
     }
 }
 
@@ -1227,6 +1324,16 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("BiSparse WY (k=4, 6.25%)",  make_full(bs_k4, false)),
             ("BiSparse-Freeze (k=4)",     make_full(bs_f4, false)),
             ("BiSparse-Freeze (k=2)",     make_full(bs_f2, false)),
+        ]
+    } else if suite == "mes-tpr" {
+        let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let mes_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64 };
+        let mes_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64 };
+        vec![
+            ("TD-TPR Dense (O1)",         make_full(TPR_DEFAULT, false)),
+            ("BiSparse WY (k=4, O1)",     make_full(bs_k4, false)),
+            ("MES-TPR Dense (c=64)",      make_full(mes_dense, false)),
+            ("MES-TPR BiSparse (k=4)",    make_full(mes_k4, false)),
         ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
@@ -1738,6 +1845,211 @@ fn run_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, tra
     }
 }
 
+/// Hard-MQAR (Extreme Capacity & 16x Length Extrapolation NIAH):
+/// 256 distinct keys x 8 distinct values = 2048 atomic KV tokens (0..2048)
+/// + 16 haystack distractors (2048..2064) + 256 queries (2064..2320) = 2320 vocab.
+/// Output head = 8 classes (random chance = 12.50%).
+fn gen_hard_mqar_batch(
+    rng: &mut Rng,
+    batch: usize,
+    seq_len: usize,
+    n_kv: usize,
+    n_q: usize,
+    scatter_queries: bool,
+) -> (Vec<usize>, Vec<Option<usize>>) {
+    const N_KEYS: usize = 256;
+    const N_VALS: usize = 8;
+    const DIST_BASE: usize = N_KEYS * N_VALS; // 2048
+    const Q_BASE: usize = DIST_BASE + 16;     // 2064
+    assert!(seq_len >= n_kv + n_q, "seq_len too small for n_kv + n_q");
+    assert!(n_kv <= N_KEYS && n_q <= n_kv);
+    let mut toks = vec![0usize; batch * seq_len];
+    let mut tgts = vec![None; batch * seq_len];
+    for b in 0..batch {
+        let base = b * seq_len;
+        let mut keys: Vec<usize> = (0..N_KEYS).collect();
+        for i in 0..n_kv {
+            let j = i + (rng.next_u64() as usize % (N_KEYS - i));
+            keys.swap(i, j);
+        }
+        let mut vals = Vec::with_capacity(n_kv);
+        for _ in 0..n_kv {
+            vals.push((rng.next_u64() as usize) % N_VALS);
+        }
+        for t in 0..seq_len {
+            toks[base + t] = DIST_BASE + ((rng.next_u64() as usize) % 16);
+        }
+        for i in 0..n_kv {
+            toks[base + i] = keys[i] * N_VALS + vals[i];
+        }
+        let mut q_idx: Vec<usize> = (0..n_kv).collect();
+        for i in 0..n_q {
+            let j = i + (rng.next_u64() as usize % (n_kv - i));
+            q_idx.swap(i, j);
+        }
+        if scatter_queries {
+            let n_slots = seq_len - n_kv;
+            let mut slot_ids: Vec<usize> = (0..n_slots).collect();
+            for j in 0..n_q {
+                let r = j + (rng.next_u64() as usize % (n_slots - j));
+                slot_ids.swap(j, r);
+            }
+            for j in 0..n_q {
+                let pos = n_kv + slot_ids[j];
+                let idx = q_idx[j];
+                toks[base + pos] = Q_BASE + keys[idx];
+                tgts[base + pos] = Some(vals[idx]);
+            }
+        } else {
+            let q_start = seq_len - n_q;
+            for j in 0..n_q {
+                let idx = q_idx[j];
+                toks[base + q_start + j] = Q_BASE + keys[idx];
+                tgts[base + q_start + j] = Some(vals[idx]);
+            }
+        }
+    }
+    (toks, tgts)
+}
+
+fn run_hard_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+    let n_kv_train = 64usize;
+    let n_q_train = 32usize;
+    let head_dim = dim / n_heads;
+    let mla_rank = (dim / 4).max(32);
+    let make_full = |k: LayerKind, rope: bool| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, rope, fd)).collect()
+    };
+    let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
+    let mla = LayerKind::Mla { kv_rank: mla_rank };
+    let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+    let mes_tpr_dense = LayerKind::MesTpr { topk: 0, tau: 0.5, cap: 64 };
+    let mes_tpr_k4 = LayerKind::MesTpr { topk: 4, tau: 0.5, cap: 64 };
+
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>, bool)> = vec![
+        ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true), false),
+        ("NoPE MLA (Full, r=32)",    make_full(mla, false),                false),
+        ("MES-KV (Full, O1 c=128)",  make_full(mes, true),                 false),
+        ("TD-TPR Dense (O1)",        make_full(TPR_DEFAULT, false),        false),
+        ("BiSparse WY (k=4, O1)",    make_full(bs_k4, false),              false),
+        ("MES-TPR Dense (c=64)",     make_full(mes_tpr_dense, false),      true),
+        ("MES-TPR BiSparse (k=4)",   make_full(mes_tpr_k4, false),         true),
+    ];
+
+    // Eval scenarios: (label, seq_len, n_kv, n_q, eval_batch, n_batches, scatter)
+    let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
+        ("ID 512/64",   train_len, 64,  32, 16, 2, true),
+        ("OOD 2K/128",  2048,      128, 32,  4, 4, false),
+        ("OOD 4K/192",  4096,      192, 32,  2, 4, false),
+        ("OOD 8K/256*", 8192,      256, 32,  1, 8, false),
+    ];
+
+    println!("\n================================================================================================================");
+    println!("  HARD-MQAR / EXTREME NIAH BENCHMARK (d={}, H={}, hd={}, L={}, train L={}, KV={}, Q={}, B={}, {} steps)",
+        dim, n_heads, head_dim, n_layers, train_len, n_kv_train, n_q_train, batch, steps);
+    println!("  Vocab=2320 (256 keys x 8 values atomic KV, 16 distractors, 256 queries), Random = 12.50%");
+    println!("  OOD 8K/256* saturates 100% of 16x16=256 TPR state slots (8x hd={} rank, 16x train length!)", head_dim);
+    println!("================================================================================================================");
+
+    let mut summary: Vec<(String, f64, f64, Vec<f32>)> = Vec::new();
+    let mut sweep_rows: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
+
+    for (label, layer_cfg, do_sweep) in &configs {
+        let mut model = ArenaLM::new(2320, 8, dim, n_heads, layer_cfg, 42);
+        let params_m = model.param_count() as f64 / 1e6;
+        let mut rng = Rng::new(20261211);
+        let t0 = Instant::now();
+        let warmup = (steps / 20).clamp(20, 60);
+        for step in 1..=steps {
+            let (toks, tgts) = gen_hard_mqar_batch(&mut rng, batch, train_len, n_kv_train, n_q_train, true);
+            let lr = if step <= warmup {
+                2.0e-3 * (step as f32 / warmup as f32)
+            } else {
+                let p = (step - warmup) as f32 / (steps - warmup).max(1) as f32;
+                2.0e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let (loss, acc, _) = model.train_step_masked(&toks, &tgts, batch, train_len, lr, step);
+            if step % (steps / 4).max(1) == 0 || step == steps {
+                println!("  [{:<24}] step {:>4}/{} | loss={:.4} | train_acc={:6.2}% | {:.1}s",
+                    label, step, steps, loss, acc * 100.0, t0.elapsed().as_secs_f64());
+            }
+        }
+        backend::sync();
+        let train_secs = t0.elapsed().as_secs_f64();
+
+        let eval_all = |m: &ArenaLM| -> Vec<(f32, f32)> {
+            let mut out = Vec::with_capacity(eval_cases.len());
+            for &(_cname, elen, nkv, nq, eb, nb, scatter) in &eval_cases {
+                backend::clear_pool();
+                let mut erng = Rng::new(77700 + elen as u64 + nkv as u64);
+                let mut acc_sum = 0.0f32;
+                let mut bf_sum = 0.0f32;
+                for _ in 0..nb {
+                    let (et, eg) = gen_hard_mqar_batch(&mut erng, eb, elen, nkv, nq, scatter);
+                    let (acc, _, bf) = m.eval_masked_with_bank(&et, &eg, eb, elen);
+                    acc_sum += acc;
+                    bf_sum += bf;
+                }
+                out.push((acc_sum / nb as f32 * 100.0, bf_sum / nb as f32 * 100.0));
+            }
+            out
+        };
+
+        let res = eval_all(&model);
+        let accs: Vec<f32> = res.iter().map(|x| x.0).collect();
+        println!("  => {:<24} | {:.2}M | {:5.1}s | ID 512/64: {:6.2}% | 2K/128: {:6.2}% | 4K/192: {:6.2}% | 8K/256*: {:6.2}%",
+            label, params_m, train_secs, accs[0], accs[1], accs[2], accs[3]);
+        summary.push((label.to_string(), params_m, train_secs, accs));
+
+        if *do_sweep {
+            let knobs: Vec<(&str, f32, usize)> = vec![
+                ("O(1) Pure TPR (tau=1e9)",       1e9, 0),
+                ("O(1) Bounded (tau=0.5, c=64)",  0.5, 64),
+                ("O(1) Expanded (tau=0.5, c=256)",0.5, 256),
+                ("O(L) Adaptive (tau=0.5, c=0)",  0.5, 0),
+                ("O(L) Full Exact (tau=0.0, c=0)",0.0, 0),
+            ];
+            println!("  --- Inference-Time O(1) ~ O(L) Elastic Sweep (SAME trained {} weights) ---", label);
+            for (klabel, tau, cap) in knobs {
+                model.set_mes_tpr_knobs(tau, cap);
+                let k_res = eval_all(&model);
+                println!("     {:<32} | 512/64: {:6.2}% ({:4.1}%L) | 2K/128: {:6.2}% ({:4.1}%L) | 4K/192: {:6.2}% ({:4.1}%L) | 8K/256*: {:6.2}% ({:4.1}%L)",
+                    klabel,
+                    k_res[0].0, k_res[0].1,
+                    k_res[1].0, k_res[1].1,
+                    k_res[2].0, k_res[2].1,
+                    k_res[3].0, k_res[3].1,
+                );
+                sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+            }
+        }
+        println!();
+        drop(model);
+        backend::clear_pool();
+    }
+
+    println!("================================================================================================================");
+    println!("  HARD-MQAR / EXTREME NIAH SUMMARY (Exact Accuracy %, higher is better, random = 12.50%)");
+    println!("================================================================================================================");
+    println!("{:<26} | {:>6} | {:>6} | {:>10} | {:>10} | {:>10} | {:>10}",
+        "Architecture", "Params", "Time", "ID 512/64", "OOD 2K/128", "OOD 4K/192", "OOD 8K/256*");
+    println!("{}", "-".repeat(94));
+    for (label, pm, secs, accs) in &summary {
+        println!("{:<26} | {:>5.2}M | {:>5.1}s | {:>9.2}% | {:>9.2}% | {:>9.2}% | {:>9.2}%",
+            label, pm, secs, accs[0], accs[1], accs[2], accs[3]);
+    }
+    if !sweep_rows.is_empty() {
+        println!("\n================================================================================================================");
+        println!("  MES-TPR INFERENCE-TIME ELASTICITY SWEEP (Acc% / Effective Bank % of L, Zero Retraining)");
+        println!("================================================================================================================");
+        for (name, r) in &sweep_rows {
+            println!("  {:<58} | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%)",
+                name, r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1);
+        }
+    }
+}
+
 pub fn run_arch_arena_cli(args: &[String]) {
     let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
     let mut seconds = 30.0f64;
@@ -1783,6 +2095,9 @@ pub fn run_arch_arena_cli(args: &[String]) {
     if mode == "tpr-sparse" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-sparse", curve_every, &eval_lens);
     }
+    if mode == "mes-tpr" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mes-tpr", curve_every, &eval_lens);
+    }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "extrap", curve_every, &lens);
@@ -1792,6 +2107,11 @@ pub fn run_arch_arena_cli(args: &[String]) {
         let mqar_len = if seq_len == 512 { 256 } else { seq_len };
         let mqar_batch = batch_opt.unwrap_or(16);
         run_mqar_suite(steps, 128, 4, 6, mqar_len, mqar_batch, mode == "sparse-mqar");
+    }
+    if mode == "hard-mqar" {
+        let steps = fixed_steps.unwrap_or(1600);
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_hard_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch);
     }
     if mode == "mla" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every, &eval_lens);
