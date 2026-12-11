@@ -232,7 +232,7 @@ pub fn asqe_update_bwd(
 // =============================================================================
 
 pub fn tpr_prep_fwd(
-    proj: &Buf, gates_raw: &Buf, rows: usize, h: usize, r2_act: u8,
+    proj: &Buf, gates_raw: &Buf, rows: usize, h: usize, r2_act: u8, topk: u8,
 ) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
     let total = rows * h * 16;
     let rh = rows * h;
@@ -254,11 +254,11 @@ pub fn tpr_prep_fwd(
             r1.as_mut_ptr(), r1_inv.as_mut_ptr(), r2.as_mut_ptr(), r2_inv.as_mut_ptr(),
             q1.as_mut_ptr(), q1_inv.as_mut_ptr(), q2.as_mut_ptr(), q2_inv.as_mut_ptr(),
             f.as_mut_ptr(), gamma.as_mut_ptr(), beta.as_mut_ptr(),
-            rows as i32, h as i32, r2_act as i32,
+            rows as i32, h as i32, r2_act as i32, topk as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (proj, gates_raw, r2_act, &mut r1, &mut r1_inv, &mut r2, &mut r2_inv, &mut q1, &mut q1_inv, &mut q2, &mut q2_inv, &mut f, &mut gamma, &mut beta); }
+    { let _ = (proj, gates_raw, r2_act, topk, &mut r1, &mut r1_inv, &mut r2, &mut r2_inv, &mut q1, &mut q1_inv, &mut q2, &mut q2_inv, &mut f, &mut gamma, &mut beta); }
     (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta)
 }
 
@@ -268,7 +268,7 @@ pub fn tpr_prep_bwd(
     q1: &Buf, q1_inv: &Buf, q2: &Buf, q2_inv: &Buf,
     gamma: &Buf, beta: &Buf,
     dr1_n: &Buf, dr2_n: &Buf, dq1_n: &Buf, dq2_n: &Buf,
-    df: &Buf, dgam: &Buf, dbet: &Buf, rows: usize, h: usize, r2_act: u8,
+    df: &Buf, dgam: &Buf, dbet: &Buf, rows: usize, h: usize, r2_act: u8, topk: u8,
 ) -> (Buf, Buf) {
     let mut dproj = Buf::uninit(rows * 5 * h * 16);
     let mut dgates_raw = Buf::uninit(rows * 2 * h);
@@ -281,12 +281,61 @@ pub fn tpr_prep_bwd(
             dr1_n.as_ptr(), dr2_n.as_ptr(), dq1_n.as_ptr(), dq2_n.as_ptr(),
             df.as_ptr(), dgam.as_ptr(), dbet.as_ptr(),
             dproj.as_mut_ptr(), dgates_raw.as_mut_ptr(),
-            rows as i32, h as i32, r2_act as i32,
+            rows as i32, h as i32, r2_act as i32, topk as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta, dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, r2_act, &mut dproj, &mut dgates_raw); }
+    { let _ = (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta, dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet, r2_act, topk, &mut dproj, &mut dgates_raw); }
     (dproj, dgates_raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bi_sparse_freeze_tpr_fwd(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
+    b: usize, t: usize, h: usize,
+) -> (Buf, Buf) {
+    let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
+    let mut y = Buf::uninit(b * t * h * 16);
+    let mut s_ckpt = Buf::uninit((b * h * n_c * 4096 + 1) / 2);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_bi_sparse_freeze_tpr_fwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(), y.as_mut_ptr(), s_ckpt.as_mut_ptr(),
+            b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, gamma, beta, &mut y, &mut s_ckpt); }
+    (y, s_ckpt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bi_sparse_freeze_tpr_bwd(
+    r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf, gamma: &Buf, beta: &Buf,
+    s_ckpt: &Buf, dy: &Buf, b: usize, t: usize, h: usize,
+) -> (Buf, Buf, Buf, Buf, Buf, Buf, Buf) {
+    let total = b * t * h * 16;
+    let mut dr1 = Buf::uninit(total);
+    let mut dr2 = Buf::uninit(total);
+    let mut dq1 = Buf::uninit(total);
+    let mut dq2 = Buf::uninit(total);
+    let mut df = Buf::uninit(total);
+    let mut dgamma = Buf::uninit(b * t * h);
+    let mut dbeta = Buf::uninit(b * t * h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_bi_sparse_freeze_tpr_bwd_f32(
+            r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
+            gamma.as_ptr(), beta.as_ptr(), s_ckpt.as_ptr(), dy.as_ptr(),
+            dr1.as_mut_ptr(), dr2.as_mut_ptr(), dq1.as_mut_ptr(), dq2.as_mut_ptr(),
+            df.as_mut_ptr(), dgamma.as_mut_ptr(), dbeta.as_mut_ptr(),
+            b as i32, t as i32, h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy, &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, &mut dgamma, &mut dbeta); }
+    (dr1, dr2, dq1, dq2, df, dgamma, dbeta)
 }
 
 #[allow(clippy::too_many_arguments)]

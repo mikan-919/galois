@@ -260,8 +260,8 @@ fn test_tpr_prep_gradcheck() {
         Buf::from_slice(&dq1_v), Buf::from_slice(&dq2_v),
         Buf::from_slice(&df_v), Buf::from_slice(&dgam_v), Buf::from_slice(&dbet_v),
     );
-    let loss_fn = |p: &Buf, g: &Buf, act: u8| -> f32 {
-        let (r1, _, r2, _, q1, _, q2, _, f, gam, bet) = tpr_prep_fwd(p, g, rows, h, act);
+    let loss_fn = |p: &Buf, g: &Buf, act: u8, topk: u8| -> f32 {
+        let (r1, _, r2, _, q1, _, q2, _, f, gam, bet) = tpr_prep_fwd(p, g, rows, h, act, topk);
         dot_f32(&r1.to_vec(), &dr1_v)
             + dot_f32(&r2.to_vec(), &dr2_v)
             + dot_f32(&q1.to_vec(), &dq1_v)
@@ -271,24 +271,90 @@ fn test_tpr_prep_gradcheck() {
             + dot_f32(&bet.to_vec(), &dbet_v)
     };
 
-    for act in [0u8, 1u8, 2u8] {
+    for &(act, topk) in &[(0u8, 0u8), (1u8, 0u8), (2u8, 0u8), (1u8, 4u8), (1u8, 2u8)] {
         let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, _f, gam, bet) =
-            tpr_prep_fwd(&proj, &gates, rows, h, act);
+            tpr_prep_fwd(&proj, &gates, rows, h, act, topk);
         let (dproj, dgates) = tpr_prep_bwd(
             &r1, &r1_inv, &r2, &r2_inv, &q1, &q1_inv, &q2, &q2_inv, &gam, &bet,
-            &dr1, &dr2, &dq1, &dq2, &df, &dgam, &dbet, rows, h, act,
+            &dr1, &dr2, &dq1, &dq2, &df, &dgam, &dbet, rows, h, act, topk,
         );
         let idxs = [3, d + 7, 2 * d + 5, 3 * d + 11, 4 * d + 2, rows * 5 * d - 5];
-        let tag = format!("tpr_prep(act={}).dproj", act);
+        let tag = format!("tpr_prep(act={},k={}).dproj", act, topk);
         check_fd(&tag, &proj_v, &dproj.to_vec(), &idxs, 1e-3, 1e-2, |x| {
-            loss_fn(&Buf::from_slice(x), &gates, act)
+            loss_fn(&Buf::from_slice(x), &gates, act, topk)
         });
         let g_idxs = [0, h + 1, rows * 2 * h - 1];
-        let gtag = format!("tpr_prep(act={}).dgates", act);
+        let gtag = format!("tpr_prep(act={},k={}).dgates", act, topk);
         check_fd(&gtag, &gates_v, &dgates.to_vec(), &g_idxs, 1e-3, 1e-2, |x| {
-            loss_fn(&proj, &Buf::from_slice(x), act)
+            loss_fn(&proj, &Buf::from_slice(x), act, topk)
         });
     }
+}
+
+#[test]
+fn test_bi_sparse_freeze_tpr_gradcheck() {
+    let mut rng = Rng::new(713);
+    let (b, t, h) = (2, 23, 2); // crosses BS_TPR_CHUNK=16 boundary!
+    let rows = b * t;
+    let d = h * 16;
+    let proj_v = rng.normal_buf(rows * 5 * d, 0.8).to_vec();
+    let gates_v = rng.normal_buf(rows * 2 * h, 0.6).to_vec();
+    let dy_v = rng.normal_buf(rows * d, 0.5).to_vec();
+
+    let (proj, gates, dy) = (Buf::from_slice(&proj_v), Buf::from_slice(&gates_v), Buf::from_slice(&dy_v));
+    let (r1, _r1i, r2, _r2i, q1, _q1i, q2, _q2i, f, gam, bet) =
+        tpr_prep_fwd(&proj, &gates, rows, h, 1, 4);
+    let (_y, ckpt) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gam, &bet, b, t, h);
+    let (dr1, dr2, dq1, dq2, df, dgam, dbet) =
+        bi_sparse_freeze_tpr_bwd(&r1, &r2, &q1, &q2, &f, &gam, &bet, &ckpt, &dy, b, t, h);
+
+    // Check gradients only on non-zero (active) entries of r1, r2, q1, q2, and all entries of f, gam, bet
+    let r1_v = r1.to_vec();
+    let r2_v = r2.to_vec();
+    let q1_v = q1.to_vec();
+    let q2_v = q2.to_vec();
+    let f_v = f.to_vec();
+    let gam_v = gam.to_vec();
+    let bet_v = bet.to_vec();
+
+    let pick_nz = |v: &[f32]| -> Vec<usize> {
+        v.iter().enumerate().filter(|(_, x)| **x != 0.0).map(|(i, _)| i).step_by(37).take(6).collect()
+    };
+    let r1_idxs = pick_nz(&r1_v);
+    let r2_idxs = pick_nz(&r2_v);
+    let q1_idxs = pick_nz(&q1_v);
+    let q2_idxs = pick_nz(&q2_v);
+    let f_idxs = [0, 17, 256, 513, rows * d - 3];
+    let g_idxs = [0, 5, 31, rows * h - 2];
+
+    check_fd("bs_freeze.dr1", &r1_v, &dr1.to_vec(), &r1_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&Buf::from_slice(x), &r2, &q1, &q2, &f, &gam, &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.dr2", &r2_v, &dr2.to_vec(), &r2_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &Buf::from_slice(x), &q1, &q2, &f, &gam, &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.dq1", &q1_v, &dq1.to_vec(), &q1_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &Buf::from_slice(x), &q2, &f, &gam, &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.dq2", &q2_v, &dq2.to_vec(), &q2_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &Buf::from_slice(x), &f, &gam, &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.df", &f_v, &df.to_vec(), &f_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &q2, &Buf::from_slice(x), &gam, &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.dgam", &gam_v, &dgam.to_vec(), &g_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &q2, &f, &Buf::from_slice(x), &bet, b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
+    check_fd("bs_freeze.dbet", &bet_v, &dbet.to_vec(), &g_idxs, 1e-3, 2e-2, |x| {
+        let (y, _) = bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gam, &Buf::from_slice(x), b, t, h);
+        dot_f32(&y.to_vec(), &dy_v)
+    });
 }
 
 #[test]

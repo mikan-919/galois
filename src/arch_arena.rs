@@ -51,13 +51,13 @@ enum LayerKind {
     DpbFa,
     Crea,
     Asqe { k_max: usize, tau: f32 },
-    TriDeltaTpr { r2_act: u8, out_gate: bool, use_conv: bool },
+    TriDeltaTpr { r2_act: u8, out_gate: bool, use_conv: bool, topk: u8, freeze: bool },
     WsDps,
     Mla { kv_rank: usize },
 }
 
-const TPR_V1: LayerKind = LayerKind::TriDeltaTpr { r2_act: 0, out_gate: false, use_conv: false };
-const TPR_DEFAULT: LayerKind = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false };
+const TPR_V1: LayerKind = LayerKind::TriDeltaTpr { r2_act: 0, out_gate: false, use_conv: false, topk: 0, freeze: false };
+const TPR_DEFAULT: LayerKind = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 0, freeze: false };
 
 struct ArenaBlock {
     kind: LayerKind,
@@ -471,7 +471,7 @@ impl ArenaLM {
                     asqe_layers += 1;
                     (s_cur, MixerTape::Asqe { k_pre, v_pre, k_attn, steps })
                 }
-                LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv } => {
+                LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv, topk, freeze } => {
                     let h_tpr = d / 16;
                     let h1_conv = if use_conv {
                         let cw = &blk.extra3.as_ref().unwrap().w;
@@ -484,8 +484,12 @@ impl ArenaLM {
                     let proj = backend::linear(h_src, &blk.w_main.w, rows, d, 5 * d);
                     let gates_raw = backend::linear(h_src, &blk.extra1.as_ref().unwrap().w, rows, d, 2 * h_tpr);
                     let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta) =
-                        backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr, r2_act);
-                    let (y, s_ckpt) = backend::tri_delta_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr);
+                        backend::tpr_prep_fwd(&proj, &gates_raw, rows, h_tpr, r2_act, topk);
+                    let (y, s_ckpt) = if freeze && topk > 0 && topk <= 4 {
+                        backend::bi_sparse_freeze_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr)
+                    } else {
+                        backend::tri_delta_tpr_fwd(&r1, &r2, &q1, &q2, &f, &gamma, &beta, batch, seq_len, h_tpr)
+                    };
                     if out_gate {
                         let yn = backend::rmsnorm(&y, &blk.q_norm.as_ref().unwrap().w, rows * h_tpr, 16, 1e-6);
                         let og = backend::linear(&h1, &blk.extra2.as_ref().unwrap().w, rows, d, h_tpr);
@@ -699,7 +703,7 @@ impl ArenaLM {
                     let dqkv = backend::qkv_merge(&dq0, &dk_pre, &dv, rows, d);
                     backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d)
                 }
-                (LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv }, MixerTape::TriDeltaTpr {
+                (LayerKind::TriDeltaTpr { r2_act, out_gate, use_conv, topk, freeze }, MixerTape::TriDeltaTpr {
                     h1_conv, r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta, s_ckpt,
                     y_pre, y_norm, og_logits,
                 }) => {
@@ -717,11 +721,14 @@ impl ArenaLM {
                         (None, None)
                     };
                     let dy_ref = dy_opt.as_ref().unwrap_or(&do_post);
-                    let (dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet) =
-                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy_ref, batch, seq_len, h_tpr);
+                    let (dr1_n, dr2_n, dq1_n, dq2_n, df, dgam, dbet) = if *freeze && *topk > 0 && *topk <= 4 {
+                        backend::bi_sparse_freeze_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy_ref, batch, seq_len, h_tpr)
+                    } else {
+                        backend::tri_delta_tpr_bwd(r1, r2, q1, q2, f, gamma, beta, s_ckpt, dy_ref, batch, seq_len, h_tpr)
+                    };
                     let (dproj, dgates) = backend::tpr_prep_bwd(
                         r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, gamma, beta,
-                        &dr1_n, &dr2_n, &dq1_n, &dq2_n, &df, &dgam, &dbet, rows, h_tpr, *r2_act,
+                        &dr1_n, &dr2_n, &dq1_n, &dq2_n, &df, &dgam, &dbet, rows, h_tpr, *r2_act, *topk,
                     );
                     let h_src = h1_conv.as_ref().unwrap_or(&tp.h1);
                     let dh_proj = backend::linear_backward(&dproj, h_src, &blk.w_main.w, &mut blk.w_main.g, rows, d, 5 * d);
@@ -1185,11 +1192,11 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
     } else if suite == "tpr-v2" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
         let mla64 = LayerKind::Mla { kv_rank: 64 };
-        let tpr_sig = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false };
-        let tpr_sp = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: false };
-        let tpr_sp_og = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: false };
-        let tpr_sp_c5 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: true };
-        let tpr_v2 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: true };
+        let tpr_sig = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 0, freeze: false };
+        let tpr_sp = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: false, topk: 0, freeze: false };
+        let tpr_sp_og = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: false, topk: 0, freeze: false };
+        let tpr_sp_c5 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: false, use_conv: true, topk: 0, freeze: false };
+        let tpr_v2 = LayerKind::TriDeltaTpr { r2_act: 2, out_gate: true, use_conv: true, topk: 0, freeze: false };
         let fd_v2 = iso_ffn_d(tpr_v2, dim, n_heads, 4);
         let fd_mes = iso_ffn_d(mes, dim, n_heads, 4);
         let fd_mla64 = iso_ffn_d(mla64, dim, n_heads, 4);
@@ -1208,6 +1215,18 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("TPR + SP + Conv5",        make_full(tpr_sp_c5, false)),
             ("TPR v2 (SP+OG+Conv5)",    make_full(tpr_v2, false)),
             ("Galois v2 (3:2:1, r64)",  make_galois_v2),
+        ]
+    } else if suite == "tpr-sparse" {
+        let bs_k8 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 8, freeze: false };
+        let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let bs_f4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: true };
+        let bs_f2 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 2, freeze: true };
+        vec![
+            ("TD-TPR Dense (100%)",       make_full(TPR_DEFAULT, false)),
+            ("BiSparse WY (k=8, 25%)",    make_full(bs_k8, false)),
+            ("BiSparse WY (k=4, 6.25%)",  make_full(bs_k4, false)),
+            ("BiSparse-Freeze (k=4)",     make_full(bs_f4, false)),
+            ("BiSparse-Freeze (k=2)",     make_full(bs_f2, false)),
         ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
@@ -1596,7 +1615,7 @@ fn gen_mqar_batch(
     (toks, tgts)
 }
 
-fn run_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+fn run_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize, sparse_only: bool) {
     let n_kv_train = 16usize;
     let n_q_train = 16usize;
     let head_dim = dim / n_heads;
@@ -1624,15 +1643,29 @@ fn run_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, tra
         })
         .collect();
 
-    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = vec![
-        ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
-        ("NoPE MLA (Full, r=32)",    make_full(mla, false)),
-        ("MES-KV (Full, O1)",        make_full(mes, true)),
-        ("Tri-Delta TPR (Sig r2)",   make_full(TPR_DEFAULT, false)),
-        ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
-        ("TPR + NoPE MLA (5:1)",     make_tpr_mla_51_nope),
-        ("Galois (3:2:1 NoPE MLA)",  make_galois_321_nope),
-    ];
+    let configs: Vec<(&str, Vec<(LayerKind, bool, usize)>)> = if sparse_only {
+        let bs_k8 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 8, freeze: false };
+        let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let bs_f4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: true };
+        let bs_f2 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 2, freeze: true };
+        vec![
+            ("TD-TPR Dense (100%)",      make_full(TPR_DEFAULT, false)),
+            ("BiSparse WY (k=8, 25%)",   make_full(bs_k8, false)),
+            ("BiSparse WY (k=4, 6.25%)", make_full(bs_k4, false)),
+            ("BiSparse-Freeze (k=4)",    make_full(bs_f4, false)),
+            ("BiSparse-Freeze (k=2)",    make_full(bs_f2, false)),
+        ]
+    } else {
+        vec![
+            ("Baseline (RoPE + FA2)",    make_full(LayerKind::Baseline, true)),
+            ("NoPE MLA (Full, r=32)",    make_full(mla, false)),
+            ("MES-KV (Full, O1)",        make_full(mes, true)),
+            ("Tri-Delta TPR (Sig r2)",   make_full(TPR_DEFAULT, false)),
+            ("TPR + MES-KV (4:2, O1)",   make_tpr_mes_42),
+            ("TPR + NoPE MLA (5:1)",     make_tpr_mla_51_nope),
+            ("Galois (3:2:1 NoPE MLA)",  make_galois_321_nope),
+        ]
+    };
 
     // Eval scenarios: (label, seq_len, n_kv, n_q, eval_batch, n_batches, scatter)
     let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
@@ -1747,15 +1780,18 @@ pub fn run_arch_arena_cli(args: &[String]) {
     if mode == "tpr-v2" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-v2", curve_every, &eval_lens);
     }
+    if mode == "tpr-sparse" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "tpr-sparse", curve_every, &eval_lens);
+    }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "extrap", curve_every, &lens);
     }
-    if mode == "mqar" {
+    if mode == "mqar" || mode == "sparse-mqar" {
         let steps = fixed_steps.unwrap_or(1500);
         let mqar_len = if seq_len == 512 { 256 } else { seq_len };
         let mqar_batch = batch_opt.unwrap_or(16);
-        run_mqar_suite(steps, 128, 4, 6, mqar_len, mqar_batch);
+        run_mqar_suite(steps, 128, 4, 6, mqar_len, mqar_batch, mode == "sparse-mqar");
     }
     if mode == "mla" {
         run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "mla", curve_every, &eval_lens);

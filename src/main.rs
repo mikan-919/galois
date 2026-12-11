@@ -1215,6 +1215,16 @@ fn run_tpr_cli(args: &[String]) {
             forwarded.extend_from_slice(&args[1..]);
             arch_arena::run_arch_arena_cli(&forwarded);
         }
+        "sparse" => {
+            let mut forwarded = vec!["tpr-sparse".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        "sparse-mqar" => {
+            let mut forwarded = vec!["sparse-mqar".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
         "speed" => {
             let mut forwarded = vec!["speed".to_string()];
             forwarded.extend_from_slice(&args[1..]);
