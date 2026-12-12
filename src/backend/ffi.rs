@@ -501,4 +501,13 @@
             v: *const f32, gates_raw: *const f32, s_ckpt: *const f32, dy: *const f32,
             dv: *mut f32, d_gates_raw: *mut f32, b: i32, t: i32, h: i32, hd: i32,
         );
+        pub fn galois_cuda_qaks_shift_fwd_f32(
+            k: *const f32, q: *const f32, theta_raw: *const f32,
+            k_out: *mut f32, inv_norm: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_qaks_shift_bwd_f32(
+            k: *const f32, q: *const f32, k_out: *const f32, inv_norm: *const f32,
+            theta_raw: *const f32, dk_out: *const f32,
+            dk: *mut f32, dq_accum: *mut f32, dtheta_raw: *mut f32, b: i32, t: i32, h: i32,
+        );
     }

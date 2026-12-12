@@ -3821,4 +3821,140 @@ void galois_cuda_ws_dps_bwd_f32(
     ws_dps_bwd_kernel<<<B * H, block>>>(V, gates_raw, S_ckpt, dY, s_work, dV, d_gates_raw, B, T, H, hd);
 }
 
+// =============================================================================
+// 6. QAKS (Query-Aligned Key Shift) for Tri-Delta TPR (hd=16)
+//    k_tilde[t] = L2Norm(cos(theta_h) * k[t] + sin(theta_h) * q[t-1]), t >= 1
+//    k_tilde[0] = k[0]
+//    theta_h = (pi/2) * sigmoid(theta_raw[h]) in (0, pi/2)
+// =============================================================================
+
+__global__ void qaks_shift_fwd_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ q,
+    const float* __restrict__ theta_raw,
+    float* __restrict__ k_out,
+    float* __restrict__ inv_norm,
+    int B, int T, int H
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * T * H;
+    if (idx >= total) return;
+
+    int h = idx % H;
+    int bt = idx / H;
+    int t = bt % T;
+    int base = idx * 16;
+
+    if (t == 0) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            k_out[base + i] = k[base + i];
+        }
+        inv_norm[idx] = 1.0f;
+        return;
+    }
+
+    float raw = theta_raw[h];
+    float sig = 1.0f / (1.0f + expf(-raw));
+    float theta = 1.5707963267948966f * sig;
+    float c = cosf(theta);
+    float s = sinf(theta);
+
+    int prev_base = (idx - H) * 16;
+    float u[16];
+    float n2 = 1e-12f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float ui = c * k[base + i] + s * q[prev_base + i];
+        u[i] = ui;
+        n2 += ui * ui;
+    }
+    float inv = 1.0f / sqrtf(n2);
+    inv_norm[idx] = inv;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        k_out[base + i] = u[i] * inv;
+    }
+}
+
+__global__ void qaks_shift_bwd_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ q,
+    const float* __restrict__ k_out,
+    const float* __restrict__ inv_norm,
+    const float* __restrict__ theta_raw,
+    const float* __restrict__ dk_out,
+    float* __restrict__ dk,
+    float* __restrict__ dq_accum,
+    float* __restrict__ dtheta_raw,
+    int B, int T, int H
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * T * H;
+    if (idx >= total) return;
+
+    int h = idx % H;
+    int bt = idx / H;
+    int t = bt % T;
+    int base = idx * 16;
+
+    if (t == 0) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            dk[base + i] = dk_out[base + i];
+        }
+        return;
+    }
+
+    float raw = theta_raw[h];
+    float sig = 1.0f / (1.0f + expf(-raw));
+    float theta = 1.5707963267948966f * sig;
+    float c = cosf(theta);
+    float s = sinf(theta);
+    float inv = inv_norm[idx];
+    int prev_base = (idx - H) * 16;
+
+    float dot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        dot += dk_out[base + i] * k_out[base + i];
+    }
+
+    float dtheta = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float dui = inv * (dk_out[base + i] - dot * k_out[base + i]);
+        dk[base + i] = c * dui;
+        // Each (b, t-1, h) is written by at most one thread (b, t, h) -> race-free accumulation
+        dq_accum[prev_base + i] += s * dui;
+        dtheta += dui * (-s * k[base + i] + c * q[prev_base + i]);
+    }
+
+    float dtheta_raw_val = dtheta * 1.5707963267948966f * sig * (1.0f - sig);
+    atomicAdd(&dtheta_raw[h], dtheta_raw_val);
+}
+
+void galois_cuda_qaks_shift_fwd_f32(
+    const float* k, const float* q, const float* theta_raw,
+    float* k_out, float* inv_norm, int B, int T, int H
+) {
+    int total = B * T * H;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    qaks_shift_fwd_kernel<<<blocks, threads>>>(k, q, theta_raw, k_out, inv_norm, B, T, H);
+}
+
+void galois_cuda_qaks_shift_bwd_f32(
+    const float* k, const float* q, const float* k_out, const float* inv_norm,
+    const float* theta_raw, const float* dk_out,
+    float* dk, float* dq_accum, float* dtheta_raw, int B, int T, int H
+) {
+    int total = B * T * H;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    qaks_shift_bwd_kernel<<<blocks, threads>>>(
+        k, q, k_out, inv_norm, theta_raw, dk_out, dk, dq_accum, dtheta_raw, B, T, H
+    );
+}
+
 } // extern "C"

@@ -621,3 +621,40 @@ fn test_mes_tpr_v2_gradcheck() {
         });
     }
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+fn test_qaks_shift_gradcheck() {
+    let (b, t, h) = (2usize, 8usize, 4usize);
+    let n = b * t * h * 16;
+    let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15u64);
+    let k_v = rng.normal_buf(n, 0.8).to_vec();
+    let q_v = rng.normal_buf(n, 0.8).to_vec();
+    let th_v = vec![-2.0f32, -1.2, 0.1, 0.9];
+    let dy_v = rng.normal_buf(n, 0.5).to_vec();
+
+    let k = Buf::from_slice(&k_v);
+    let q = Buf::from_slice(&q_v);
+    let th = Buf::from_slice(&th_v);
+    let dy = Buf::from_slice(&dy_v);
+
+    let (k_out, inv_norm) = qaks_shift_fwd(&k, &q, &th, b, t, h);
+    let mut dq = Buf::zeros(n);
+    let mut dth = Buf::zeros(h);
+    let dk = qaks_shift_bwd_accum(&k, &q, &k_out, &inv_norm, &th, &dy, &mut dq, &mut dth, b, t, h);
+
+    let idxs = [0, 5, 64, 71, 200, 513, n - 17, n - 3];
+    let h_idxs = [0, 1, 2, 3];
+    check_fd("qaks.dk", &k_v, &dk.to_vec(), &idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_shift_fwd(&Buf::from_slice(x), &q, &th, b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+    check_fd("qaks.dq", &q_v, &dq.to_vec(), &idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_shift_fwd(&k, &Buf::from_slice(x), &th, b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+    check_fd("qaks.dtheta_raw", &th_v, &dth.to_vec(), &h_idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_shift_fwd(&k, &q, &Buf::from_slice(x), b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+}
