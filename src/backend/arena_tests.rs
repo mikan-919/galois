@@ -523,6 +523,7 @@ fn test_mes_tpr_v2_gradcheck() {
         ] {
             let (_y_out, tape) = kron_overflow_v2_fwd(
                 &r1, &r2, &q1, &q2, &f, &ybase, &araw, &surp,
+                None, None,
                 t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h,
             );
             let mut dr1 = Buf::zeros(n);
@@ -531,35 +532,92 @@ fn test_mes_tpr_v2_gradcheck() {
             let mut dq2 = Buf::zeros(n);
             let mut df = Buf::zeros(n);
             let dalpha = kron_overflow_v2_bwd_accum(
-                &tape, &q1, &q2, &araw, &dy,
-                &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df,
-                alpha_bias, attn_mode, b, t, h,
+                &tape, &r1, &r2, &f, &surp, None, None, &q1, &q2, &araw, &dy,
+                &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, None, None,
+                t_val, merge_tau, alpha_bias, attn_mode, b, t, h,
             );
             let tag = format!("v2_{}_{}", aname, mname);
             check_fd(&format!("{}.dr1", tag), &r1_v, &dr1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&Buf::from_slice(x), &r2, &q1, &q2, &f, &ybase, &araw, &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&Buf::from_slice(x), &r2, &q1, &q2, &f, &ybase, &araw, &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
             check_fd(&format!("{}.dr2", tag), &r2_v, &dr2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&r1, &Buf::from_slice(x), &q1, &q2, &f, &ybase, &araw, &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&r1, &Buf::from_slice(x), &q1, &q2, &f, &ybase, &araw, &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
             check_fd(&format!("{}.dq1", tag), &q1_v, &dq1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &Buf::from_slice(x), &q2, &f, &ybase, &araw, &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &Buf::from_slice(x), &q2, &f, &ybase, &araw, &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
             check_fd(&format!("{}.dq2", tag), &q2_v, &dq2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &Buf::from_slice(x), &f, &ybase, &araw, &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &Buf::from_slice(x), &f, &ybase, &araw, &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
             check_fd(&format!("{}.df", tag), &f_v, &df.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &Buf::from_slice(x), &ybase, &araw, &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &Buf::from_slice(x), &ybase, &araw, &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
             check_fd(&format!("{}.dalpha", tag), &araw_v, &dalpha.to_vec(), &a_idxs, 1e-3, 1.5e-2, |x| {
-                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &Buf::from_slice(x), &surp, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
+                let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &Buf::from_slice(x), &surp, None, None, t_val, merge_tau, alpha_bias, cap, attn_mode, b, t, h);
                 dot_f32(&y.to_vec(), &dy_v)
             });
         }
+
+        // Learnable per-head tau_surp & tau_merge exact gradcheck (all 8 tensors!)
+        let ts_v = vec![-0.75f32, -0.55f32]; // softplus ~ 0.386, 0.456
+        let tm_v = vec![0.15f32, 0.35f32];   // sigmoid  ~ 0.537, 0.587
+        let ts_buf = Buf::from_slice(&ts_v);
+        let tm_buf = Buf::from_slice(&tm_v);
+        let (_y_out, tape) = kron_overflow_v2_fwd(
+            &r1, &r2, &q1, &q2, &f, &ybase, &araw, &surp,
+            Some(&ts_buf), Some(&tm_buf),
+            -10.0f32, -10.0f32, alpha_bias, cap, attn_mode, b, t, h,
+        );
+        let mut dr1 = Buf::zeros(n);
+        let mut dr2 = Buf::zeros(n);
+        let mut dq1 = Buf::zeros(n);
+        let mut dq2 = Buf::zeros(n);
+        let mut df = Buf::zeros(n);
+        let mut dts = Buf::zeros(h);
+        let mut dtm = Buf::zeros(h);
+        let dalpha = kron_overflow_v2_bwd_accum(
+            &tape, &r1, &r2, &f, &surp, Some(&ts_buf), Some(&tm_buf), &q1, &q2, &araw, &dy,
+            &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, Some(&mut dts), Some(&mut dtm),
+            -10.0f32, -10.0f32, alpha_bias, attn_mode, b, t, h,
+        );
+        let tag = format!("v2_{}_learn_tau", aname);
+        let h_idxs = [0usize, 1];
+        check_fd(&format!("{}.dr1", tag), &r1_v, &dr1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&Buf::from_slice(x), &r2, &q1, &q2, &f, &ybase, &araw, &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dr2", tag), &r2_v, &dr2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &Buf::from_slice(x), &q1, &q2, &f, &ybase, &araw, &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dq1", tag), &q1_v, &dq1.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &Buf::from_slice(x), &q2, &f, &ybase, &araw, &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dq2", tag), &q2_v, &dq2.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &Buf::from_slice(x), &f, &ybase, &araw, &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.df", tag), &f_v, &df.to_vec(), &idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &Buf::from_slice(x), &ybase, &araw, &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dalpha", tag), &araw_v, &dalpha.to_vec(), &a_idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &Buf::from_slice(x), &surp, Some(&ts_buf), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dtau_surp", tag), &ts_v, &dts.to_vec(), &h_idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &araw, &surp, Some(&Buf::from_slice(x)), Some(&tm_buf), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
+        check_fd(&format!("{}.dtau_merge", tag), &tm_v, &dtm.to_vec(), &h_idxs, 1e-3, 1.5e-2, |x| {
+            let (y, _) = kron_overflow_v2_fwd(&r1, &r2, &q1, &q2, &f, &ybase, &araw, &surp, Some(&ts_buf), Some(&Buf::from_slice(x)), -10.0, -10.0, alpha_bias, cap, attn_mode, b, t, h);
+            dot_f32(&y.to_vec(), &dy_v)
+        });
     }
 }

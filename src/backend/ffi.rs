@@ -470,6 +470,7 @@
         pub fn galois_cuda_kron_overflow_v2_fwd_f32(
             r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,
             y_base: *const f32, alpha_raw: *const f32, surp: *const f32,
+            tau_surp_raw: *const f32, tau_merge_raw: *const f32,
             y_out: *mut f32, o_bank: *mut f32, lse: *mut f32,
             mer_r1: *mut f32, mer_r2: *mut f32, mer_f: *mut f32, mer_inv: *mut f32,
             meta_i32: *mut i32, bank_len: *mut i32,
@@ -477,12 +478,14 @@
             b: i32, t: i32, h: i32,
         );
         pub fn galois_cuda_kron_overflow_v2_bwd_f32(
+            r1: *const f32, r2: *const f32, f: *const f32, surp: *const f32,
+            tau_surp_raw: *const f32, tau_merge_raw: *const f32,
             mer_r1: *const f32, mer_r2: *const f32, mer_f: *const f32, mer_inv: *const f32,
             q1: *const f32, q2: *const f32, alpha_raw: *const f32,
             o_bank: *const f32, lse: *const f32, meta_i32: *const i32, dy: *const f32,
             dr1: *mut f32, dr2: *mut f32, dq1: *mut f32, dq2: *mut f32, df: *mut f32,
-            dalpha_raw: *mut f32,
-            alpha_bias: f32, attn_mode: i32, b: i32, t: i32, h: i32,
+            dalpha_raw: *mut f32, dtau_surp_raw: *mut f32, dtau_merge_raw: *mut f32,
+            tau: f32, merge_tau: f32, alpha_bias: f32, attn_mode: i32, b: i32, t: i32, h: i32,
         );
         pub fn galois_cuda_tri_delta_tpr_bwd_f32(
             r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32,

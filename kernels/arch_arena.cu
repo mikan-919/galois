@@ -2986,6 +2986,8 @@ __global__ void kron_bank_merge_fwd_kernel(
     const float* __restrict__ r2,
     const float* __restrict__ f,
     const float* __restrict__ surp,
+    const float* __restrict__ tau_surp_raw,
+    const float* __restrict__ tau_merge_raw,
     float* __restrict__ mer_r1,
     float* __restrict__ mer_r2,
     float* __restrict__ mer_f,
@@ -3020,10 +3022,28 @@ __global__ void kron_bank_merge_fwd_kernel(
     float ema_mu = 0.0f;
     float ema_var = 0.01f;
 
+    bool use_learn_ts = (tau_surp_raw != nullptr && tau < -5.0f);
+    bool use_learn_tm = (tau_merge_raw != nullptr && merge_tau < -5.0f);
+    float tau_s = 0.0f;
+    if (use_learn_ts) {
+        float raw_ts = tau_surp_raw[h];
+        tau_s = (raw_ts > 20.0f) ? raw_ts : log1pf(expf(raw_ts));
+    }
+    float tau_m = 0.0f;
+    if (use_learn_tm) {
+        tau_m = 1.0f / (1.0f + expf(-tau_merge_raw[h]));
+    }
+
     for (int t = 0; t < T; ++t) {
         float s = surp[(size_t)(b * T + t) * H + h];
         bool admit = false;
-        if (tau >= 0.0f) {
+        float g_s = 1.0f;
+        if (use_learn_ts) {
+            admit = (s > tau_s);
+            if (admit) {
+                g_s = 1.0f / (1.0f + expf(-4.0f * (s - tau_s)));
+            }
+        } else if (tau >= 0.0f) {
             admit = (s > tau);
         } else {
             // Auto Z-score admission (strictly causal EMA): admit if s > mu + (-tau) * sigma
@@ -3047,7 +3067,7 @@ __global__ void kron_bank_merge_fwd_kernel(
 
             int best_pos = -1;
             float best_sim = -2.0f;
-            if (merge_tau <= 1.0f && act_len > 0) {
+            if ((use_learn_tm || merge_tau <= 1.0f) && act_len > 0) {
                 for (int i = 0; i < act_len; ++i) {
                     int c = act_ids[i];
                     size_t c_off = bh_v + (size_t)c * 16 + a;
@@ -3067,7 +3087,13 @@ __global__ void kron_bank_merge_fwd_kernel(
             }
 
             bool do_merge = false;
-            if (merge_tau < 0.0f) {
+            float g_m = 1.0f;
+            if (use_learn_tm) {
+                do_merge = (best_pos >= 0 && best_sim > tau_m);
+                if (do_merge) {
+                    g_m = 1.0f / (1.0f + expf(-6.0f * (best_sim - tau_m)));
+                }
+            } else if (merge_tau < 0.0f) {
                 // Capacity-Triggered Auto 3D-Merge:
                 // 1) Always collapse near-exact duplicates (sim > 0.985)
                 // 2) When bank hits physical cap, merge into most similar positively-correlated slot
@@ -3083,12 +3109,12 @@ __global__ void kron_bank_merge_fwd_kernel(
             if (do_merge) {
                 int p = act_ids[best_pos];
                 int m_new = mass[bh_t + p] + 1;
-                float eta = 1.0f / (float)m_new;
+                float eta = g_m / (float)m_new;
                 float one_m_eta = 1.0f - eta;
                 size_t p_off = bh_v + (size_t)p * 16 + a;
                 float u1 = one_m_eta * mer_r1[p_off] + eta * r1_t;
                 float u2 = one_m_eta * mer_r2[p_off] + eta * r2_t;
-                float uf = one_m_eta * mer_f[p_off]  + eta * f_t;
+                float uf = one_m_eta * mer_f[p_off]  + eta * (g_s * f_t);
 
                 float n1 = u1 * u1;
                 float n2 = u2 * u2;
@@ -3116,7 +3142,7 @@ __global__ void kron_bank_merge_fwd_kernel(
             } else {
                 mer_r1[e_off] = r1_t;
                 mer_r2[e_off] = r2_t;
-                mer_f[e_off]  = f_t;
+                mer_f[e_off]  = g_s * f_t;
                 if (a == 0) {
                     mer_r1_inv[bh_t + e] = 1.0f;
                     mer_r2_inv[bh_t + e] = 1.0f;
@@ -3421,8 +3447,15 @@ __global__ void kron_overflow_attn_bwd_kernel_v2(
 }
 
 __global__ void kron_bank_merge_bwd_kernel(
+    const float* __restrict__ r1,
+    const float* __restrict__ r2,
+    const float* __restrict__ f,
+    const float* __restrict__ surp,
+    const float* __restrict__ tau_surp_raw,
+    const float* __restrict__ tau_merge_raw,
     const float* __restrict__ mer_r1,
     const float* __restrict__ mer_r2,
+    const float* __restrict__ mer_f,
     const float* __restrict__ mer_r1_inv,
     const float* __restrict__ mer_r2_inv,
     const int* __restrict__ entry_t,
@@ -3435,7 +3468,9 @@ __global__ void kron_bank_merge_bwd_kernel(
     float* __restrict__ dr1,
     float* __restrict__ dr2,
     float* __restrict__ df,
-    int B, int T, int H
+    float* __restrict__ dtau_surp_raw,
+    float* __restrict__ dtau_merge_raw,
+    float tau, float merge_tau, int B, int T, int H
 ) {
     int bh = blockIdx.x;
     if (bh >= B * H) return;
@@ -3448,6 +3483,15 @@ __global__ void kron_bank_merge_bwd_kernel(
     size_t bh_v = (size_t)bh * T * 16;
     int M = total_entries[bh];
 
+    bool use_learn_ts = (tau_surp_raw != nullptr && tau < -5.0f);
+    bool use_learn_tm = (tau_merge_raw != nullptr && merge_tau < -5.0f);
+    float raw_ts = use_learn_ts ? tau_surp_raw[h] : 0.0f;
+    float tau_s  = use_learn_ts ? ((raw_ts > 20.0f) ? raw_ts : log1pf(expf(raw_ts))) : 0.0f;
+    float raw_tm = use_learn_tm ? tau_merge_raw[h] : 0.0f;
+    float tau_m  = use_learn_tm ? (1.0f / (1.0f + expf(-raw_tm))) : 0.0f;
+    float d_tau_s_acc = 0.0f;
+    float d_tau_m_acc = 0.0f;
+
     for (int e = M - 1; e >= 0; --e) {
         size_t e_off = bh_v + (size_t)e * 16 + a;
         float gr1 = dmer_r1[e_off];
@@ -3457,10 +3501,24 @@ __global__ void kron_bank_merge_bwd_kernel(
         int p = parent[bh_t + e];
         size_t t_off = ((size_t)(b * T + t) * D) + h * 16 + a;
 
+        float g_s = 1.0f;
+        if (use_learn_ts) {
+            float s = surp[(size_t)(b * T + t) * H + h];
+            g_s = 1.0f / (1.0f + expf(-4.0f * (s - tau_s)));
+        }
+
         if (p < 0) {
             dr1[t_off] += gr1;
             dr2[t_off] += gr2;
-            df[t_off]  += gf;
+            df[t_off]  += g_s * gf;
+            if (use_learn_ts) {
+                float dg_s = gf * f[t_off];
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) {
+                    dg_s += __shfl_xor_sync(0x0000ffffu, dg_s, sh, 16);
+                }
+                if (a == 0) d_tau_s_acc += -4.0f * g_s * (1.0f - g_s) * dg_s;
+            }
         } else {
             float y1 = mer_r1[e_off];
             float y2 = mer_r2[e_off];
@@ -3476,15 +3534,67 @@ __global__ void kron_bank_merge_bwd_kernel(
             float du1 = inv1 * (gr1 - y1 * dot1);
             float du2 = inv2 * (gr2 - y2 * dot2);
 
-            float eta = 1.0f / (float)mass[bh_t + e];
-            float one_m_eta = 1.0f - eta;
+            float m_new_f = (float)mass[bh_t + e];
             size_t p_off = bh_v + (size_t)p * 16 + a;
+            float g_m = 1.0f;
+            float c1 = 0.0f, c2 = 0.0f;
+            float r1_t = 0.0f, r2_t = 0.0f, p_r1 = 0.0f, p_r2 = 0.0f;
+            float f_t = (use_learn_ts || use_learn_tm) ? f[t_off] : 0.0f;
+            if (use_learn_tm) {
+                r1_t = r1[t_off];
+                r2_t = r2[t_off];
+                p_r1 = mer_r1[p_off];
+                p_r2 = mer_r2[p_off];
+                c1 = r1_t * p_r1;
+                c2 = r2_t * p_r2;
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) {
+                    c1 += __shfl_xor_sync(0x0000ffffu, c1, sh, 16);
+                    c2 += __shfl_xor_sync(0x0000ffffu, c2, sh, 16);
+                }
+                float sim = c1 * c2;
+                g_m = 1.0f / (1.0f + expf(-6.0f * (sim - tau_m)));
+            }
+            float eta = g_m / m_new_f;
+            float one_m_eta = 1.0f - eta;
             dmer_r1[p_off] += one_m_eta * du1;
             dmer_r2[p_off] += one_m_eta * du2;
             dmer_f[p_off]  += one_m_eta * gf;
             dr1[t_off] += eta * du1;
             dr2[t_off] += eta * du2;
-            df[t_off]  += eta * gf;
+            df[t_off]  += (eta * g_s) * gf;
+
+            if (use_learn_ts) {
+                float dg_s = eta * gf * f_t;
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) {
+                    dg_s += __shfl_xor_sync(0x0000ffffu, dg_s, sh, 16);
+                }
+                if (a == 0) d_tau_s_acc += -4.0f * g_s * (1.0f - g_s) * dg_s;
+            }
+            if (use_learn_tm) {
+                float p_f = mer_f[p_off];
+                float d_eta = du1 * (r1_t - p_r1) + du2 * (r2_t - p_r2) + gf * (g_s * f_t - p_f);
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) {
+                    d_eta += __shfl_xor_sync(0x0000ffffu, d_eta, sh, 16);
+                }
+                float d_margin_m = (d_eta / m_new_f) * 6.0f * g_m * (1.0f - g_m);
+                if (a == 0) d_tau_m_acc += -d_margin_m;
+                dr1[t_off]     += d_margin_m * c2 * p_r1;
+                dmer_r1[p_off] += d_margin_m * c2 * r1_t;
+                dr2[t_off]     += d_margin_m * c1 * p_r2;
+                dmer_r2[p_off] += d_margin_m * c1 * r2_t;
+            }
+        }
+    }
+    if (a == 0) {
+        if (use_learn_ts && dtau_surp_raw != nullptr) {
+            float sig_ts = 1.0f / (1.0f + expf(-raw_ts));
+            atomicAdd(&dtau_surp_raw[h], d_tau_s_acc * sig_ts);
+        }
+        if (use_learn_tm && dtau_merge_raw != nullptr) {
+            atomicAdd(&dtau_merge_raw[h], d_tau_m_acc * tau_m * (1.0f - tau_m));
         }
     }
 }
@@ -3586,6 +3696,7 @@ void galois_cuda_kron_overflow_bwd_f32(
 void galois_cuda_kron_overflow_v2_fwd_f32(
     const float* r1, const float* r2, const float* q1, const float* q2, const float* f,
     const float* y_base, const float* alpha_raw, const float* surp,
+    const float* tau_surp_raw, const float* tau_merge_raw,
     float* y_out, float* o_bank, float* lse,
     float* mer_r1, float* mer_r2, float* mer_f, float* mer_inv,
     int* meta_i32, int* bank_len,
@@ -3604,7 +3715,7 @@ void galois_cuda_kron_overflow_v2_fwd_f32(
     int* total_entries = meta_i32 + 6 * bhT;
 
     kron_bank_merge_fwd_kernel<<<B * H, 16>>>(
-        r1, r2, f, surp,
+        r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
         mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
         entry_t, superseded_at, parent, mass, prefix_cnt, min_active_e,
         bank_len, total_entries,
@@ -3620,11 +3731,14 @@ void galois_cuda_kron_overflow_v2_fwd_f32(
 }
 
 void galois_cuda_kron_overflow_v2_bwd_f32(
+    const float* r1, const float* r2, const float* f, const float* surp,
+    const float* tau_surp_raw, const float* tau_merge_raw,
     const float* mer_r1, const float* mer_r2, const float* mer_f, const float* mer_inv,
     const float* q1, const float* q2, const float* alpha_raw,
     const float* o_bank, const float* lse, const int* meta_i32, const float* dy,
-    float* dr1, float* dr2, float* dq1, float* dq2, float* df, float* dalpha_raw,
-    float alpha_bias, int attn_mode, int B, int T, int H
+    float* dr1, float* dr2, float* dq1, float* dq2, float* df,
+    float* dalpha_raw, float* dtau_surp_raw, float* dtau_merge_raw,
+    float tau, float merge_tau, float alpha_bias, int attn_mode, int B, int T, int H
 ) {
     size_t bhT = (size_t)B * H * T;
     size_t vec_elems = bhT * 16;
@@ -3652,10 +3766,12 @@ void galois_cuda_kron_overflow_v2_bwd_f32(
         alpha_bias, attn_mode, B, T, H
     );
     kron_bank_merge_bwd_kernel<<<B * H, 16>>>(
-        mer_r1, mer_r2, mer_r1_inv, mer_r2_inv,
+        r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
+        mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
         entry_t, parent, mass, total_entries,
         dmer_r1, dmer_r2, dmer_f, dr1, dr2, df,
-        B, T, H
+        dtau_surp_raw, dtau_merge_raw,
+        tau, merge_tau, B, T, H
     );
 }
 

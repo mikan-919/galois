@@ -483,6 +483,7 @@ pub struct KronBankV2Tape {
 pub fn kron_overflow_v2_fwd(
     r1: &Buf, r2: &Buf, q1: &Buf, q2: &Buf, f: &Buf,
     y_base: &Buf, alpha_raw: &Buf, surp: &Buf,
+    tau_surp_raw: Option<&Buf>, tau_merge_raw: Option<&Buf>,
     tau: f32, merge_tau: f32, alpha_bias: f32, cap: usize, attn_mode: u8,
     b: usize, t: usize, h: usize,
 ) -> (Buf, KronBankV2Tape) {
@@ -499,9 +500,12 @@ pub fn kron_overflow_v2_fwd(
     let mut bank_len = Buf::uninit(b * h);
     #[cfg(feature = "cuda")]
     unsafe {
+        let ts_ptr = tau_surp_raw.map_or(std::ptr::null(), |x| x.as_ptr());
+        let tm_ptr = tau_merge_raw.map_or(std::ptr::null(), |x| x.as_ptr());
         ffi::galois_cuda_kron_overflow_v2_fwd_f32(
             r1.as_ptr(), r2.as_ptr(), q1.as_ptr(), q2.as_ptr(), f.as_ptr(),
             y_base.as_ptr(), alpha_raw.as_ptr(), surp.as_ptr(),
+            ts_ptr, tm_ptr,
             y_out.as_mut_ptr(), o_bank.as_mut_ptr(), lse.as_mut_ptr(),
             mer_r1.as_mut_ptr(), mer_r2.as_mut_ptr(), mer_f.as_mut_ptr(), mer_inv.as_mut_ptr(),
             meta_i32.as_mut_ptr() as *mut i32,
@@ -511,33 +515,42 @@ pub fn kron_overflow_v2_fwd(
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (r1, r2, q1, q2, f, y_base, alpha_raw, surp, tau, merge_tau, alpha_bias, cap, attn_mode, &mut y_out, &mut o_bank, &mut lse, &mut mer_r1, &mut mer_r2, &mut mer_f, &mut mer_inv, &mut meta_i32, &mut bank_len); }
+    { let _ = (r1, r2, q1, q2, f, y_base, alpha_raw, surp, tau_surp_raw, tau_merge_raw, tau, merge_tau, alpha_bias, cap, attn_mode, &mut y_out, &mut o_bank, &mut lse, &mut mer_r1, &mut mer_r2, &mut mer_f, &mut mer_inv, &mut meta_i32, &mut bank_len); }
     (y_out, KronBankV2Tape { o_bank, lse, mer_r1, mer_r2, mer_f, mer_inv, meta_i32, bank_len })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn kron_overflow_v2_bwd_accum(
     tape: &KronBankV2Tape,
+    r1: &Buf, r2: &Buf, f: &Buf, surp: &Buf,
+    tau_surp_raw: Option<&Buf>, tau_merge_raw: Option<&Buf>,
     q1: &Buf, q2: &Buf, alpha_raw: &Buf, dy: &Buf,
     dr1: &mut Buf, dr2: &mut Buf, dq1: &mut Buf, dq2: &mut Buf, df: &mut Buf,
-    alpha_bias: f32, attn_mode: u8, b: usize, t: usize, h: usize,
+    dtau_surp_raw: Option<&mut Buf>, dtau_merge_raw: Option<&mut Buf>,
+    tau: f32, merge_tau: f32, alpha_bias: f32, attn_mode: u8, b: usize, t: usize, h: usize,
 ) -> Buf {
     let mut dalpha_raw = Buf::uninit(b * t * h);
     #[cfg(feature = "cuda")]
     unsafe {
+        let ts_ptr = tau_surp_raw.map_or(std::ptr::null(), |x| x.as_ptr());
+        let tm_ptr = tau_merge_raw.map_or(std::ptr::null(), |x| x.as_ptr());
+        let dts_ptr = dtau_surp_raw.map_or(std::ptr::null_mut(), |x| x.as_mut_ptr());
+        let dtm_ptr = dtau_merge_raw.map_or(std::ptr::null_mut(), |x| x.as_mut_ptr());
         ffi::galois_cuda_kron_overflow_v2_bwd_f32(
+            r1.as_ptr(), r2.as_ptr(), f.as_ptr(), surp.as_ptr(),
+            ts_ptr, tm_ptr,
             tape.mer_r1.as_ptr(), tape.mer_r2.as_ptr(), tape.mer_f.as_ptr(), tape.mer_inv.as_ptr(),
             q1.as_ptr(), q2.as_ptr(), alpha_raw.as_ptr(),
             tape.o_bank.as_ptr(), tape.lse.as_ptr(),
             tape.meta_i32.as_ptr() as *const i32,
             dy.as_ptr(),
             dr1.as_mut_ptr(), dr2.as_mut_ptr(), dq1.as_mut_ptr(), dq2.as_mut_ptr(), df.as_mut_ptr(),
-            dalpha_raw.as_mut_ptr(),
-            alpha_bias, attn_mode as i32, b as i32, t as i32, h as i32,
+            dalpha_raw.as_mut_ptr(), dts_ptr, dtm_ptr,
+            tau, merge_tau, alpha_bias, attn_mode as i32, b as i32, t as i32, h as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (tape, q1, q2, alpha_raw, dy, dr1, dr2, dq1, dq2, df, alpha_bias, attn_mode, &mut dalpha_raw); }
+    { let _ = (tape, r1, r2, f, surp, tau_surp_raw, tau_merge_raw, q1, q2, alpha_raw, dy, dr1, dr2, dq1, dq2, df, dtau_surp_raw, dtau_merge_raw, tau, merge_tau, alpha_bias, attn_mode, &mut dalpha_raw); }
     dalpha_raw
 }
 
