@@ -286,11 +286,29 @@ impl ArenaLM {
                 }
                 LayerKind::MesTpr { tau, merge_tau, .. } => {
                     let h_tpr = dim / 16;
-                    // Learnable per-head tau_surp (softplus(-0.433) ≈ 0.50) & tau_merge (sigmoid(0.8473) ≈ 0.70)
-                    let tau_surp_p = if tau < -5.0 {
+                    // Learnable per-head tau_surp & tau_merge:
+                    //   tau <= -15.0: Diversified init (0.25..0.75) + 10x LR boost
+                    //   tau <  -5.0:  Uniform init (0.50) + 1x LR
+                    let tau_surp_p = if tau <= -15.0 {
+                        let init: Vec<f32> = (0..h_tpr).map(|hi| {
+                            let u = if h_tpr > 1 { hi as f32 / (h_tpr - 1) as f32 } else { 0.5 };
+                            let ts = 0.25 + 0.50 * u; // 0.25 .. 0.75
+                            (ts.exp() - 1.0).max(1e-4).ln()
+                        }).collect();
+                        Some(Param::new(Buf::from_slice(&init)))
+                    } else if tau < -5.0 {
                         Some(Param::new(Buf::from_slice(&vec![-0.433f32; h_tpr])))
                     } else { None };
-                    let tau_merge_p = if merge_tau < -5.0 {
+                    let tau_merge_p = if merge_tau <= -15.0 {
+                        let init: Vec<f32> = (0..h_tpr).map(|hi| {
+                            // Strided permutation so (tau_surp, tau_merge) spans all 4 archetypes
+                            let perm = (hi * 3 + 1) % h_tpr.max(1);
+                            let u = if h_tpr > 1 { perm as f32 / (h_tpr - 1) as f32 } else { 0.5 };
+                            let tm = 0.45 + 0.45 * u; // 0.45 .. 0.90
+                            (tm / (1.0 - tm)).ln()
+                        }).collect();
+                        Some(Param::new(Buf::from_slice(&init)))
+                    } else if merge_tau < -5.0 {
                         Some(Param::new(Buf::from_slice(&vec![0.8473f32; h_tpr])))
                     } else { None };
                     (
@@ -898,8 +916,17 @@ impl ArenaLM {
             if let Some(ref mut p) = b.k_norm { p.step(lr, 0.0, step, gscale); }
             if let Some(ref mut p) = b.extra1 { p.step(lr, wd, step, gscale); }
             if let Some(ref mut p) = b.extra2 { p.step(lr, wd, step, gscale); }
-            if let Some(ref mut p) = b.extra3 { p.step(lr, wd, step, gscale); }
-            if let Some(ref mut p) = b.extra4 { p.step(lr, wd, step, gscale); }
+            let (e3_lr, e3_wd, e4_lr, e4_wd) = match b.kind {
+                LayerKind::MesTpr { tau, merge_tau, .. } => (
+                    if tau <= -15.0 { lr * 10.0 } else { lr },
+                    0.0,
+                    if merge_tau <= -15.0 { lr * 10.0 } else { lr },
+                    0.0,
+                ),
+                _ => (lr, wd, lr, wd),
+            };
+            if let Some(ref mut p) = b.extra3 { p.step(e3_lr, e3_wd, step, gscale); }
+            if let Some(ref mut p) = b.extra4 { p.step(e4_lr, e4_wd, step, gscale); }
             b.o_w.step(lr, wd, step, gscale);
             b.norm2.step(lr, 0.0, step, gscale);
             b.ffn_w1.step(lr, wd, step, gscale);
@@ -994,6 +1021,17 @@ impl ArenaLM {
             let tm_avg = tm_all.iter().sum::<f32>() / tm_all.len().max(1) as f32;
             println!("  [Learned Taus: {}] tau_surp={:.3} [{:.3}..{:.3}] | tau_merge={:.3} [{:.3}..{:.3}] | per-layer(s/m): {}",
                 label, ts_avg, ts_min, ts_max, tm_avg, tm_min, tm_max, layer_strs.join(" "));
+            // Show head specialization archetypes across all heads:
+            //   Exact-Mem (ts<0.45, tm>0.72), Compress (tm<0.58), Strict-Needle (ts>0.60, tm>0.72), Balanced (other)
+            let (mut n_exact, mut n_comp, mut n_strict, mut n_bal) = (0usize, 0usize, 0usize, 0usize);
+            for (&ts, &tm) in ts_all.iter().zip(tm_all.iter()) {
+                if ts < 0.45 && tm > 0.72 { n_exact += 1; }
+                else if tm < 0.58 { n_comp += 1; }
+                else if ts > 0.60 && tm > 0.72 { n_strict += 1; }
+                else { n_bal += 1; }
+            }
+            println!("    -> Head Archetypes ({} heads): Exact-Mem={}, Aggressive-Compress={}, Strict-Needle={}, Balanced={}",
+                ts_all.len(), n_exact, n_comp, n_strict, n_bal);
         }
     }
 
@@ -1433,6 +1471,19 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("LearnTau Softmax-1",         make_full(lt_sm1, false)),
             ("LearnTau ReLU^2",            make_full(lt_r2, false)),
             ("LearnTau ReLU^3",            make_full(lt_r3, false)),
+        ]
+    } else if suite == "learn10x-lm" {
+        let bs_k4   = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let lt1_sm1 = LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 0, merge_tau: -10.0 };
+        let lt10_s1 = LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 0, merge_tau: -20.0 };
+        let lt10_r2 = LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 1, merge_tau: -20.0 };
+        let lt10_r3 = LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 2, merge_tau: -20.0 };
+        vec![
+            ("BiSparse WY (k=4, O1)",       make_full(bs_k4, false)),
+            ("LearnTau-1x Softmax-1",       make_full(lt1_sm1, false)),
+            ("LearnTau-10x+Div Softmax-1",  make_full(lt10_s1, false)),
+            ("LearnTau-10x+Div ReLU^2",     make_full(lt10_r2, false)),
+            ("LearnTau-10x+Div ReLU^3",     make_full(lt10_r3, false)),
         ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
@@ -2388,7 +2439,7 @@ fn run_auto_mes_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: u
     }
 }
 
-fn run_learn_tau_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+fn run_learn_tau_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize, boost10x: bool) {
     let n_kv_train = 64usize;
     let n_q_train = 32usize;
     let head_dim = dim / n_heads;
@@ -2397,12 +2448,21 @@ fn run_learn_tau_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: 
         (0..n_layers).map(|_| (k, false, fd)).collect()
     };
 
-    let configs: Vec<(&str, LayerKind, f32)> = vec![
-        ("v2 ReLU^3 (Fix 0.5/0.7)", LayerKind::MesTpr { topk: 4, tau:   0.5, cap: 64, attn_mode: 2, merge_tau:   0.70 },   0.5),
-        ("LearnTau Softmax-1",      LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 0, merge_tau: -10.00 }, -10.0),
-        ("LearnTau ReLU^2",         LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 1, merge_tau: -10.00 }, -10.0),
-        ("LearnTau ReLU^3",         LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 2, merge_tau: -10.00 }, -10.0),
-    ];
+    let configs: Vec<(&str, LayerKind, f32)> = if boost10x {
+        vec![
+            ("LearnTau-1x ReLU^3",         LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 2, merge_tau: -10.00 }, -10.0),
+            ("LearnTau-10x+Div Softmax-1", LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 0, merge_tau: -20.00 }, -20.0),
+            ("LearnTau-10x+Div ReLU^2",    LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 1, merge_tau: -20.00 }, -20.0),
+            ("LearnTau-10x+Div ReLU^3",    LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 2, merge_tau: -20.00 }, -20.0),
+        ]
+    } else {
+        vec![
+            ("v2 ReLU^3 (Fix 0.5/0.7)", LayerKind::MesTpr { topk: 4, tau:   0.5, cap: 64, attn_mode: 2, merge_tau:   0.70 },   0.5),
+            ("LearnTau Softmax-1",      LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 0, merge_tau: -10.00 }, -10.0),
+            ("LearnTau ReLU^2",         LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 1, merge_tau: -10.00 }, -10.0),
+            ("LearnTau ReLU^3",         LayerKind::MesTpr { topk: 4, tau: -10.0, cap: 64, attn_mode: 2, merge_tau: -10.00 }, -10.0),
+        ]
+    };
 
     let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
         ("ID 512/64",   train_len, 64,  32, 16, 2, true),
@@ -2576,7 +2636,15 @@ pub fn run_arch_arena_cli(args: &[String]) {
     if mode == "learn-mqar" {
         let steps = fixed_steps.unwrap_or(1200);
         let mqar_batch = batch_opt.unwrap_or(16);
-        run_learn_tau_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch);
+        run_learn_tau_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch, false);
+    }
+    if mode == "learn10x-lm" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "learn10x-lm", curve_every, &eval_lens);
+    }
+    if mode == "learn10x-mqar" {
+        let steps = fixed_steps.unwrap_or(1200);
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_learn_tau_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch, true);
     }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
