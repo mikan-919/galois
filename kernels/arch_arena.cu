@@ -3969,6 +3969,7 @@ __global__ void qaks_swiglu_fwd_kernel(
     const float* __restrict__ k,
     const float* __restrict__ q,
     const float* __restrict__ gv,
+    const float* __restrict__ base_theta,
     float* __restrict__ k_out,
     float* __restrict__ inv_norm,
     int B, int T, int H
@@ -3978,6 +3979,7 @@ __global__ void qaks_swiglu_fwd_kernel(
     if (idx >= total) return;
 
     int bt = idx / H;
+    int h = idx - bt * H;
     int t = bt % T;
     int base = idx * 16;
 
@@ -3994,7 +3996,8 @@ __global__ void qaks_swiglu_fwd_kernel(
     float v = gv[idx * 2 + 1];
     float sig = 1.0f / (1.0f + expf(-g));
     float silu = g * sig;
-    float z = silu * (1.0f + v);
+    float b_val = (base_theta != nullptr) ? base_theta[h] : 0.0f;
+    float z = b_val + silu * (1.0f + v);
     float th_t = tanhf(z);
     float theta = 1.5707963267948966f * th_t;
     float c = cosf(theta);
@@ -4023,10 +4026,12 @@ __global__ void qaks_swiglu_bwd_kernel(
     const float* __restrict__ k_out,
     const float* __restrict__ inv_norm,
     const float* __restrict__ gv,
+    const float* __restrict__ base_theta,
     const float* __restrict__ dk_out,
     float* __restrict__ dk,
     float* __restrict__ dq_accum,
     float* __restrict__ dgv,
+    float* __restrict__ dbase_accum,
     int B, int T, int H
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4034,6 +4039,7 @@ __global__ void qaks_swiglu_bwd_kernel(
     if (idx >= total) return;
 
     int bt = idx / H;
+    int h = idx - bt * H;
     int t = bt % T;
     int base = idx * 16;
 
@@ -4053,7 +4059,8 @@ __global__ void qaks_swiglu_bwd_kernel(
     float silu = g * sig;
     float dsilu_dg = sig * (1.0f + g * (1.0f - sig));
     float vp = 1.0f + v;
-    float z = silu * vp;
+    float b_val = (base_theta != nullptr) ? base_theta[h] : 0.0f;
+    float z = b_val + silu * vp;
     float th_t = tanhf(z);
     float theta = 1.5707963267948966f * th_t;
     float c = cosf(theta);
@@ -4079,28 +4086,31 @@ __global__ void qaks_swiglu_bwd_kernel(
     float dz = dtheta * 1.5707963267948966f * (1.0f - th_t * th_t);
     dgv[idx * 2] = dz * dsilu_dg * vp;
     dgv[idx * 2 + 1] = dz * silu;
+    if (dbase_accum != nullptr) {
+        atomicAdd(&dbase_accum[h], dz);
+    }
 }
 
 void galois_cuda_qaks_swiglu_fwd_f32(
-    const float* k, const float* q, const float* gv,
+    const float* k, const float* q, const float* gv, const float* base_theta,
     float* k_out, float* inv_norm, int B, int T, int H
 ) {
     int total = B * T * H;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    qaks_swiglu_fwd_kernel<<<blocks, threads>>>(k, q, gv, k_out, inv_norm, B, T, H);
+    qaks_swiglu_fwd_kernel<<<blocks, threads>>>(k, q, gv, base_theta, k_out, inv_norm, B, T, H);
 }
 
 void galois_cuda_qaks_swiglu_bwd_f32(
     const float* k, const float* q, const float* k_out, const float* inv_norm,
-    const float* gv, const float* dk_out,
-    float* dk, float* dq_accum, float* dgv, int B, int T, int H
+    const float* gv, const float* base_theta, const float* dk_out,
+    float* dk, float* dq_accum, float* dgv, float* dbase_accum, int B, int T, int H
 ) {
     int total = B * T * H;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     qaks_swiglu_bwd_kernel<<<blocks, threads>>>(
-        k, q, k_out, inv_norm, gv, dk_out, dk, dq_accum, dgv, B, T, H
+        k, q, k_out, inv_norm, gv, base_theta, dk_out, dk, dq_accum, dgv, dbase_accum, B, T, H
     );
 }
 

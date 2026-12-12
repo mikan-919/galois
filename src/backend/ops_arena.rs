@@ -640,40 +640,44 @@ pub fn qaks_shift_bwd_accum(
 // =============================================================================
 
 pub fn qaks_swiglu_fwd(
-    k: &Buf, q: &Buf, gv: &Buf, b: usize, t: usize, h: usize,
+    k: &Buf, q: &Buf, gv: &Buf, base_theta: Option<&Buf>, b: usize, t: usize, h: usize,
 ) -> (Buf, Buf) {
     let mut k_out = Buf::uninit(b * t * h * 16);
     let mut inv_norm = Buf::uninit(b * t * h);
     #[cfg(feature = "cuda")]
     unsafe {
+        let base_ptr = base_theta.map_or(std::ptr::null(), |p| p.as_ptr());
         ffi::galois_cuda_qaks_swiglu_fwd_f32(
-            k.as_ptr(), q.as_ptr(), gv.as_ptr(),
+            k.as_ptr(), q.as_ptr(), gv.as_ptr(), base_ptr,
             k_out.as_mut_ptr(), inv_norm.as_mut_ptr(),
             b as i32, t as i32, h as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (k, q, gv, &mut k_out, &mut inv_norm); }
+    { let _ = (k, q, gv, base_theta, &mut k_out, &mut inv_norm); }
     (k_out, inv_norm)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn qaks_swiglu_bwd_accum(
-    k: &Buf, q: &Buf, k_out: &Buf, inv_norm: &Buf, gv: &Buf, dk_out: &Buf,
-    dq_accum: &mut Buf, b: usize, t: usize, h: usize,
+    k: &Buf, q: &Buf, k_out: &Buf, inv_norm: &Buf, gv: &Buf, base_theta: Option<&Buf>,
+    dk_out: &Buf, dq_accum: &mut Buf, dbase_accum: Option<&mut Buf>,
+    b: usize, t: usize, h: usize,
 ) -> (Buf, Buf) {
     let mut dk = Buf::uninit(b * t * h * 16);
     let mut dgv = Buf::uninit(b * t * h * 2);
     #[cfg(feature = "cuda")]
     unsafe {
+        let base_ptr = base_theta.map_or(std::ptr::null(), |p| p.as_ptr());
+        let dbase_ptr = dbase_accum.map_or(std::ptr::null_mut(), |p| p.as_mut_ptr());
         ffi::galois_cuda_qaks_swiglu_bwd_f32(
             k.as_ptr(), q.as_ptr(), k_out.as_ptr(), inv_norm.as_ptr(),
-            gv.as_ptr(), dk_out.as_ptr(),
-            dk.as_mut_ptr(), dq_accum.as_mut_ptr(), dgv.as_mut_ptr(),
+            gv.as_ptr(), base_ptr, dk_out.as_ptr(),
+            dk.as_mut_ptr(), dq_accum.as_mut_ptr(), dgv.as_mut_ptr(), dbase_ptr,
             b as i32, t as i32, h as i32,
         );
     }
     #[cfg(not(feature = "cuda"))]
-    { let _ = (k, q, k_out, inv_norm, gv, dk_out, dq_accum, &mut dk, &mut dgv); }
+    { let _ = (k, q, k_out, inv_norm, gv, base_theta, dk_out, dq_accum, dbase_accum, &mut dk, &mut dgv); }
     (dk, dgv)
 }
