@@ -1,0 +1,273 @@
+{
+  "experiment": "idea1_parasitic_tpr",
+  "date": "2026-12-12",
+  "papers": [
+    "Howe (2026-07) arXiv:2609.18966 - The Automaton Underneath",
+    "Zhang (2026-06) arXiv:2607.11897 - Semidirect Fourier Delta Attention (SFDA)"
+  ],
+  "elapsed_secs": 16.444,
+  "verification": {
+    "orthogonality_fro_err_pure": 8.386247e-7,
+    "orthogonality_fro_err_qaks": 9.703832e-7,
+    "sfda_chunk_wy_out_max_diff": 1.430511e-6,
+    "sfda_chunk_wy_state_max_diff": 2.980232e-7,
+    "causality_householder_prefix_diff": 0.000000e0,
+    "causality_sfda_wy_prefix_diff": 0.000000e0,
+    "grad_rel_err_wu": 6.520028e-3,
+    "grad_rel_err_wphi": 1.281665e-4,
+    "grad_rel_err_wb": 1.726263e-3,
+    "grad_rel_err_readout": 1.755076e-4,
+    "grad_rel_err_sfda_theta": 4.016600e-4,
+    "grad_rel_err_sfda_beta": 7.053266e-4,
+    "grad_rel_err_sfda_wk": 4.821969e-3
+  },
+  "experiment_a_parasitic_attractor": [
+    {
+      "task": "Z2_Parity",
+      "regime": "+b_Affine",
+      "n_h": 1,
+      "b_norm_init": 0.4142,
+      "b_norm_final": 1.5650,
+      "h_norm_l32": 20.3128,
+      "h_norm_l256": 162.1443,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 0.7273,
+      "acc_ood_l256": 0.6125,
+      "inference_probe_l128": {
+        "alpha_1.0": 0.7273,
+        "alpha_0.5": 0.7902,
+        "alpha_0.2": 0.9719,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 0.6125,
+        "alpha_0.5": 0.6447,
+        "alpha_0.2": 0.7363,
+        "alpha_0.0": 1.0000
+      }
+    },
+    {
+      "task": "Z2_Parity",
+      "regime": "NormReg_+b",
+      "n_h": 1,
+      "b_norm_init": 0.4142,
+      "b_norm_final": 0.0005,
+      "h_norm_l32": 1.0002,
+      "h_norm_l256": 1.0020,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000,
+      "inference_probe_l128": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      }
+    },
+    {
+      "task": "Z2_Parity",
+      "regime": "-b_PureAutomaton",
+      "n_h": 1,
+      "b_norm_init": 0.0000,
+      "b_norm_final": 0.0000,
+      "h_norm_l32": 1.0000,
+      "h_norm_l256": 1.0000,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000,
+      "inference_probe_l128": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      }
+    },
+    {
+      "task": "S3_NonAbelian",
+      "regime": "+b_Affine",
+      "n_h": 2,
+      "b_norm_init": 0.3478,
+      "b_norm_final": 3.3795,
+      "h_norm_l32": 12.7174,
+      "h_norm_l256": 89.3349,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 0.5972,
+      "acc_ood_l256": 0.3810,
+      "inference_probe_l128": {
+        "alpha_1.0": 0.5972,
+        "alpha_0.5": 0.6399,
+        "alpha_0.2": 0.7609,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 0.3810,
+        "alpha_0.5": 0.4052,
+        "alpha_0.2": 0.4734,
+        "alpha_0.0": 1.0000
+      }
+    },
+    {
+      "task": "S3_NonAbelian",
+      "regime": "NormReg_+b",
+      "n_h": 2,
+      "b_norm_init": 0.3478,
+      "b_norm_final": 0.0005,
+      "h_norm_l32": 1.0003,
+      "h_norm_l256": 1.0009,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000,
+      "inference_probe_l128": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      }
+    },
+    {
+      "task": "S3_NonAbelian",
+      "regime": "-b_PureAutomaton",
+      "n_h": 2,
+      "b_norm_init": 0.0000,
+      "b_norm_final": 0.0000,
+      "h_norm_l32": 1.0000,
+      "h_norm_l256": 1.0000,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000,
+      "inference_probe_l128": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      },
+      "inference_probe_l256": {
+        "alpha_1.0": 1.0000,
+        "alpha_0.5": 1.0000,
+        "alpha_0.2": 1.0000,
+        "alpha_0.0": 1.0000
+      }
+    }
+  ],
+  "experiment_a_reflection_length_law": [
+    {
+      "task": "Z2_Parity",
+      "n_h": 1,
+      "use_qaks": false,
+      "theoretical_min_nh": 1,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000
+    },
+    {
+      "task": "S3_NonAbelian",
+      "n_h": 1,
+      "use_qaks": false,
+      "theoretical_min_nh": 2,
+      "acc_id_l32": 0.4019,
+      "acc_ood_l128": 0.3467,
+      "acc_ood_l256": 0.3511
+    },
+    {
+      "task": "S3_NonAbelian",
+      "n_h": 2,
+      "use_qaks": false,
+      "theoretical_min_nh": 2,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000
+    },
+    {
+      "task": "S4_NonAbelian",
+      "n_h": 1,
+      "use_qaks": false,
+      "theoretical_min_nh": 3,
+      "acc_id_l32": 0.3987,
+      "acc_ood_l128": 0.2886,
+      "acc_ood_l256": 0.2529
+    },
+    {
+      "task": "S4_NonAbelian",
+      "n_h": 2,
+      "use_qaks": false,
+      "theoretical_min_nh": 3,
+      "acc_id_l32": 0.3713,
+      "acc_ood_l128": 0.2924,
+      "acc_ood_l256": 0.2491
+    },
+    {
+      "task": "S4_NonAbelian",
+      "n_h": 3,
+      "use_qaks": false,
+      "theoretical_min_nh": 3,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000
+    },
+    {
+      "task": "S4_NonAbelian",
+      "n_h": 1,
+      "use_qaks": true,
+      "theoretical_min_nh": 3,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000
+    }
+  ],
+  "experiment_b_sfda_vs_kda": [
+    {
+      "task": "Cyclic_C5",
+      "model": "KDA_theta0",
+      "learn_phase": false,
+      "acc_id_l32": 0.3469,
+      "acc_ood_l64": 0.2869,
+      "acc_ood_l128": 0.2391,
+      "acc_ood_l256": 0.2138
+    },
+    {
+      "task": "Cyclic_C5",
+      "model": "SFDA_LearnedPhase",
+      "learn_phase": true,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l64": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 0.8932
+    },
+    {
+      "task": "Reset_C3",
+      "model": "KDA_theta0",
+      "learn_phase": false,
+      "acc_id_l32": 0.7727,
+      "acc_ood_l64": 0.7517,
+      "acc_ood_l128": 0.7428,
+      "acc_ood_l256": 0.7460
+    },
+    {
+      "task": "Reset_C3",
+      "model": "SFDA_LearnedPhase",
+      "learn_phase": true,
+      "acc_id_l32": 1.0000,
+      "acc_ood_l64": 1.0000,
+      "acc_ood_l128": 1.0000,
+      "acc_ood_l256": 1.0000
+    }
+  ]
+}

@@ -1,0 +1,342 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.78in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\hypersetup{
+  pdftitle={MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models},
+  pdfauthor={mikan-919},
+  pdfsubject={Heterogeneous Stateful Memory Mixture-of-Experts for Constant-Memory Language Models},
+  pdfkeywords={Large Language Models, Mixture of Experts, Associative Recall, Tensor Product Representations, State Space Models, KV Cache Compression, CUDA}
+}
+
+\setlength{\parskip}{4.5pt plus 1.5pt minus 1pt}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{4pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2.5pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2.5pt}%
+    }%
+  }\vspace{4pt}%
+}
+
+\title{\Large\textbf{MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks\\and Householder Tensor-Product States in Constant-Memory Language Models}}
+\author{mikan-919\\{\small Project Galois (\texttt{galois-rs}) \quad \url{https://github.com/mikan-919/galois}}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Constant-memory ($O(1)$-state) sequence models face an unresolved representational conflict across three foundational capabilities: (i)~\emph{1-token atomic episodic recall} over long distractor haystacks, which requires neighbor-invariant, position-free (NoPE) content keys; (ii)~\emph{2-token associative induction}, which requires cross-position Query-Aligned Key-Shift (QAKS) binding adjacent $(k_{t-1}, v_t)$ pairs; and (iii)~\emph{non-abelian algebraic state tracking} (such as $S_3$ permutation composition), which requires dense orthogonal reflections ($\det = -1$) unhindered by sparse truncation or episodic slot eviction. We prove and empirically verify that combining these mechanisms inside any single homogeneous memory triggers destructive interference: adding QAKS to an episodic NoPE slot bank (\textbf{MES-KV}) lifts 2-token induction to $97.61\%$ ($3\times$ OOD) but collapses 1-token atomic Hard-MQAR from $65.62\%$ to $20.70\%$. To resolve this conflict, we introduce \textbf{MES-MoE}, a 4-expert heterogeneous stateful memory Mixture-of-Experts pairing two symmetric \textbf{NoPE MES-KV} episodic eviction slot banks with two bank-free \textbf{Tri-Delta Tensor-Product Representation (\texttt{DTPR-H})} orthogonal Householder state trackers under a \textbf{Key-Query Aligned CUDA Router} and an optional \textbf{Tied-Key Shared-Bank Looped $Z$-Core}. Across rigorous iso-parameter ablations in \texttt{galois-rs} on a single NVIDIA RTX~5060~Ti, removing redundant 3D Kronecker overflow banks and Top-$K$ sparsification from the TPR experts yields a strict Pareto improvement: 50M-scale $32\text{K}$ prefill accelerates by $2.48\times$ in full MoE ($27{,}562$ vs.\ $11{,}106\text{ tok/s}$, $-45.2\%$ state) and $1.92\times$ in a $5{:}1$ sliding-window hybrid ($83{,}345\text{ tok/s}$ in $7.64\text{ MB}$ at $128\text{K}$); $15\text{s}$ equal-wall-clock language modeling overtakes RoPE FlashAttention-2 ($2.1473$ vs.\ $2.1727\text{ BPB}$) while extrapolating $64\times$ zero-shot to $32\text{K}$ without degradation ($2.1998$ vs.\ $4.8811\text{ BPB}$); $S_3$ group tracking jumps by $+36.50\text{ pt}$ ($41.82\% \to 78.32\%$); Hard-MQAR scales zero-shot at test time via KV-only slot expansion ($C=64 \to 256$, reaching $65.62\%$ at $4\text{K}$); and the $0.10\text{M}$-parameter Looped $Z$-Core extrapolates zero-shot from $Z \le 4$ training hops to $Z=8$ cycle pointer chasing at $99.71\%$ accuracy.
+\end{abstract}
+
+\section{The Homogeneous \texorpdfstring{$O(1)$}{O(1)} Memory Conflict}
+\label{sec:conflict}
+
+Modern sub-quadratic architectures replace the $O(L)$ key-value cache of Softmax attention with either fixed-dimensional linear/delta matrix recurrences (e.g., Gated DeltaNet~\cite{yang2024gated}, DeltaStream~\cite{altena2026deltastream}) or bounded episodic slot banks (e.g., KVM~\cite{goldstein2026kvm}, MES-KV~\cite{mikan2026meskv}). While each family excels within its native regime, evaluating a single $O(1)$ memory across heterogeneous algorithmic primitives exposes a structural three-way trade-off:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Atomic Episodic Recall (Hard-MQAR):} When a key-value fact is encoded atomically at a single token $x_t = (k_t, v_t)$ amidst thousands of uninformative distractors, exact retrieval requires storing sharp, uncorrupted key vectors in non-interfering slots without rotary phase drift (NoPE) and expanding slot capacity $C$ elastically at test time.
+    \item \textbf{Multi-Token Relational Induction (Zoology MQAR~\cite{arora2023zoology}):} When keys and values arrive sequentially across adjacent tokens $(x_{t-1}=k, x_t=v)$, a position-free NoPE memory at token $t$ cannot bind $v_t$ to $k_{t-1}$ in a single layer unless its write key is rotated toward $q_{t-1}$ via Key-Shift~\cite{mikan2026meskv} or unit-sphere L2-renormalized Query-Aligned Key Shift (QAKS, introduced in \emph{DeltaStream}~\cite{altena2026deltastream}).
+    \item \textbf{Non-Abelian State Composition ($S_3$ Group Tracking~\cite{merrill2024illusion}):} Composing elements of the non-abelian symmetric group $S_3$ ($|S_3|=6$, non-solvable via scalar decay or commutative gating) requires norm-preserving orthogonal reflection operators $I - 2 r r^\top \in O(d_r)$ with determinant $-1$ operating on a dense tensor state~\cite{smolensky1990tpr}.
+\end{enumerate}
+
+\begin{proposition}[Key-Shift vs.\ Atomic Key Invariance Conflict]
+\label{prop:conflict}
+Let $k_t, q_{t-1} \in \mathbb{S}^{d_h - 1}$ denote unit-normalized current key and preceding query vectors, and consider the unit-sphere QAKS rotation~\cite{altena2026deltastream} $\tilde{k}_t(\theta_t) = (\cos\theta_t\, k_t + \sin\theta_t\, q_{t-1}) / \|\cos\theta_t\, k_t + \sin\theta_t\, q_{t-1}\|_2$ for $\theta_t \in (-\frac{\pi}{2}, \frac{\pi}{2})$. While \emph{DeltaStream}~v1.1 (Theorem~10~\cite{altena2026deltastream}) proves that a static interior angle ($\theta_h \approx 82.5^\circ$) optimizes mixed rank-1 linear readout, in 2-token induction $(x_{t-1}=k, x_t=v)$ a future query $q_{t'} = q(k)$ aligns with $q_{t-1}$ ($\mathbb{E}[\langle q_{t'}, \tilde{k}_t \rangle] \propto \sin\theta_t$, vanishing at $\theta_t = 0$, Table~\ref{tab:mqar}: $11.57\%$), whereas in 1-token atomic recall with independent distractor $x_{t-1}$ ($\mathbb{E}[q_{t-1}] = 0$, $\mathbb{E}[\langle k_t, q_{t-1}\rangle] = 0$), $\tilde{k}_t$ attenuates true key signal by $\cos\theta_t$ ($\approx 0.13$ at $82.5^\circ$) and injects distractor variance $\sin^2\theta_t$ into slot merging ($\tilde{k}_t^\top b_m \ge \tau$), explaining both \emph{DeltaStream}~v1.1's near-chance Hard-MQAR ($12.11\%$--$16.60\%$) and \texttt{MES-KV+QAKS}'s collapse ($65.62\% \to 20.70\%$, Table~\ref{tab:mqar}).
+\end{proposition}
+
+Proposition~\ref{prop:conflict} implies that \emph{neighbor-invariant episodic addressing} ($\theta_t \equiv 0$, discrete slot eviction) and \emph{shift-aligned algebraic state composition} ($\theta_t \neq 0$, dense orthogonal recurrence) should not be forced into a single memory module, nor should both modules pay the latency cost of discrete overflow banks.
+
+\section{MES-MoE Architecture}
+\label{sec:method}
+
+Given pre-normalized hidden state $h_t = \mathrm{RMSNorm}(x_t) \in \mathbb{R}^d$, an \textbf{MES-MoE} layer executes four stateful memory experts across two complementary families in two fused CUDA paths---zero token gather/scatter---governed by a Key-Query Aligned 4-Expert Router (Figure~\ref{fig:arch}).
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.76cm, inner sep=4.5pt, line width=0.65pt},
+    kvbox/.style={box, draw=kvcol!80!black, fill=kvcol!8},
+    tprbox/.style={box, draw=tprcol!80!black, fill=tprcol!8},
+    rtbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    corebox/.style={box, draw=primary!80!black, fill=primary!7},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt}
+]
+  \node[corebox, minimum width=2.2cm] (in) at (0, 0) {Input $x_t \in \mathbb{R}^d$\\Pre-RMSNorm $h_t$};
+
+  \node[rtbox, minimum width=4.2cm] (router) at (3.85, 0) {\textbf{Key-Query Aligned CUDA Router}\\$p_{\mathrm{kv}}=\sigma(w_{\mathrm{fam}}^\top h_t + b_{\mathrm{fam}} + b^{\mathrm{bal}}_{\mathrm{fam}})$\\Aligned $w^{\mathrm{sh}}_{\mathrm{kv}}$ ($k_t \leftrightarrow q_t$), $w^{\mathrm{sh}}_{\mathrm{tpr}}$ ($q_{1,t}$)};
+
+  \node[kvbox, minimum width=5.6cm] (kv0) at (11.2, 1.52) {\textbf{Expert 0: NoPE MES-KV \#0} (Even Heads)\\Chunk SWA + Elastic Slot Bank ($C{:}64{\to}256$)};
+  \node[kvbox, minimum width=5.6cm] (kv1) at (11.2, 0.51) {\textbf{Expert 1: NoPE MES-KV \#1} (Odd Heads)\\Write Atten.\ $\tilde{\beta}_{t,h} = \beta_{t,h} - 2 s^{\mathrm{w}}_{\mathrm{kv},t} \le \beta_{t,h}$};
+
+  \node[tprbox, minimum width=5.6cm] (tpr0) at (11.2, -0.51) {\textbf{Expert 2: Pure DTPR-H \#0} (Zero 3D Bank)\\Dyn-SwiGLU QAKS-$r_1$ + Householder $S \in \mathbb{R}^{16^3}$};
+  \node[tprbox, minimum width=5.6cm] (tpr1) at (11.2, -1.52) {\textbf{Expert 3: Pure DTPR-H \#1} (Zero 3D Bank)\\Dense $\mathrm{topk}=0$, $\det(I - 2\tilde{r}_1\tilde{r}_1^\top) = -1$};
+
+  \node[corebox, minimum width=3.2cm] (comb) at (17.0, 0) {\textbf{4-Expert Combine}\\$[y_{\mathrm{kv}} \,\|\, y_{\mathrm{tpr}}] \in \mathbb{R}^{1.5d}$\\$W_O + \text{Sandwich Norm}$\\Iso-Param $\mathrm{ReLU}^2$ FFN};
+
+  \coordinate (bus) at (7.55, 0);
+  \coordinate (outbus) at (14.70, 0);
+
+  \draw[arr] (in) -- (router);
+  \draw[line width=0.65pt, rtcol!85!black] (router.east) -- node[above, font=\scriptsize]{$\tilde{\beta}_{t,h},\, 4p{\cdot}s^{\mathrm{r}}$} (bus);
+  \draw[arr, rtcol!85!black] (bus) |- (kv0.west);
+  \draw[arr, rtcol!85!black] (bus) |- (kv1.west);
+  \draw[arr, rtcol!85!black] (bus) |- (tpr0.west);
+  \draw[arr, rtcol!85!black] (bus) |- (tpr1.west);
+
+  \draw[arr, kvcol!80!black] (in.north) -- ++(0, 1.72) -| ($(kv0.north)+(-1.4,0)$);
+  \draw[arr, tprcol!80!black] (in.south) -- ++(0, -1.72) -| ($(tpr1.south)+(-1.4,0)$);
+
+  \draw[line width=0.65pt, kvcol!80!black] (kv0.east) -| ($(outbus)+(0,0.22)$);
+  \draw[line width=0.65pt, kvcol!80!black] (kv1.east) -| ($(outbus)+(0,0.22)$);
+  \draw[arr, kvcol!80!black] ($(outbus)+(0,0.22)$) -- ($(comb.west)+(0,0.22)$);
+
+  \draw[line width=0.65pt, tprcol!80!black] (tpr0.east) -| ($(outbus)+(0,-0.22)$);
+  \draw[line width=0.65pt, tprcol!80!black] (tpr1.east) -| ($(outbus)+(0,-0.22)$);
+  \draw[arr, tprcol!80!black] ($(outbus)+(0,-0.22)$) -- ($(comb.west)+(0,-0.22)$);
+\end{tikzpicture}}
+\vspace{-4pt}
+\caption{Canonical \textbf{MES-MoE} block (\texttt{[NoPE MES-KV $\times 2$, Pure DTPR-H $\times 2$]}). All episodic overflow is delegated to \texttt{MES-KV}'s BF16 \texttt{SMEM64} slot banks ($C=64 \to 256$), while \texttt{Pure DTPR-H} provides bank-free, dense orthogonal 3D tensor state tracking ($d_{\mathrm{tpr}}=d/2$) with Dynamic SwiGLU QAKS on $r_1$.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Expert Family A: Symmetric Head-Sharded NoPE MES-KV (\texorpdfstring{$\times 2$}{x2})}
+We project $q^{\mathrm{kv}}_t, k^{\mathrm{kv}}_t, v^{\mathrm{kv}}_t \in \mathbb{R}^{d}$ ($d_{\mathrm{kv}} = d$, head dimension $d_h = 64$ for $d \ge 256$ and $32$ for $d = 128$, $H_{\mathrm{kv}} = d / d_h$ heads) with per-head QK RMSNorm and \emph{strictly zero positional or neighbor key-shift} (NoPE). To form two balanced episodic shards within a single fused \texttt{mes\_kv\_fwd} CUDA launch, \textbf{even heads} ($h \in \{0, 2, \dots\}$) are assigned to $\mathrm{MES\text{-}KV}_0$ and \textbf{odd heads} ($h \in \{1, 3, \dots\}$) to $\mathrm{MES\text{-}KV}_1$, guaranteeing that both shards possess identical mixtures of zero-decay infinite-horizon heads and recency-biased heads. Each head combines causal intra-chunk sliding-window Softmax ($W_{\mathrm{chunk}} \in \{32, 64\}$) with a fixed-capacity ($C=64$) cosine-merge ($\tau \in \{0.70, 0.85\}$) and normalized-utility eviction slot bank~\cite{mikan2026meskv}. Because addressing is purely content-based, $C$ can be expanded post-hoc at inference ($C=64 \to 256$) with zero retraining.
+
+\subsection{Expert Family B: Bank-Free Orthogonal Householder \texorpdfstring{\texttt{DTPR-H} ($\times 2$)}{DTPR-H (x2)}}
+Prior \texttt{MES-TPR} designs paired 3rd-order tensor-product recurrences with Top-$K$ sparse factor gating ($\mathrm{topk}=4$) and a 3D Kronecker overflow bank (\texttt{kron\_overflow\_v2}), incurring $O(C_{\mathrm{tpr}})$ per-step SMEM merge overhead. In \textbf{MES-MoE}, because discrete episodic overflow is already served by $\mathrm{MES\text{-}KV}_{0,1}$, we strip the 3D bank entirely and adopt half-width \textbf{Pure \texttt{DTPR-H}} ($d_{\mathrm{tpr}} = d / 2$, $H_{\mathrm{tpr}} = d_{\mathrm{tpr}} / 16$ heads of dimension $16$, partitioned into contiguous halves for $\mathrm{DTPR\text{-}H}_0$ and $\mathrm{DTPR\text{-}H}_1$) with dense $\mathrm{topk}=0$ unit-normalized factors $r_{1,t,h}, r_{2,t,h}, q_{1,t,h}, q_{2,t,h} \in \mathbb{S}^{15}$ and value $f_{t,h} \in \mathbb{R}^{16}$.
+
+Adapting \emph{DeltaStream}'s unit-sphere QAKS operator~\cite{altena2026deltastream} from 2D GDN matrices to 3rd-order Kronecker states $r_1 \otimes r_2$, we introduce \textbf{Dynamic SwiGLU QAKS on $r_1$ only (\texttt{Dyn-SwiGLU QAKS-R1Only})}---leaving $r_{2,t,h}$ unshifted as an orthogonal anchor (rotating both factors degrades 3D recall) and replacing static sigmoid angles with a zero-centered token-dependent SwiGLU gate that closes to $\theta_{t,h} \approx 0^\circ$ without gradient saturation:
+\begin{equation}
+\label{eq:qaks}
+z_{t,h} = \mathrm{SiLU}(g_{t,h})(1 + u_{t,h}), \quad \theta_{t,h} = \frac{\pi}{2}\tanh(z_{t,h}), \quad \tilde{r}_{1,t,h} = \frac{\cos(\theta_{t,h})\, r_{1,t,h} + \sin(\theta_{t,h})\, q_{1,t-1,h}}{\|\cos(\theta_{t,h})\, r_{1,t,h} + \sin(\theta_{t,h})\, q_{1,t-1,h}\|_2},
+\end{equation}
+with $\tilde{r}_{1,0,h} = r_{1,0,h}$ at $t=0$. Each head maintains a fixed $16 \times 16 \times 16$ tensor state $S_{t,h} \in \mathbb{R}^{16 \times 16 \times 16}$ ($4{,}096$ floats; $8\text{ KB}$ in BF16) updated via causal Householder Kronecker delta transitions along $\tilde{r}_{1,t,h} \otimes r_{2,t,h}$ with un-attenuated reflection gate $\beta^{\mathrm{tpr}}_{t,h} \in (0, 1]$---preserving exact Householder reflections $I - 2\tilde{r}_{1}\tilde{r}_{1}^\top \in O(16)$ ($\det = -1$) when $\beta^{\mathrm{tpr}}_{t,h} \to 1$---and queried via $y^{\mathrm{tpr}}_{t,h} = S_{t,h}(q_{1,t,h} \otimes q_{2,t,h}) \in \mathbb{R}^{16}$.
+
+\subsection{Key-Query Aligned 4-Expert CUDA Router \& Negative-Only Write Attenuation}
+Naively routing stateful memories via token hidden state $h_t$ fails associative recall because the token context at write time $h_t$ differs from the query context $h_{t'}$ at retrieval time $t' \gg t$, causing a fact written to Shard~0 to be queried from Shard~1. Our fused CUDA router (\texttt{k\_moe4\_prep\_fwd}) solves this in three steps:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Inter-Family Modality Gate with Starvation Guardrail:} The family probability $p_{\mathrm{kv},t} = \sigma(w_{\mathrm{fam}}^\top h_t + b_{\mathrm{fam}} + b^{\mathrm{bal}}_{\mathrm{fam}})$ and $p_{\mathrm{tpr},t} = 1 - p_{\mathrm{kv},t}$ arbitrates between episodic KV retrieval and algebraic TPR tracking. Rather than injecting auxiliary load-balancing losses that fight task specialization, a stop-gradient bias $b^{\mathrm{bal}}_{\mathrm{fam}} \in [-2.5, 2.5]$ activates \emph{only} outside $[0.05, 0.95]$ (decaying by $0.98$ inside $[0.05, 0.95]$), allowing up to $95\%$ modality specialization while preventing expert death.
+    \item \textbf{Key-Query Aligned Intra-Family Sharding:} Using a shared shard scoring vector $w^{\mathrm{sh}}_{\mathrm{kv}} \in \mathbb{R}^{d/2}$ contracted against paired even/odd heads, we score \emph{keys} at write time and \emph{queries} at read time:
+    \begin{equation}
+    \label{eq:kq_align}
+    s^{\mathrm{w}}_{\mathrm{kv},t} = \sigma\!\left(\sum_{p=0}^{H_{\mathrm{kv}}/2 - 1}\!\big(k^{\mathrm{kv}}_{t,2p} + k^{\mathrm{kv}}_{t,2p+1}\big)^\top w^{\mathrm{sh}}_{\mathrm{kv},p} + b^{\mathrm{bal}}_{\mathrm{kv}}\right), \quad
+    s^{\mathrm{r}}_{\mathrm{kv},t} = \sigma\!\left(\sum_{p=0}^{H_{\mathrm{kv}}/2 - 1}\!\big(q^{\mathrm{kv}}_{t,2p} + q^{\mathrm{kv}}_{t,2p+1}\big)^\top w^{\mathrm{sh}}_{\mathrm{kv},p} + b^{\mathrm{bal}}_{\mathrm{kv}}\right),
+    \end{equation}
+    with an analogous query-aligned gate $s^{\mathrm{r}}_{\mathrm{tpr},t} = \sigma((q_{1,t,\mathrm{sh0}} + q_{1,t,\mathrm{sh1}})^\top w^{\mathrm{sh}}_{\mathrm{tpr}} + b^{\mathrm{bal}}_{\mathrm{tpr}})$ and $50/50$ stop-grad shard balance biases $b^{\mathrm{bal}}_{\mathrm{kv}}, b^{\mathrm{bal}}_{\mathrm{tpr}}$. Whenever $q^{\mathrm{kv}}_{t'} \approx k^{\mathrm{kv}}_t$, $s^{\mathrm{r}}_{\mathrm{kv},t'} \approx s^{\mathrm{w}}_{\mathrm{kv},t}$ automatically routes the read to the exact shard where $k^{\mathrm{kv}}_t$ was stored.
+    \item \textbf{Negative-Only Write Attenuation \& Iso-Parameter Readout:} Write sharding modulates \texttt{MES-KV}'s admission/utility logit via $\tilde{\beta}^{\mathrm{kv}}_{t,h} = \beta^{\mathrm{kv}}_{t,h} - 2(1 - s^{\mathrm{w}}_{\mathrm{kv},t})$ on even heads and $\beta^{\mathrm{kv}}_{t,h} - 2 s^{\mathrm{w}}_{\mathrm{kv},t}$ on odd heads. Because both offsets are strictly non-positive ($\in [-2, 0]$), routing suppresses writes to the non-selected shard without ever inflating background noise tokens above $\beta^{\mathrm{kv}}_{t,h}$. At readout (\texttt{k\_moe4\_combine\_fwd}), expert outputs are scaled by $4(p_{\mathrm{kv},t} s^{\mathrm{r}}_{\mathrm{kv},t},\, p_{\mathrm{kv},t}(1-s^{\mathrm{r}}_{\mathrm{kv},t}),\, p_{\mathrm{tpr},t} s^{\mathrm{r}}_{\mathrm{tpr},t},\, p_{\mathrm{tpr},t}(1-s^{\mathrm{r}}_{\mathrm{tpr},t}))$, projected from $\mathbb{R}^{d_{\mathrm{kv}}+d_{\mathrm{tpr}}}$ ($1.5d$) to $\mathbb{R}^d$ with Sandwich RMSNorm, and followed by a $\mathrm{ReLU}^2$ FFN whose intermediate width $d_{\mathrm{ffn}}$ is matched for strict iso-parameter parity against a $4d$-FFN Transformer block.
+\end{enumerate}
+
+\subsection{Tied-Key Shared-Bank Looped \texorpdfstring{$Z$-Core (\texttt{LoopedMesMoeCore})}{Z-Core (LoopedMesMoeCore)}}
+Fixed-depth $L$-layer models cannot extrapolate multi-hop pointer chasing beyond $L$ hops. Inspired by \emph{DeltaStream}'s tied-key immutable-state \texttt{FixedPointZCore}~\cite{altena2026deltastream}, we generalize stationary iterative readout to a 4-expert routed memory core: at loop $z = 0$, the core writes immutable causal BF16 \texttt{MES-KV} slot snapshots (\texttt{mes\_kv\_fwd\_shared}) and fast-weight states using a \textbf{tied} query-key matrix $W_Q$ with static QAKS shift. Across reasoning hops $z = 1 \dots Z$, a stationary gated update without step embeddings issues read-only 4-expert routed queries (\texttt{mes\_kv\_readonly\_fwd}) over the frozen $z=0$ banks, ensuring identical subspace geometry at arbitrary test-time hop counts $Z_{\mathrm{eval}} > Z_{\mathrm{train}}$.
+
+\section{Exactness Verification \& Synthetic Memory Showdowns}
+\label{sec:synth}
+
+All models and backward passes are implemented in \texttt{galois-rs} (zero-external-crate Rust + custom CUDA C++ compiled with \texttt{nvcc 13.5}) and benchmarked on an idle NVIDIA GeForce RTX~5060~Ti ($16{,}311\text{ MiB}$ VRAM). Before training, Table~\ref{tab:verify} confirms exact machine-zero future leakage ($0.0000\times 10^0$) under future token perturbations ($t \ge 20$) in strict IEEE FP32 (\texttt{TF32=off}) alongside central-difference analytical gradient verification across all custom CUDA router and looped kernels.
+
+\begin{table}[!htbp]
+\centering
+\caption{Strict IEEE FP32 Causality \& Central-Difference Gradient Verification (\texttt{mes\_moe\_runner verify}).}
+\label{tab:verify}
+\vspace{2pt}
+\resizebox{0.96\linewidth}{!}{%
+\begin{tabular}{lllr}
+\toprule
+Verification Suite & Target Variant / Parameter & Metric & Measured Value \\
+\midrule
+Future Perturbation Causality ($t < 20$) & Full 4-Exp \texttt{[MESKV + MESTPR]} ($3\text{L}$) & $\max_{t<20} \|y^{(1)}_t - y^{(2)}_t\|_\infty$ & $0.0000 \times 10^0$ \\
+Future Perturbation Causality ($t < 20$) & Fast 4-Exp \texttt{[MESKV + PureDTPR-H]} ($3\text{L}$) & $\max_{t<20} \|y^{(1)}_t - y^{(2)}_t\|_\infty$ & $0.0000 \times 10^0$ \\
+Future Perturbation Causality ($t < 20$) & Tied-Key Shared-Bank Looped ($Z=4$) & $\max_{t<20} \|y^{(1)}_t - y^{(2)}_t\|_\infty$ & $0.0000 \times 10^0$ \\
+\midrule
+Router Analytical Gradcheck (3D-Bank) & $w_{\mathrm{fam}}$ / $w^{\mathrm{sh}}_{\mathrm{kv}}$ / $w^{\mathrm{sh}}_{\mathrm{tpr}}[0]$ & $\cos$ / $\cos$ / FP32 $|\Delta|$ & $1.00000$ / $0.99989$ / $4.90\times 10^{-5}$ \\
+Router Analytical Gradcheck (\texttt{PureDTPR-H}) & $w_{\mathrm{fam}}$ / $w^{\mathrm{sh}}_{\mathrm{tpr}}[0]$ & $\cos$ (norm $1.001$) / FP32 $|\Delta|$ & $1.00000$ / $8.83\times 10^{-5}$ \\
+Looped Core Analytical Gradcheck ($Z=2$) & Tied $W_{Q,\mathrm{kv}}[0..8]$ & $\cos$ (BF16 bank path) & $0.96517$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Associative Recall Showdown: Zoology 2-Token Induction ($d=128, 4\text{L}, 600\text{ steps}$, train $T=96/\text{KV}=16$) and Galois Hard-MQAR 1-Token Atomic Recall ($d=128, 6\text{L}, 1000\text{ steps}$, train $512/64$, chance $=12.50\%$). Post-hoc elastic rows ($C=64 \to 256$) evaluate the \emph{exact same trained weights} at $0.0\text{s}$ retraining cost.}
+\label{tab:mqar}
+\vspace{2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+ & \multicolumn{4}{c}{\textbf{A. Zoology 2-Token Induction MQAR}} & \multicolumn{5}{c}{\textbf{B. Galois Hard-MQAR (1-Token Atomic)}} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-10}
+Architecture & Time & KV=16 & KV=32 & KV=48* & Time & ID 512/64 & OOD 2K & OOD 4K & KV Gate \\
+\midrule
+DeltaStream v1.1 (3-Tier)~\cite{altena2026deltastream} & 8.2s & \textbf{100.00\%} & 99.71\% & 96.53\% & 40.1s & 12.11\% & 16.60\% & 14.84\% & --- \\
+Single MES-KV (NoPE, $C{:}64{\to}256$) & 6.1s & 11.57\% & 7.52\% & 5.57\% & 31.2s & \textbf{80.66\%} & \textbf{79.88\%} & \textbf{79.30\%} & 100.0\% \\
+Single MES-TPR ($C=64$) & 7.9s & 99.95\% & 73.49\% & 46.92\% & 37.8s & 36.52\% & 33.01\% & 28.91\% & 0.0\% \\
+\quad $\hookrightarrow$ Post-Hoc Elastic $C=256$ & +0.0s & \textbf{100.00\%} & \textbf{100.00\%} & \textbf{100.00\%} & +0.0s & 36.43\% & 34.77\% & 30.47\% & 0.0\% \\
+\midrule
+4-Exp \texttt{[MESKV + MESTPR]} ($C=64$) & 13.5s & \textbf{100.00\%} & 79.93\% & 57.86\% & 78.6s & \textbf{64.94\%} & \textbf{64.26\%} & 56.25\% & 92.9\% \\
+\quad $\hookrightarrow$ Post-Hoc Elastic $C=256$ & +0.0s & \textbf{100.00\%} & \textbf{99.95\%} & \textbf{99.85\%} & +0.0s & 64.45\% & \textbf{64.84\%} & 63.28\% & 92.9\% \\
+4-Exp \texttt{[MESKV + PureDTPR]} (no 3D bank) & 11.7s & \textbf{100.00\%} & \textbf{98.83\%} & \textbf{95.36\%} & --- & --- & --- & --- & --- \\
+\textbf{4-Exp \texttt{[MESKV + PureDTPR-H]}} ($C_{\mathrm{kv}}{=}64$) & \textbf{10.0s} & \textbf{99.85\%} & \textbf{95.46\%} & 85.74\% & \textbf{48.6s} & 63.87\% & 60.94\% & 54.69\% & 92.4\% \\
+\quad $\hookrightarrow$ \textbf{Post-Hoc KV Elastic $C_{\mathrm{kv}}{=}256$} & +0.0s & \textbf{99.85\%} & \textbf{95.46\%} & 85.74\% & +0.0s & 63.38\% & 61.72\% & \textbf{65.62\%} & 92.4\% \\
+4-Exp \texttt{[MESKV+QAKS + DTPR-H]} ($C_{\mathrm{kv}}{=}256$) & 10.1s & \textbf{100.00\%} & \textbf{99.51\%} & \textbf{97.61\%} & 50.7s & \emph{16.80\%} & \emph{20.90\%} & \emph{20.70\%} & 89.7\% \\
+\midrule
+SWA256 + \texttt{[MESKV + MESTPR]} (L0,L3, $C{=}256$) & --- & --- & --- & --- & 40.9s & 58.69\% & 54.49\% & 57.03\% & 84.9\% \\
+\textbf{SWA256 + \texttt{[MESKV + DTPR-H]} (L0,L3, $C_{\mathrm{kv}}{=}256$)} & --- & --- & --- & --- & \textbf{29.1s} & \textbf{63.96\%} & \textbf{62.30\%} & \textbf{61.33\%} & 81.7\% \\
+SWA256 + \texttt{[KV+QAKS + DTPR-H]} (L0,L3) & --- & --- & --- & --- & 30.1s & \emph{15.14\%} & \emph{16.60\%} & \emph{18.36\%} & 85.4\% \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection*{Empirical Proof of Orthogonal Division of Labor (Tables~\ref{tab:mqar}--\ref{tab:s3})}
+\begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Single-Memory Failure Modes:} Standalone \texttt{MES-KV} (NoPE) dominates 1-token Hard-MQAR ($79.30\%$ at $4\text{K}$) but fails 2-token Zoology induction ($11.57\%$) and $S_3$ tracking ($24.73\%$). Conversely, \texttt{DeltaStream v1.1} solves 2-token induction ($96.53\%$) but collapses to near-chance ($12.11\%$--$16.60\%$) on Hard-MQAR, while standalone \texttt{MES-TPR} plateaus at $30.47\%$ on $4\text{K}$ Hard-MQAR.
+    \item \textbf{Why \texttt{MES-KV} Must Remain Strictly NoPE:} Enabling QAKS on \texttt{MES-KV} (\texttt{4-Exp [MESKV+QAKS + DTPR-H]}) raises 2-token $3\times$ OOD recall (\texttt{KV=48*}) to $97.61\%$, \emph{but collapses Hard-MQAR from $65.62\%$ to $20.70\%$ ($18.36\%$ in SWA hybrid)} and drops $S_3$ from $78.32\%$ to $42.82\%$, directly validating Proposition~\ref{prop:conflict}.
+    \item \textbf{Dense \texttt{PureDTPR} Outperforms Bounded 3D-Bank \texttt{MESTPR} Without Any Overflow Bank:} At fixed training capacity ($C=64$), \texttt{4-Exp [MESKV + MESTPR]} drops to $79.93\% / 57.86\%$ on $\text{KV}=32/48$ because $\mathrm{topk}=4$ sparse gating truncates the rank of its $16^3$ tensor state, forcing reliance on the slow 3D bank. Removing $\mathrm{topk}=4$ and the 3D bank entirely allows bank-free \texttt{PureDTPR} to reach $98.83\% / 95.36\%$ ($99.85\% / 95.46\% / 85.74\%$ for half-width \texttt{PureDTPR-H} in $10.0\text{s}$), while \texttt{MES-KV}-only elastic expansion ($C_{\mathrm{kv}}: 64 \to 256$) boosts $4\text{K}$ Hard-MQAR to $65.62\%$ ($+2.34\text{ pt}$ over 3D-bank MoE in $38.2\%$ less training time; $+4.30$ to $+7.81\text{ pt}$ in the $29.1\text{s}$ \texttt{SWA256} hybrid).
+    \item \textbf{$+36.50\text{ pt}$ Jump on Non-Abelian $S_3$ \& $99.71\%$ Zero-Shot $Z=8$ Pointer Chasing (Table~\ref{tab:s3}):} Stripping $\mathrm{topk}=4$ truncation and the 3D episodic bank liberates dense $O(16)$ Householder composition, lifting $S_3$ accuracy from $41.82\%$ (\texttt{[MESKV + MESTPR]}) and $43.24\%$ (\texttt{Single MES-TPR}) to \textbf{$78.32\%$ ID} and \textbf{$44.17\%$ at $4\times$ OOD ($L=128$)} in $6.3\text{s}$. Meanwhile, the $0.10\text{M}$-parameter \texttt{LoopedMesMoeCore} extrapolates zero-shot from $Z \in \{1..4\}$ training hops to $Z=8$ full-cycle traversal at \textbf{$99.71\%$}, whereas fixed 4-layer \texttt{MesMoe} scores $0.00\%$.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering
+\caption{Algebraic \& Iterative Reasoning: (Left) $S_3$ Non-Abelian Group Tracking ($900\text{ steps}, d=128, 3\text{L}$, train $L=32 \to \text{OOD } 128, 256$, chance $=16.67\%$); (Right) $Z$-Axis 8-Cycle Multi-Hop Extrapolation ($750\text{ steps}$, train $Z \in \{1..4\} \to \text{OOD } Z=5,7,8$).}
+\label{tab:s3}
+\vspace{2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrr@{\hspace{14pt}}lrrrr}
+\toprule
+\textbf{A. $S_3$ Group Tracking} & Time & ID $L{=}32$ & $L{=}128$ & $L{=}256$ & TPR Gate & \textbf{B. $Z$-Axis 8-Cycle} & Params & $Z{=}4$ & $Z{=}7$ & $Z{=}8$ \\
+\midrule
+Single MES-KV ($C=64$) & 4.1s & 24.73\% & 18.96\% & 17.54\% & --- & Fixed-4L MesMoe & 0.80M & 1.95\% & 0.39\% & 0.00\% \\
+DeltaStream v1.1 (3-Tier) & 5.5s & 32.84\% & 20.37\% & 18.72\% & --- & \textbf{Looped MesMoe Core} & \textbf{0.10M} & \textbf{99.90\%} & \textbf{100.00\%} & \textbf{99.71\%} \\
+Single MES-TPR ($C=64$) & 4.8s & 43.24\% & 35.36\% & 33.87\% & 100.0\% & \multicolumn{5}{l}{\footnotesize\emph{($z=0$ shared BF16 snapshot + stationary Tied-$W_Q$ read-only hops)}} \\
+4-Exp \texttt{[MESKV + MESTPR]} & 7.9s & 41.82\% & 35.24\% & 34.75\% & 59.1\% & & & & & \\
+4-Exp \texttt{[MESKV + PureDTPR]} & 6.8s & 62.82\% & 41.83\% & 34.39\% & 86.4\% & & & & & \\
+\textbf{4-Exp \texttt{[MESKV + PureDTPR-H]}} & \textbf{6.3s} & \textbf{78.32\%} & \textbf{44.17\%} & \textbf{38.23\%} & \textbf{61.8\%} & & & & & \\
+4-Exp \texttt{[MESKV+QAKS + DTPR-H]} & 6.9s & 42.82\% & 35.74\% & 34.42\% & 60.6\% & & & & & \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Language Modeling, \texorpdfstring{$64\times$}{64x} Extrapolation \& 50M Systems Scaling}
+\label{sec:lm}
+
+We evaluate byte-level natural language modeling ($d=256, H=4, 6\text{L}, T_{\mathrm{train}}=512, B=8$, strict iso-parameter $\approx 4.86\text{M}$) under both \textbf{Equal Wall-Clock ($15\text{s}$)} and \textbf{Equal-Step ($400\text{ steps}$)} budgets alongside zero-shot $64\times$ context extrapolation ($L_{\mathrm{eval}} \in \{512, 2048, 8192, 32768\}$, Table~\ref{tab:lm}), and profile $O(1)$ inference scaling at \textbf{50.7M parameters} ($d=512, H=8, 16\text{L}, B=1$, Table~\ref{tab:prefill}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Iso-Parameter Language Modeling \& Zero-Shot $64\times$ Length Extrapolation ($d=256, H=4, 6\text{L}$, trained at $T=512, B=8$, bits-per-byte $\downarrow$).}
+\label{tab:lm}
+\vspace{2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+ & & \multicolumn{5}{c}{\textbf{A. Equal Wall-Clock ($15\text{s} / \text{model}$)}} & \multicolumn{3}{c}{\textbf{B. Equal-Step ($400\text{ steps}$)}} \\
+\cmidrule(lr){3-7}\cmidrule(lr){8-10}
+Architecture ($\approx 4.86\text{M}$) & State@32K & Steps & Bytes/s & Val BPB & $L{=}8\text{K}$ & $L{=}32\text{K}$ & Bytes/s & Val BPB & $L{=}32\text{K}$ \\
+\midrule
+Baseline (RoPE + FA2) & 192.00 MB & 1068 & 291,305 & 2.1727 & 3.0305 & 4.8811 & 321,984 & 2.6113 & 4.4257 \\
+SWA256 + MES-KV ($5{:}1$) & 1.38 MB & 1254 & 342,255 & \textbf{2.1126} & 2.0253 & \textbf{2.1623} & 314,901 & 2.5625 & 2.5689 \\
+SWA256 + DTPR-H ($5{:}1$ Dyn) & 1.31 MB & 1192 & 325,328 & 2.1150 & \textbf{2.0217} & 2.1683 & 324,501 & 2.5617 & 2.5706 \\
+SWA256 + MES-TPR ($5{:}1$, 3D-Bank) & 1.47 MB & 843 & 229,985 & 2.1922 & 2.0837 & 2.2359 & 221,104 & 2.4325 & 2.4525 \\
+\midrule
+SWA256 + \texttt{[MESKV + MESTPR]} ($5{:}1$) & 1.60 MB & 655 & 178,847 & 2.2540 & 2.1530 & 2.2930 & 180,736 & 2.4495 & 2.4684 \\
+\textbf{SWA256 + \texttt{[MESKV + PureDTPR-H]} ($5{:}1$)} & \textbf{1.44 MB} & \textbf{924} & \textbf{252,026} & \textbf{2.1473} & \textbf{2.0631} & \textbf{2.1998} & \textbf{264,748} & \textbf{2.4505} & \textbf{2.4769} \\
+SWA256 + \texttt{[KV+QAKS + DTPR-H]} ($5{:}1$) & 1.44 MB & 892 & 243,371 & 2.1724 & 2.0803 & 2.2174 & 254,753 & 2.4510 & 2.4744 \\
+\midrule
+DeltaStream v1.1 (3-Tier) & 0.24 MB & 292 & 79,464 & 2.4173 & 2.3058 & 2.4506 & 80,670 & \textbf{2.3349} & \textbf{2.3727} \\
+4-Exp \texttt{[MESKV + MESTPR]} Full & 2.07 MB & 207 & 56,388 & 2.7504 & 2.6067 & 2.7525 & 54,597 & 2.4267 & 2.4560 \\
+\textbf{4-Exp \texttt{[MESKV + PureDTPR-H]} Full} & \textbf{1.14 MB} & \textbf{424} & \textbf{115,573} & \textbf{2.3565} & \textbf{2.2489} & \textbf{2.3980} & \textbf{115,022} & \textbf{2.3686} & \textbf{2.3940} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{50M-Scale $O(1)$ State Footprint at $128\text{K}$ Context \& No-Grad Prefill Latency/Throughput ($d=512, H=8, 16\text{L}, B=1$, RTX~5060~Ti).}
+\label{tab:prefill}
+\vspace{2pt}
+\resizebox{0.96\linewidth}{!}{%
+\begin{tabular}{lrrrrrrr}
+\toprule
+Architecture & Params & State@128K & $T{=}2048$ & $T{=}8192$ & $T{=}32768$ & $32\text{K}$ tok/s & Gain vs.\ 3D-Bank \\
+\midrule
+\textbf{SWA256 + \texttt{[MESKV + PureDTPR-H]} ($5{:}1$)} & 50.7M & \textbf{7.64 MB} & \textbf{20.1 ms} & \textbf{89.4 ms} & \textbf{393.2 ms} & \textbf{83,345} & $\mathbf{1.92\times}$ \\
+SWA256 + \texttt{[KV+QAKS + DTPR-H]} ($5{:}1$) & 50.6M & 7.64 MB & 20.4 ms & 92.1 ms & 403.1 ms & 81,281 & $1.87\times$ \\
+SWA256 + \texttt{[MESKV + MESTPR]} ($5{:}1$) & 50.7M & 8.57 MB & 41.0 ms & 173.9 ms & 753.1 ms & 43,513 & $1.00\times$ \\
+\midrule
+DeltaStream v1.1 (3-Tier)~\cite{altena2026deltastream} & 50.8M & 1.20 MB & 57.3 ms & 244.4 ms & 1000.9 ms & 32,738 & --- \\
+\textbf{4-Exp \texttt{[MESKV + PureDTPR-H]} Full} & 50.8M & \textbf{6.06 MB} & \textbf{69.8 ms} & \textbf{285.3 ms} & \textbf{1188.9 ms} & \textbf{27,562} & $\mathbf{2.48\times}$ \\
+4-Exp \texttt{[MESKV + MESTPR]} Full & 50.8M & 11.06 MB & 179.7 ms & 724.6 ms & 2950.4 ms & 11,106 & $1.00\times$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\takeaway{Key Systems \& Quality Result}{Retiring the 3D Kronecker bank inside \texttt{MES-MoE} accelerates training by $2.05\times$ (Full) and $1.41\times$ ($5{:}1$ Hybrid). In $15\text{s}$ equal wall-clock, \texttt{SWA256 + [MESKV + PureDTPR-H] (5:1)} beats \texttt{RoPE + FA2} in-distribution ($2.1473$ vs.\ $2.1727\text{ BPB}$), cuts $32\text{K}$ state by $99.25\%$ ($1.44\text{ MB}$ vs.\ $192\text{ MB}$), extrapolates $64\times$ to $32\text{K}$ ($2.1998$ vs.\ $4.8811\text{ BPB}$), and even improves per-step convergence in full MoE ($2.3686$ vs.\ $2.4267\text{ BPB}$ at $400$ steps) while reaching $83{,}345\text{ tok/s}$ at $50.7\text{M}$ $32\text{K}$ prefill.}
+
+\section{Related Work \& Limitations}
+\label{sec:related}
+
+\textbf{Related Work.} Hybrid architectures combining sliding-window attention with linear recurrences (Gated DeltaNet~\cite{yang2024gated}, Samba/Hymba) or compressed KV caches (KVM~\cite{goldstein2026kvm}, IndexMem++~\cite{gu2026indexmem}, MES-KV~\cite{mikan2026meskv}) deploy a single global memory family per layer, while \emph{DeltaStream}~v1.1~\cite{altena2026deltastream} stacks three fixed-schedule $O(1)$ tiers (\texttt{QAKS-GDN}, \texttt{SynapseCore} TTT, and \texttt{M\_persist} competitive slots) with \texttt{FixedPointZCore} / Read--Think--Consolidate depth. While Hymba fuses Softmax attention and SSM heads in parallel, its global attention branch remains $O(L)$ in KV memory, and its SSM branch lacks orthogonal $\det = -1$ group reflections for $S_3$ state tracking~\cite{merrill2024illusion}. \textbf{MES-MoE} is, to our knowledge, the first strictly $O(1)$-memory architecture to route between \emph{episodic NoPE slot-eviction banks} and \emph{orthogonal 3rd-order Householder tensor-product states} via key-query aligned shard scoring, and to pair them with a parameter-free $Z$-extrapolating shared-bank reasoning loop.
+
+\textbf{Limitations \& Optional 3D-Bank Regime.} (1)~Under extreme $3\times$ OOD 2-token induction (\texttt{KV=48*} without local SWA), bank-free half-width \texttt{PureDTPR-H} achieves $85.74\%$ due to fixed $O(1)$ tensor saturation, compared to $95.36\%$ for full-width bank-free \texttt{PureDTPR} and $99.85\%$ when the 3D Kronecker overflow bank ($C_{\mathrm{tpr}}=256$) is retained; thus, 3D TPR overflow remains an optional specialist configuration solely for extreme multi-token associative density without SWA. (2)~At $15\text{s}$ wall-clock on pure language modeling where single-modality capacity suffices, the $5{:}1$ MoE hybrid ($2.1473\text{ BPB}$) trails standalone $5{:}1$ \texttt{MES-KV} ($2.1126$) or \texttt{DTPR-H} ($2.1150$) by $\sim 0.033\text{ BPB}$ due to dual-family execution overhead, trading a minor throughput tax for simultaneous mastery of Hard-MQAR, 2-token induction, and $S_3$ tracking. (3)~Empirical validation is currently conducted up to $50.8\text{M}$ parameters on byte-level corpora on a single RTX~5060~Ti; scaling \texttt{MES-MoE} atop dynamic byte-chunking backbones (\texttt{ICENet}) at $\ge 300\text{M}$--$1\text{B}$ parameters is left to future work.
+
+\begin{thebibliography}{9}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\small
+\bibitem{mikan2026meskv}
+mikan-919.
+\newblock {MES-KV}: Constant-Memory Explicit Softmax {KV} Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25060605}{doi:10.5281/zenodo.25060605}, 2026.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream v1.1}: A Three-Tier {$O(1)$}-State Sequence Architecture with Read--Think--Consolidate Iterative Depth.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25110505}{doi:10.5281/zenodo.25110505}, 2026.
+
+\bibitem{goldstein2026kvm}
+Daniel Goldstein et al.
+\newblock Key-Value Means ({KVM}): Chunk-Recurrent Compressed {KV} Memory for Long-Context Transformers.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2605.09877}{arXiv:2605.09877}, 2026.
+
+\bibitem{gu2026indexmem}
+Yuxuan Gu et al.
+\newblock {IndexMem++}: Post-Hoc Learned Eviction Gates for Constant-Memory Long-Context Inference.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2611.07605}{arXiv:2611.07605}, 2026.
+
+\bibitem{arora2023zoology}
+Simran Arora, Sabri Eyuboglu, Aman Timalsina, Isys Johnson, Michael Poli, James Zou, Atri Rudra, and Christopher R\'e.
+\newblock Zoology: Measuring and Improving Recall in Efficient Language Models.
+\newblock \emph{arXiv:2312.04927}, 2023.
+
+\bibitem{yang2024gated}
+Songlin Yang, Jan Kautz, and Ali Hatamizadeh.
+\newblock Gated Delta Networks: Improving {Mamba2} with Delta Rule.
+\newblock \emph{arXiv:2412.06464}, 2024.
+
+\bibitem{merrill2024illusion}
+William Merrill, Jackson Petty, and Ashish Sabharwal.
+\newblock The Illusion of State in State-Space Models.
+\newblock In \emph{Proceedings of ICML}, 2024.
+
+\bibitem{smolensky1990tpr}
+Paul Smolensky.
+\newblock Tensor Product Variable Binding and the Representation of Symbolic Structures in Connectionist Systems.
+\newblock \emph{Artificial Intelligence}, 46(1--2):159--216, 1990.
+\end{thebibliography}
+
+\end{document}

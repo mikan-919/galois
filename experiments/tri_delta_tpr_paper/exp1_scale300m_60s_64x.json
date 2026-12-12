@@ -1,0 +1,100 @@
+{
+  "experiment": "exp1_scale300m_60s_64x",
+  "hardware": "NVIDIA GeForce RTX 5060 Ti (16,311 MiB)",
+  "config": {
+    "dim": 1024,
+    "heads": 16,
+    "layers": 24,
+    "seconds_per_model": 60,
+    "batch_size": 4,
+    "seq_len": 512,
+    "lr": 0.0006,
+    "seed": 42,
+    "curve_every_s": 20,
+    "eval_lens": [512, 2048, 8192, 16384, 32768]
+  },
+  "log_file": "experiments/tri_delta_tpr_paper/logs/exp1_scale300m_60s_64x.log",
+  "gpu_contention_note": "During the first ~140s of this run (Baseline and SWA256 Only), transient GPU contention reduced throughput to 6,791-7,659 B/s (199-225 steps). For uncontended 60s Wall-Clock Val BPB of Baseline (350 steps, 11,914 B/s, 2.9516) and SWA256 Only (351 steps, 11,948 B/s, 2.9038), cross-reference exp0_scale300m_60s.json. DTPR-H (Static), DTPR-H (Dyn), and DS-GDN ran uncontended at full throughput (10,705-11,639 B/s).",
+  "results": [
+    {
+      "model": "Baseline (RoPE + FA2)",
+      "params_m": 302.57,
+      "steps": 199,
+      "bytes_per_sec": 6791,
+      "val_bpb": 3.3562,
+      "uncontended_exp0_val_bpb": 2.9516,
+      "uncontended_exp0_steps": 350,
+      "extrap": {
+        "512": 3.3396,
+        "2048": 3.5302,
+        "8192": 3.6650,
+        "16384": 4.3893,
+        "32768": 5.0876
+      }
+    },
+    {
+      "model": "SWA256 Only (Control)",
+      "params_m": 302.57,
+      "steps": 225,
+      "bytes_per_sec": 7659,
+      "val_bpb": 3.2717,
+      "uncontended_exp0_val_bpb": 2.9038,
+      "uncontended_exp0_steps": 351,
+      "extrap": {
+        "512": 3.2724,
+        "2048": 3.3809,
+        "8192": 3.1275,
+        "16384": 3.2399,
+        "32768": 3.2296
+      }
+    },
+    {
+      "model": "SWA256 + DTPR-H (Static)",
+      "params_m": 302.57,
+      "steps": 342,
+      "bytes_per_sec": 11639,
+      "val_bpb": 2.7653,
+      "delta_vs_uncontended_base": -0.1863,
+      "delta_vs_uncontended_swa": -0.1385,
+      "extrap": {
+        "512": 2.7899,
+        "2048": 2.8958,
+        "8192": 2.6124,
+        "16384": 2.7370,
+        "32768": 2.7642
+      }
+    },
+    {
+      "model": "SWA256 + DTPR-H (Dyn)",
+      "params_m": 302.83,
+      "steps": 338,
+      "bytes_per_sec": 11532,
+      "val_bpb": 2.7564,
+      "delta_vs_uncontended_base": -0.1952,
+      "delta_vs_uncontended_swa": -0.1474,
+      "qaks_diag": "|th1|=28.5 (signed=+4.1, p90=87.9, <2d=15%, >10d=62%), per-layer: L2:40.7, L8:24.9, L14:29.4, L20:19.0",
+      "extrap": {
+        "512": 2.7888,
+        "2048": 2.8816,
+        "8192": 2.6198,
+        "16384": 2.7205,
+        "32768": 2.7553
+      }
+    },
+    {
+      "model": "SWA256 + DS-GDN (5:1)",
+      "params_m": 302.64,
+      "steps": 314,
+      "bytes_per_sec": 10705,
+      "val_bpb": 3.0537,
+      "delta_vs_uncontended_base": 0.1021,
+      "extrap": {
+        "512": 3.1030,
+        "2048": 3.1781,
+        "8192": 2.9282,
+        "16384": 3.0270,
+        "32768": 3.0302
+      }
+    }
+  ]
+}

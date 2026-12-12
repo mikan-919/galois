@@ -1,0 +1,54 @@
+{
+  "experiment": "idea2_stiefel_tucker_and_dual_deltanet",
+  "date": "2026-12-12",
+  "papers": [
+    "arXiv:2611.36196 - Stiefel-Projected 4D Tucker Fast-Weight Memory (Barmase, 2026-11)",
+    "arXiv:2610.38578 - Dual DeltaNet: Value-Side Memory Reorganization for Linear Attention (Qian et al., 2026-10)"
+  ],
+  "verification": {
+    "all_passed": true,
+    "stiefel_qr_ortho_err": 1.019289e-15,
+    "stiefel_ns_ortho_err": 6.513295e-10,
+    "symmetric_gram_rank_rk6": 56,
+    "asymmetric_gram_rank_rk6": 216,
+    "thm12_shifted_dual_vs_recurrent_max_abs_diff": 2.384186e-7,
+    "hadamard_dual_ridge_vs_primal_ridge_max_abs_diff": 7.622301e-7,
+    "prop1_erased_max_l2_norm": 1.309183e-7,
+    "prop1_retained_recall_pct": 100.00,
+    "multihop_3hop_recall_pct": 100.00,
+    "dual_deltanet_explicit_vs_rank2_max_abs_diff": 8.940697e-8,
+    "dual_deltanet_wy_c16_vs_rank2_out_max_abs_diff": 1.192093e-7,
+    "dual_deltanet_wy_c16_vs_rank2_state_max_abs_diff": 8.940697e-8,
+    "causality_stiefel_max_prefix_diff": 0.000000e0,
+    "causality_dual_delta_max_prefix_diff": 0.000000e0,
+    "grad_check_stiefel_ns_max_rel_err": 5.415712e-6,
+    "grad_check_dual_delta_max_rel_err": 3.575699e-6,
+    "grad_check_qaks_both_max_rel_err": 2.628440e-6
+  },
+  "experiment_a_equal_memory_correlated_recall": {
+    "d_model": 128,
+    "state_floats_2d": 16384,
+    "r_v": 22,
+    "r_k": 9,
+    "state_floats_4d": 16038,
+    "symmetric_subspace_cap": 165,
+    "asymmetric_subspace_cap": 729,
+    "rows": [
+      { "n_needles": 64, "mean_key_cos": 0.3313, "linear_attn_2d_pct": 11.85, "deltanet_2d_pct": 14.58, "sym_tucker_4d_hebb_pct": 32.03, "sym_tucker_4d_ridge_pct": 100.00, "asym_stiefel_4d_hebb_pct": 62.63, "asym_stiefel_4d_dual_ridge_pct": 100.00 },
+      { "n_needles": 128, "mean_key_cos": 0.3357, "linear_attn_2d_pct": 4.36, "deltanet_2d_pct": 8.85, "sym_tucker_4d_hebb_pct": 13.54, "sym_tucker_4d_ridge_pct": 100.00, "asym_stiefel_4d_hebb_pct": 31.84, "asym_stiefel_4d_dual_ridge_pct": 100.00 },
+      { "n_needles": 256, "mean_key_cos": 0.3265, "linear_attn_2d_pct": 1.95, "deltanet_2d_pct": 3.87, "sym_tucker_4d_hebb_pct": 5.14, "sym_tucker_4d_ridge_pct": 72.75, "asym_stiefel_4d_hebb_pct": 14.45, "asym_stiefel_4d_dual_ridge_pct": 99.97 },
+      { "n_needles": 512, "mean_key_cos": 0.3193, "linear_attn_2d_pct": 0.42, "deltanet_2d_pct": 2.13, "sym_tucker_4d_hebb_pct": 1.40, "sym_tucker_4d_ridge_pct": 25.29, "asym_stiefel_4d_hebb_pct": 3.79, "asym_stiefel_4d_dual_ridge_pct": 99.85 }
+    ]
+  },
+  "experiment_b_trainable_mqar_and_value_reorganization": [
+    { "task": "B1: Iso-State MQAR (16 pairs, 256 state)", "model": "1-Sided KDA", "n_params": 6797, "state_floats": 256, "initial_loss": 1.8410, "final_loss": 0.6851, "test_recall_pct": 80.88, "sub_metric_evicted_or_recall_pct": 80.88 },
+    { "task": "B1: Iso-State MQAR (16 pairs, 256 state)", "model": "Role2-Rotation (QAKS-Both)", "n_params": 6797, "state_floats": 256, "initial_loss": 1.8284, "final_loss": 0.5557, "test_recall_pct": 82.25, "sub_metric_evicted_or_recall_pct": 82.25 },
+    { "task": "B1: Iso-State MQAR (16 pairs, 256 state)", "model": "Dual DeltaNet (2-Sided)", "n_params": 6797, "state_floats": 256, "initial_loss": 1.8606, "final_loss": 0.6308, "test_recall_pct": 79.12, "sub_metric_evicted_or_recall_pct": 79.12 },
+    { "task": "B1: Iso-State MQAR (16 pairs, 256 state)", "model": "4D Stiefel-Tucker (r_v=4, r_k=3)", "n_params": 7623, "state_floats": 256, "initial_loss": 1.8591, "final_loss": 0.1726, "test_recall_pct": 94.31, "sub_metric_evicted_or_recall_pct": 94.31 },
+    { "task": "B2: Exclusive-Role Multi-Overwrite Recall", "model": "1-Sided KDA", "n_params": 4350, "state_floats": 192, "initial_loss": 2.0339, "final_loss": 0.2858, "test_recall_pct": 85.90, "sub_metric_evicted_or_recall_pct": 82.74 },
+    { "task": "B2: Exclusive-Role Multi-Overwrite Recall", "model": "Role2-Rotation (QAKS-Both)", "n_params": 4350, "state_floats": 192, "initial_loss": 2.1041, "final_loss": 0.3061, "test_recall_pct": 86.65, "sub_metric_evicted_or_recall_pct": 84.08 },
+    { "task": "B2: Exclusive-Role Multi-Overwrite Recall", "model": "Dual DeltaNet (2-Sided)", "n_params": 4350, "state_floats": 192, "initial_loss": 2.0392, "final_loss": 0.0010, "test_recall_pct": 100.00, "sub_metric_evicted_or_recall_pct": 100.00 },
+    { "task": "B2: Exclusive-Role Multi-Overwrite Recall", "model": "4D Stiefel-Tucker (Additive Decay)", "n_params": 5664, "state_floats": 192, "initial_loss": 1.9283, "final_loss": 0.8281, "test_recall_pct": 74.45, "sub_metric_evicted_or_recall_pct": 91.59 }
+  ],
+  "bench_elapsed_secs": 11.580
+}

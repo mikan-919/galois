@@ -12,7 +12,10 @@ use crate::backend;
 use crate::bpe::BpeTokenizer;
 use crate::byte_hnet::ByteHnetTrainer;
 use crate::ffn_grid::{AttnKind, FfnGridTrainer, FfnKind};
-use crate::galois_hnet::GaloisHNetTrainer;
+use crate::galois_hnet::{GaloisHNetTrainer, HNetV10Cfg, PixelHNetTrainer};
+use crate::looped_comm::LoopedCommTrainer;
+use crate::req_board::ReqBoardTrainer;
+use crate::block_rr::BlockRRTrainer;
 use crate::mes_paper_bench::{make_cfg, RichProgress};
 use crate::model::Rng;
 
@@ -111,6 +114,46 @@ fn eval_bpe_bpb(tr: &mut FfnGridTrainer, wins: &[ValWindow]) -> f64 {
     total_nats / (total_bytes as f64 * LN2)
 }
 
+fn eval_lcomm_bpb(tr: &LoopedCommTrainer, wins: &[ValWindow]) -> f64 {
+    let mut total_nats = 0.0f64;
+    let mut total_bytes = 0usize;
+    for w in wins {
+        let n = w.bpe_tokens.len() - 1;
+        let x = &w.bpe_tokens[..n];
+        let y = &w.bpe_tokens[1..];
+        let loss_per_tok = tr.eval_loss(x, y) as f64;
+        total_nats += loss_per_tok * (n as f64);
+        total_bytes += w.utf8_len;
+    }
+    total_nats / (total_bytes as f64 * LN2)
+}
+
+fn eval_reqboard_bpb(tr: &ReqBoardTrainer, wins: &[ValWindow]) -> f64 {
+    let mut total_nats = 0.0f64;
+    let mut total_bytes = 0usize;
+    for w in wins {
+        let n = w.bpe_tokens.len() - 1;
+        let x = &w.bpe_tokens[..n];
+        let y = &w.bpe_tokens[1..];
+        total_nats += tr.eval_loss_sum(x, y, 1, n);
+        total_bytes += w.utf8_len;
+    }
+    total_nats / (total_bytes as f64 * LN2)
+}
+
+fn eval_block_rr_bpb(tr: &BlockRRTrainer, wins: &[ValWindow]) -> f64 {
+    let mut total_nats = 0.0f64;
+    let mut total_bytes = 0usize;
+    for w in wins {
+        let n = w.bpe_tokens.len() - 1;
+        let x = &w.bpe_tokens[..n];
+        let y = &w.bpe_tokens[1..];
+        total_nats += tr.eval_loss_sum(x, y, 1, n);
+        total_bytes += w.utf8_len;
+    }
+    total_nats / (total_bytes as f64 * LN2)
+}
+
 fn eval_byte_ffn_bpb(tr: &mut FfnGridTrainer, wins: &[ValWindow]) -> f64 {
     let mut total_nats = 0.0f64;
     let mut total_bytes = 0usize;
@@ -144,6 +187,23 @@ fn eval_hnet_bpb(tr: &mut ByteHnetTrainer, wins: &[ValWindow]) -> f64 {
 }
 
 fn eval_galois_hnet_bpb(tr: &mut GaloisHNetTrainer, wins: &[ValWindow]) -> f64 {
+    let mut total_nats = 0.0f64;
+    let mut total_bytes = 0usize;
+    for w in wins {
+        let n = ((w.raw_bytes.len() - 1) / 256) * 256;
+        if n < 256 {
+            continue;
+        }
+        let x = &w.raw_bytes[..n];
+        let y = &w.raw_bytes[1..=n];
+        let loss_per_byte = tr.eval_loss(x, y) as f64;
+        total_nats += loss_per_byte * (n as f64);
+        total_bytes += n + 1;
+    }
+    total_nats / (total_bytes as f64 * LN2)
+}
+
+fn eval_pixel_hnet_bpb(tr: &mut PixelHNetTrainer, wins: &[ValWindow]) -> f64 {
     let mut total_nats = 0.0f64;
     let mut total_bytes = 0usize;
     for w in wins {
@@ -237,7 +297,7 @@ pub fn run_hnet_arena_cli(args: &[String]) {
     let raw_train_text = to_valid_utf8(&raw_train);
     let raw_train_u8 = raw_train_text.as_bytes();
     let mut bpe_train_ids: Vec<usize> = Vec::new();
-    if models.iter().any(|m| m == "bpe") {
+    if models.iter().any(|m| m.starts_with("bpe")) {
         let t_enc = Instant::now();
         bpe_train_ids = tok.encode(&raw_train_text);
         println!("  Pre-tokenized {:.1} MB -> {} BPE tokens ({:.2} B/tok) in {:.2}s (excluded from GPU wall-clock)",
@@ -266,12 +326,32 @@ pub fn run_hnet_arena_cli(args: &[String]) {
 
     for m in &models {
         match m.as_str() {
-            "bpe" => {
-                let mut tr = FfnGridTrainer::new(bpe_cfg.clone(), 42, Vec::new(), AttnKind::FullCausal, FfnKind::Relu2);
-                tr.set_global_key_shift(true, 42);
+            m_name @ ("bpe" | "bpe_swa" | "bpe_mes") => {
+                let mut cfg_b = bpe_cfg.clone();
+                let (mut tr, label) = match m_name {
+                    "bpe_swa" => {
+                        cfg_b.swa_window = Some(64);
+                        let mut t = FfnGridTrainer::new(cfg_b, 42, Vec::new(), AttnKind::MesKv, FfnKind::Relu2);
+                        t.set_swa_prefix(bpe_layers);
+                        t.set_global_key_shift(true, 42);
+                        (t, "BPE-SWA(64)+KS")
+                    }
+                    "bpe_mes" => {
+                        cfg_b.swa_window = Some(64);
+                        let mut t = FfnGridTrainer::new(cfg_b, 42, Vec::new(), AttnKind::MesKv, FfnKind::Relu2);
+                        t.set_swa_prefix(2);
+                        t.set_global_key_shift(true, 42);
+                        (t, "BPE-SWA+MES-KV")
+                    }
+                    _ => {
+                        let mut t = FfnGridTrainer::new(cfg_b, 42, Vec::new(), AttnKind::FullCausal, FfnKind::Relu2);
+                        t.set_global_key_shift(true, 42);
+                        (t, "BPE-FullCausal+KS")
+                    }
+                };
                 let params = tr.num_params();
                 let mut rng = Rng::new(2026);
-                let mut pb = RichProgress::new("BPE-FullCausal+KS", seconds as usize);
+                let mut pb = RichProgress::new(label, seconds as usize);
                 let t0 = Instant::now();
                 let mut steps = 0usize;
                 let mut mid_done = false;
@@ -311,9 +391,175 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let bpb_final = eval_bpe_bpb(&mut tr, &val_wins);
                 let vram_mb = backend::vram_used_mb();
                 pb.finish();
-                println!("  [BPE-FullCausal+KS] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
-                         params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
-                rows.push(ArenaRow { name: "BPE-FullCausal+KS".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+            }
+            "lcomm_check" => {
+                LoopedCommTrainer::verify_kernels_and_causality();
+            }
+            "reqboard_check" => {
+                ReqBoardTrainer::verify_kernels_and_causality();
+            }
+            "block_rr_check" => {
+                BlockRRTrainer::verify_kernels_and_causality();
+            }
+            m_name @ ("bpe_block_rr" | "bpe_block_rr_all") => {
+                let (rr_layers, label): (&[usize], &str) = match m_name {
+                    "bpe_block_rr_all" => (&[2, 3, 4, 5, 6, 7], "BPE-SWA+BlockRR(6L)"),
+                    _                  => (&[2, 4, 6, 7],       "BPE-SWA+BlockRR(4L)"),
+                };
+                let mut tr = BlockRRTrainer::new(bpe_cfg.clone(), 42, Some(64), rr_layers, 16, 128);
+                let params = tr.num_params();
+                let mut rng = Rng::new(2026);
+                let mut pb = RichProgress::new(label, seconds as usize);
+                let t0 = Instant::now();
+                let mut steps = 0usize;
+                let mut mid_done = false;
+                let mut bpb_mid = 0.0;
+                let mut train_tokens_seen = 0usize;
+                let max_start = bpe_train_ids.len().saturating_sub(bpe_seq + 2);
+                let mut x_batch = vec![0usize; batch * bpe_seq];
+                let mut y_batch = vec![0usize; batch * bpe_seq];
+
+                while t0.elapsed().as_secs_f64() < seconds {
+                    let el = t0.elapsed().as_secs_f64();
+                    if !mid_done && el >= seconds * 0.5 {
+                        mid_done = true;
+                        bpb_mid = eval_block_rr_bpb(&tr, &val_wins);
+                        pb.status(&format!("mid@{:.0}s BPB={:.4}", el, bpb_mid));
+                    }
+                    for bi in 0..batch {
+                        let off = (rng.next_u64() as usize) % max_start;
+                        let dst = bi * bpe_seq;
+                        x_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off..off + bpe_seq]);
+                        y_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off + 1..off + 1 + bpe_seq]);
+                    }
+                    tr.zero_grad();
+                    let loss = tr.forward_backward_batched_accum(&x_batch, &y_batch, batch, bpe_seq, 1.0);
+                    let cur_lr = cosine_lr_time(el / seconds, lr);
+                    tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
+                    steps += 1;
+                    train_tokens_seen += batch * bpe_seq;
+                    if steps % 5 == 0 {
+                        let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * t0.elapsed().as_secs_f64().max(1e-6));
+                        pb.update(el as usize, Some(loss), kb_s * 1024.0);
+                    }
+                }
+                backend::sync();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * elapsed);
+                let bpb_final = eval_block_rr_bpb(&tr, &val_wins);
+                let vram_mb = backend::vram_used_mb();
+                pb.finish();
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+            }
+            m_name @ ("bpe_reqboard" | "bpe_reqboard_2l") => {
+                let (rb_layers, label): (&[usize], &str) = match m_name {
+                    "bpe_reqboard_2l" => (&[4, 6],    "BPE-SWA+ReqBoard-v2(2L)"),
+                    _                 => (&[3, 5, 7], "BPE-SWA+ReqBoard-v2(3L)"),
+                };
+                let mut tr = ReqBoardTrainer::new(bpe_cfg.clone(), 42, Some(64), rb_layers, 4);
+                let params = tr.num_params();
+                let mut rng = Rng::new(2026);
+                let mut pb = RichProgress::new(label, seconds as usize);
+                let t0 = Instant::now();
+                let mut steps = 0usize;
+                let mut mid_done = false;
+                let mut bpb_mid = 0.0;
+                let mut train_tokens_seen = 0usize;
+                let max_start = bpe_train_ids.len().saturating_sub(bpe_seq + 2);
+                let mut x_batch = vec![0usize; batch * bpe_seq];
+                let mut y_batch = vec![0usize; batch * bpe_seq];
+
+                while t0.elapsed().as_secs_f64() < seconds {
+                    let el = t0.elapsed().as_secs_f64();
+                    if !mid_done && el >= seconds * 0.5 {
+                        mid_done = true;
+                        bpb_mid = eval_reqboard_bpb(&tr, &val_wins);
+                        pb.status(&format!("mid@{:.0}s BPB={:.4}", el, bpb_mid));
+                    }
+                    for bi in 0..batch {
+                        let off = (rng.next_u64() as usize) % max_start;
+                        let dst = bi * bpe_seq;
+                        x_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off..off + bpe_seq]);
+                        y_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off + 1..off + 1 + bpe_seq]);
+                    }
+                    tr.zero_grad();
+                    let loss = tr.forward_backward_batched_accum(&x_batch, &y_batch, batch, bpe_seq, 1.0);
+                    let cur_lr = cosine_lr_time(el / seconds, lr);
+                    tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
+                    steps += 1;
+                    train_tokens_seen += batch * bpe_seq;
+                    if steps % 5 == 0 {
+                        let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * t0.elapsed().as_secs_f64().max(1e-6));
+                        pb.update(el as usize, Some(loss), kb_s * 1024.0);
+                    }
+                }
+                backend::sync();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * elapsed);
+                let bpb_final = eval_reqboard_bpb(&tr, &val_wins);
+                let vram_mb = backend::vram_used_mb();
+                pb.finish();
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+            }
+            m_name @ ("bpe_lcomm" | "bpe_lcomm_r1" | "bpe_lcomm_r2") => {
+                let (rounds, label) = match m_name {
+                    "bpe_lcomm_r1" => (1usize, "BPE-LoopedComm (R=1)"),
+                    "bpe_lcomm_r2" => (2usize, "BPE-LoopedComm (R=2)"),
+                    _              => (3usize, "BPE-LoopedComm (R=3)"),
+                };
+                let mut tr = LoopedCommTrainer::new(bpe_cfg.clone(), 42, 4, 256, rounds);
+                let params = tr.num_params();
+                let mut rng = Rng::new(2026);
+                let mut pb = RichProgress::new(label, seconds as usize);
+                let t0 = Instant::now();
+                let mut steps = 0usize;
+                let mut mid_done = false;
+                let mut bpb_mid = 0.0;
+                let mut train_tokens_seen = 0usize;
+                let max_start = bpe_train_ids.len().saturating_sub(bpe_seq + 2);
+                let mut x_batch = vec![0usize; batch * bpe_seq];
+                let mut y_batch = vec![0usize; batch * bpe_seq];
+
+                while t0.elapsed().as_secs_f64() < seconds {
+                    let el = t0.elapsed().as_secs_f64();
+                    if !mid_done && el >= seconds * 0.5 {
+                        mid_done = true;
+                        bpb_mid = eval_lcomm_bpb(&tr, &val_wins);
+                        pb.status(&format!("mid@{:.0}s BPB={:.4}", el, bpb_mid));
+                    }
+                    for bi in 0..batch {
+                        let off = (rng.next_u64() as usize) % max_start;
+                        let dst = bi * bpe_seq;
+                        x_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off..off + bpe_seq]);
+                        y_batch[dst..dst + bpe_seq].copy_from_slice(&bpe_train_ids[off + 1..off + 1 + bpe_seq]);
+                    }
+                    tr.zero_grad();
+                    let loss = tr.forward_backward_batched_accum(&x_batch, &y_batch, batch, bpe_seq, 1.0);
+                    let cur_lr = cosine_lr_time(el / seconds, lr);
+                    tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
+                    steps += 1;
+                    train_tokens_seen += batch * bpe_seq;
+                    if steps % 5 == 0 {
+                        let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * t0.elapsed().as_secs_f64().max(1e-6));
+                        pb.update(el as usize, Some(loss), kb_s * 1024.0);
+                    }
+                }
+                backend::sync();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let kb_s = (train_tokens_seen as f64 * bytes_per_bpe) / (1024.0 * elapsed);
+                let bpb_final = eval_lcomm_bpb(&tr, &val_wins);
+                let vram_mb = backend::vram_used_mb();
+                pb.finish();
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             "byte" => {
                 let mut cfg = make_cfg(256, dim, n_heads, byte_layers, 128);
@@ -422,16 +668,83 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                          params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
                 rows.push(ArenaRow { name: "ByteHnet-v0 (DSCA)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
-            "hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "hnet_v7" | "hnet_v8" | "galois_hnet" => {
-                // GaloisHNet-v8: 1L Conv-Enc + 1L Conv-Dec + 7L x 3d-FFN Trunk + BPE-matched m_max=448 (~2.52 B/chunk)
-                let v7_layers = ((bpe_target_params.saturating_sub(19_680_000)) / (12 * dim * dim)).max(4);
-                // swa_window = 0 -> Full Causal FA2 + Shared Key-Shift + V-Res on compressed chunk trunk
-                let mut cfg = make_cfg(256, dim, n_heads, v7_layers, 0);
+            "hnet_fast_check" => {
+                GaloisHNetTrainer::verify_phase_and_mod_causality();
+            }
+            m_name @ ("hnet_v1" | "hnet_v2" | "hnet_v3" | "hnet_v4" | "hnet_v5" | "hnet_v6" | "hnet_v7" | "hnet_v8" | "galois_hnet"
+            | "hnet_v10_monarch" | "hnet_v10_m8pp" | "hnet_v10_m8_eng" | "hnet_v10_m4_wide" | "hnet_v10_m8_deep"
+            | "hnet_v10_hmoe" | "hnet_v10_hmoe4" | "hnet_v10_phasor" | "hnet_v10"
+            | "hnet_unet_512" | "hnet_unet_640" | "hnet_unet_768" | "hnet_unet_1024_2l"
+            | "hnet_unet_832" | "hnet_unet_256_768_4l"
+            | "hnet_unet2_768" | "hnet_unet2_768_3l"
+            | "hnet_phase_448" | "hnet_phase_320" | "hnet_phase_256"
+            | "hnet_mod_3l" | "hnet_mod_4l"
+            | "hnet_micro_enc" | "hnet_asym_outer" | "hnet_asym_swa" | "hnet_asym_swa_dtpr"
+            | "hnet_micro_fcdtpr" | "hnet_asym_fcdtpr" | "hnet_asym_fcdtpr_dyn"
+            | "hnet_micro1x_24b" | "hnet_microx2_12b" | "hnet_microx2_24b"
+            | "hnet_microx2_swa24b" | "hnet_microx2_dtpr24b"
+            | "hnet_1024_8l_1x" | "hnet_1024_8l_x2_24b" | "hnet_1024_8l_x2swa24b" | "hnet_1024_8l_x2dtpr24b"
+            | "hnet_dtpr_static" | "hnet_dtpr_dyn"
+            | "hnet_micro_dtpr" | "hnet_asym_dtpr") => {
+                let (v10_cfg, label, override_layers, override_dim, override_heads, trunk_swa_win) = match m_name {
+                    "hnet_v10_monarch" => (HNetV10Cfg::monarch(), "HNet-v10 (Monarch8)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_m8pp"    => (HNetV10Cfg::monarch_pp(), "HNet-v10.1 (Mon8++)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_m8_eng"  => (HNetV10Cfg::monarch8_iso_engram(), "HNet-v10 (Mon8-IsoEng)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_m4_wide" => (HNetV10Cfg::monarch4_iso_wide(), "HNet-v10 (Mon4-IsoWide)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_m8_deep" => (HNetV10Cfg::monarch(), "HNet-v10 (Mon8-Iso16L)", 16usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_hmoe"    => (HNetV10Cfg::hmon_moe_8x8(), "HNet-v10 (H-MonMoE8x8)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_hmoe4"   => (HNetV10Cfg::hmon_moe_8x4(), "HNet-v10 (H-MonMoE8x4)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10_phasor"  => (HNetV10Cfg::phasor(5.3), "HNet-v10 (Phasor5.3)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_v10"         => (HNetV10Cfg::combined(5.3), "HNet-v10 (Phasor+Mon)", 0usize, 0usize, 0usize, 0usize),
+                    "hnet_unet_512"    => (HNetV10Cfg::v9_unet(384), "HNet-UNet (384->512 8L)", 8usize, 512usize, 8usize, 0usize),
+                    "hnet_unet_640"    => (HNetV10Cfg::v9_unet(384), "HNet-UNet (384->640 5L)", 5usize, 640usize, 10usize, 0usize),
+                    "hnet_unet_768"    => (HNetV10Cfg::v9_unet(384), "HNet-UNet (384->768 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_unet_1024_2l"=> (HNetV10Cfg::v9_unet(384), "HNet-UNet (384->1024 2L)", 2usize, 1024usize, 16usize, 0usize),
+                    "hnet_unet_832"    => (HNetV10Cfg::v9_unet(384), "HNet-UNet (384->832 3L)", 3usize, 832usize, 13usize, 0usize),
+                    "hnet_unet_256_768_4l" => (HNetV10Cfg::v9_unet(256), "HNet-UNet (256->768 4L)", 4usize, 768usize, 12usize, 0usize),
+                    "hnet_unet2_768"   => (HNetV10Cfg::v9_unet2(384, 768, 2, 12), "HNet-UNet2 (384->512->768 2L)", 1usize, 512usize, 8usize, 0usize),
+                    "hnet_unet2_768_3l"=> (HNetV10Cfg::v9_unet2(256, 768, 3, 12), "HNet-UNet2 (256->512->768 3L)", 1usize, 512usize, 8usize, 0usize),
+                    "hnet_phase_448"   => (HNetV10Cfg::v9_phase(384, 0.0, 2, 4), "HNet-Phase (3L m=448)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_phase_320"   => (HNetV10Cfg::v9_phase(384, 3.25, 2, 4), "HNet-Phase (3L m=320)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_phase_256"   => (HNetV10Cfg::v9_phase(384, 4.05, 2, 4), "HNet-Phase (3L m=256)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_mod_3l"      => (HNetV10Cfg::v9_phase_mod(384, 0.0, 2, 4, 3, 2), "HNet-MoD (3L 448/192)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_mod_4l"      => (HNetV10Cfg::v9_phase_mod(384, 2.70, 2, 4, 2, 2), "HNet-MoD (4L 384/192)", 4usize, 768usize, 12usize, 0usize),
+                    "hnet_micro_enc"   => (HNetV10Cfg::v9_unet_asym(384, true, 1, 0), "HNet-MicroEnc (0:1 768 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_asym_outer"  => (HNetV10Cfg::v9_unet_asym(384, true, 2, 0), "HNet-AsymOuter (0:2 768 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_asym_swa"    => (HNetV10Cfg::v9_unet_asym_swa(384, true, 32, 0), "HNet-AsymSWA (0:SWA32 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_asym_swa_dtpr"=> (HNetV10Cfg::v9_unet_asym_swa(384, true, 32, 1), "HNet-AsymSWA+DTPR (768 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_micro_fcdtpr"=> (HNetV10Cfg::v9_unet_asym(384, true, 1, 1), "HNet-Micro+DTPR (0:1 FC+DTPR)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_asym_fcdtpr" => (HNetV10Cfg::v9_unet_asym(384, true, 2, 1), "HNet-Asym+DTPR (0:2 FC+DTPR)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_asym_fcdtpr_dyn"=> (HNetV10Cfg::v9_unet_asym(384, true, 2, 2), "HNet-Asym+DTPR-Dyn (0:2 3L)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_micro1x_24b" => (HNetV10Cfg::v9_micro_1x(384, 24.0, 1), "HNet-Micro1x-24B (1->24B)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_microx2_12b" => (HNetV10Cfg::v9_micro_x2(384, 3.5, 12.0, 1), "HNet-MicroX2-12B (1->3.5->12B)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_microx2_24b" => (HNetV10Cfg::v9_micro_x2(384, 4.3, 24.0, 1), "HNet-MicroX2-24B (1->4.3->24B)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_microx2_swa24b" => (HNetV10Cfg::v9_micro_x2_plus(384, 4.0, 24.0, 1, 1), "HNet-MicroX2+-SWA (1->4->24B)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_microx2_dtpr24b"=> (HNetV10Cfg::v9_micro_x2_plus(384, 4.0, 24.0, 1, 2), "HNet-MicroX2+-DTPR (1->4->24B)", 3usize, 768usize, 12usize, 0usize),
+                    "hnet_1024_8l_1x"     => (HNetV10Cfg::v9_unet_asym(384, true, 1, 1), "HNet-1024-8L 1x (~2.5B)", 8usize, 1024usize, 16usize, 0usize),
+                    "hnet_1024_8l_x2_24b" => (HNetV10Cfg::v9_micro_x2(384, 4.3, 24.0, 1), "HNet-1024-8L X2-24B (Canon)", 8usize, 1024usize, 16usize, 0usize),
+                    "hnet_1024_8l_x2swa24b"=> (HNetV10Cfg::v9_micro_x2_plus(384, 4.0, 24.0, 1, 1), "HNet-1024-8L X2+-SWA (24B)", 8usize, 1024usize, 16usize, 0usize),
+                    "hnet_1024_8l_x2dtpr24b"=> (HNetV10Cfg::v9_micro_x2_plus(384, 4.0, 24.0, 1, 2), "HNet-1024-8L X2+-DTPR (24B)", 8usize, 1024usize, 16usize, 0usize),
+                    "hnet_dtpr_static" => (HNetV10Cfg::v9_unet_asym(384, false, 1, 1), "HNet-DTPR-H (Static 768 3L)", 3usize, 768usize, 12usize, 128usize),
+                    "hnet_dtpr_dyn"    => (HNetV10Cfg::v9_unet_asym(384, false, 1, 2), "HNet-DTPR-H (Dyn 768 3L)", 3usize, 768usize, 12usize, 128usize),
+                    "hnet_micro_dtpr"  => (HNetV10Cfg::v9_unet_asym(384, true, 1, 1), "HNet-MicroDTPR (0:1+DTPR 3L)", 3usize, 768usize, 12usize, 128usize),
+                    "hnet_asym_dtpr"   => (HNetV10Cfg::v9_unet_asym(384, true, 2, 1), "HNet-AsymDTPR (0:2+DTPR 3L)", 3usize, 768usize, 12usize, 128usize),
+                    _                  => (HNetV10Cfg::v9(), "GaloisHNet-v9 (Base)", 0usize, 0usize, 0usize, 0usize),
+                };
+                // Keep 7L Trunk by default; override_layers > 0 for Iso-Param depth/width scaling
+                let v7_layers = if override_layers > 0 {
+                    override_layers
+                } else {
+                    ((bpe_target_params.saturating_sub(19_680_000)) / (12 * dim * dim)).max(4)
+                };
+                let eff_dim = if override_dim > 0 { override_dim } else { dim };
+                let eff_heads = if override_heads > 0 { override_heads } else { n_heads };
+                let mut cfg = make_cfg(256, eff_dim, eff_heads, v7_layers, trunk_swa_win);
                 cfg.adaptive_head = 0;
-                let mut tr = GaloisHNetTrainer::new(cfg, 42);
+                let mut tr = GaloisHNetTrainer::new_v10(cfg, 42, v10_cfg);
                 let params = tr.num_params();
                 let mut rng = Rng::new(2026);
-                let mut pb = RichProgress::new("GaloisHNet-v8 (448+Fused)", seconds as usize);
+                let mut pb = RichProgress::new(label, seconds as usize);
                 let t0 = Instant::now();
                 let mut steps = 0usize;
                 let mut mid_done = false;
@@ -473,9 +786,74 @@ pub fn run_hnet_arena_cli(args: &[String]) {
                 let bpb_final = eval_galois_hnet_bpb(&mut tr, &val_wins);
                 let vram_mb = backend::vram_used_mb();
                 pb.finish();
-                println!("  [GaloisHNet-v8 (448+Fused)] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B | VRAM={:.0}MB",
-                         params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, vram_mb);
-                rows.push(ArenaRow { name: "GaloisHNet-v8 (448+Fused)".into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+                let s2_info = if let Some(ref m2) = tr.micro2 {
+                    format!(" s2_tau={:.1} s2={:.2}B", m2.tau_pi2, m2.last_mean_s2_bytes)
+                } else {
+                    String::new()
+                };
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | tau={:.2} chunk={:.2}B{} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, tr.tau_pi, tr.last_mean_chunk_len, s2_info, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
+            }
+            "pixel_check" => {
+                PixelHNetTrainer::verify_kernels_and_causality();
+            }
+            m_name @ ("pixel_k4" | "pixel_k3" | "pixel_k4_m4") => {
+                let (patch_k, n_layers, mon_g, mon_hg, label) = match m_name {
+                    "pixel_k3"    => (3usize, 8usize, 0usize, 0usize, "PixelHNet-v11 (K=3 8L)"),
+                    "pixel_k4_m4" => (4usize, 10usize, 4usize, 1024usize, "PixelHNet-v11 (K=4 M4)"),
+                    _             => (4usize, 8usize, 0usize, 0usize, "PixelHNet-v11 (K=4 8L)"),
+                };
+                let mut cfg = make_cfg(256, dim, n_heads, n_layers, 0);
+                cfg.adaptive_head = 0;
+                let mut tr = PixelHNetTrainer::new(cfg, 42, patch_k, mon_g, mon_hg);
+                let params = tr.num_params();
+                let mut rng = Rng::new(2026);
+                let mut pb = RichProgress::new(label, seconds as usize);
+                let t0 = Instant::now();
+                let mut steps = 0usize;
+                let mut mid_done = false;
+                let mut bpb_mid = 0.0;
+                let mut bytes_seen = 0usize;
+                let max_start = raw_train_u8.len().saturating_sub(byte_seq + 2);
+                let mut x_batch = vec![0usize; batch * byte_seq];
+                let mut y_batch = vec![0usize; batch * byte_seq];
+
+                while t0.elapsed().as_secs_f64() < seconds {
+                    let el = t0.elapsed().as_secs_f64();
+                    if !mid_done && el >= seconds * 0.5 {
+                        mid_done = true;
+                        bpb_mid = eval_pixel_hnet_bpb(&mut tr, &val_wins);
+                        pb.status(&format!("mid@{:.0}s BPB={:.4}", el, bpb_mid));
+                    }
+                    for bi in 0..batch {
+                        let off = (rng.next_u64() as usize) % max_start;
+                        let dst = bi * byte_seq;
+                        for j in 0..byte_seq {
+                            x_batch[dst + j] = raw_train_u8[off + j] as usize;
+                            y_batch[dst + j] = raw_train_u8[off + j + 1] as usize;
+                        }
+                    }
+                    tr.zero_grad();
+                    let loss = tr.forward_backward_batched_accum(&x_batch, &y_batch, batch, byte_seq, 1.0);
+                    let cur_lr = cosine_lr_time(el / seconds, lr);
+                    tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
+                    steps += 1;
+                    bytes_seen += batch * byte_seq;
+                    if steps % 5 == 0 {
+                        let b_s = (bytes_seen as f64) / t0.elapsed().as_secs_f64().max(1e-6);
+                        pb.update(el as usize, Some(loss), b_s);
+                    }
+                }
+                backend::sync();
+                let elapsed = t0.elapsed().as_secs_f64();
+                let kb_s = (bytes_seen as f64) / (1024.0 * elapsed);
+                let bpb_final = eval_pixel_hnet_bpb(&mut tr, &val_wins);
+                let vram_mb = backend::vram_used_mb();
+                pb.finish();
+                println!("  [{}] {:.2}M | {} steps | {:.1} KB/s | BPB mid={:.4} final={:.4} | VRAM={:.0}MB",
+                         label, params as f64 / 1e6, steps, kb_s, bpb_mid, bpb_final, vram_mb);
+                rows.push(ArenaRow { name: label.into(), params, steps, kb_s, bpb_mid, bpb_final, vram_mb });
             }
             other => eprintln!("Unknown model in --models: {}", other),
         }

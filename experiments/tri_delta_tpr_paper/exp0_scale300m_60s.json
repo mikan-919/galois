@@ -1,0 +1,61 @@
+{
+  "experiment": "exp0_scale300m_60s",
+  "date": "2026-12-12",
+  "hardware": "NVIDIA GeForce RTX 5060 Ti (16311 MiB)",
+  "config": {
+    "dim": 1024,
+    "heads": 16,
+    "layers": 24,
+    "seq_len": 512,
+    "batch": 4,
+    "lr": 6e-4,
+    "seed": 42,
+    "seconds_per_model": 60,
+    "dataset": "/home/nixos/.hyph/data/train.bin (u8 byte-level)"
+  },
+  "results": [
+    {
+      "model": "Baseline (RoPE + FA2)",
+      "params_m": 302.57,
+      "steps": 350,
+      "bytes_per_sec": 11914,
+      "vram_mib": 11187,
+      "val_bpb_curve": {"20s": 3.5639, "40s": 3.1457, "60s": 2.9516},
+      "val_bpb": 2.9516,
+      "delta_vs_base": 0.0,
+      "extrap": {"512": 3.0163, "2048": 3.1620, "4096": 3.1246}
+    },
+    {
+      "model": "SWA256 Only (Control)",
+      "params_m": 302.57,
+      "steps": 351,
+      "bytes_per_sec": 11948,
+      "val_bpb_curve": {"20s": 3.4924, "40s": 3.0943, "60s": 2.9038},
+      "val_bpb": 2.9038,
+      "delta_vs_base": -0.0478,
+      "extrap": {"512": 2.9740, "2048": 3.0055, "4096": 2.8439}
+    },
+    {
+      "model": "SWA256 + DTPR-H (5:1)",
+      "params_m": 302.83,
+      "steps": 330,
+      "bytes_per_sec": 11243,
+      "vram_mib": 11803,
+      "val_bpb_curve": {"20s": 3.3730, "40s": 2.9584, "60s": 2.7646},
+      "val_bpb": 2.7646,
+      "delta_vs_base": -0.1870,
+      "extrap": {"512": 2.7982, "2048": 2.8925, "4096": 2.7254},
+      "qaks_deg": {"mean_abs": 29.6, "signed": 2.3, "p90": 81.8, "L2": 40.1, "L8": 26.0, "L14": 28.5, "L20": 23.6}
+    },
+    {
+      "model": "SWA256 + DS-GDN (5:1)",
+      "params_m": 302.64,
+      "steps": 309,
+      "bytes_per_sec": 10517,
+      "val_bpb_curve": {"20s": 3.6393, "40s": 3.2265, "60s": 3.1082},
+      "val_bpb": 3.1082,
+      "delta_vs_base": 0.1566,
+      "extrap": {"512": 3.1200, "2048": 3.2307, "4096": 3.0395}
+    }
+  ]
+}

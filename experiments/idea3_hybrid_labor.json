@@ -1,0 +1,27 @@
+{
+  "experiment": "idea3_hybrid_labor",
+  "paper": "Cheng et al. (2026-12), How Do Recurrent and Attention Layers Divide Labor in Hybrid Language Models? (arXiv:2612.01267)",
+  "date": "2026-12-12",
+  "backend": "CUDA v6 (SMEM-Softmax C=512 BF16 SDPA + Zero-Div Bwd + Fast SFU)",
+  "total_bench_seconds": 21.913,
+  "experiment_a_config": {
+    "seq_len": 64, "swa_window": 7, "funnel_chunk_w": 16, "layers": 8, "stateless_swa_horizon_wall": 48, "train_steps": 430, "batch_size": 8
+  },
+  "experiment_a_results": [
+    {"model": "Stateless SWA Hybrid (L=8, W=7, Wall=48)", "params": 34040, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 50.00, "crowded_pair_acc_pct": 23.96, "overall_distant_acc_pct": 36.98, "val_loss": 1.0545, "state_dc_rank1_pct": 0.00, "train_ms": 2613},
+    {"model": "3:1 Hybrid (Uniform Chunk-Reset W=16)", "params": 38672, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 50.00, "crowded_pair_acc_pct": 40.62, "overall_distant_acc_pct": 45.31, "val_loss": 0.9571, "state_dc_rank1_pct": 58.84, "train_ms": 2681},
+    {"model": "3:1 Hybrid (No-Shift lag-0, Uncentered)", "params": 38528, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 100.00, "crowded_pair_acc_pct": 53.12, "overall_distant_acc_pct": 76.56, "val_loss": 0.5243, "state_dc_rank1_pct": 90.51, "train_ms": 2830},
+    {"model": "3:1 Hybrid (Conv4-All, Uncentered)", "params": 40256, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 100.00, "crowded_pair_acc_pct": 93.75, "overall_distant_acc_pct": 96.88, "val_loss": 0.0913, "state_dc_rank1_pct": 94.80, "train_ms": 2975},
+    {"model": "3:1 Hybrid (SC-2 + Q-Split + mu_h Center)", "params": 38672, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 100.00, "crowded_pair_acc_pct": 51.04, "overall_distant_acc_pct": 75.52, "val_loss": 0.4650, "state_dc_rank1_pct": 63.88, "train_ms": 2657},
+    {"model": "Pyramidal Funnel (W=16) + SC-2 + Q-Split", "params": 38672, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 100.00, "crowded_pair_acc_pct": 45.83, "overall_distant_acc_pct": 72.92, "val_loss": 0.5291, "state_dc_rank1_pct": 64.33, "train_ms": 2493},
+    {"model": "Inverted Anti-Funnel (pos=2) + SC-2 + Q-Split", "params": 38672, "within_horizon_twin_acc_pct": 100.00, "distant_twin_acc_pct": 100.00, "crowded_pair_acc_pct": 43.75, "overall_distant_acc_pct": 71.88, "val_loss": 0.5920, "state_dc_rank1_pct": 70.96, "train_ms": 2510}
+  ],
+  "experiment_b_results": [
+    {"codec": "FP32 Oracle", "bits_per_state_elem": 32.00, "weak_tail_err_pct": 0.0000, "full_frob_err_pct": 0.0000, "rollout_w16_top1_pct": 100.00, "rollout_w16_kl_nats": 0.000000, "rollout_w32_top1_pct": 100.00, "rollout_w32_kl_nats": 0.000000},
+    {"codec": "Naive 1D Row-INT8", "bits_per_state_elem": 8.25, "weak_tail_err_pct": 66.4914, "full_frob_err_pct": 1.0797, "rollout_w16_top1_pct": 94.09, "rollout_w16_kl_nats": 0.054625, "rollout_w32_top1_pct": 95.80, "rollout_w32_kl_nats": 0.033820},
+    {"codec": "Low-Rank SVD (Iso-Byte Rank-r)", "bits_per_state_elem": 8.00, "weak_tail_err_pct": 143.6101, "full_frob_err_pct": 0.1045, "rollout_w16_top1_pct": 71.82, "rollout_w16_kl_nats": 0.930217, "rollout_w32_top1_pct": 80.11, "rollout_w32_kl_nats": 0.530666},
+    {"codec": "Bilateral Ruiz INT8 (State Only)", "bits_per_state_elem": 8.51, "weak_tail_err_pct": 1.1328, "full_frob_err_pct": 0.3031, "rollout_w16_top1_pct": 99.55, "rollout_w16_kl_nats": 0.000133, "rollout_w32_top1_pct": 99.89, "rollout_w32_kl_nats": 0.000097},
+    {"codec": "Bilateral Ruiz INT8 + Centered Ruiz 4-bit KV", "bits_per_state_elem": 8.51, "weak_tail_err_pct": 1.1328, "full_frob_err_pct": 0.3031, "rollout_w16_top1_pct": 99.55, "rollout_w16_kl_nats": 0.000358, "rollout_w32_top1_pct": 99.55, "rollout_w32_kl_nats": 0.000236},
+    {"codec": "Bilateral Ruiz INT8 + Centered Ruiz 2-bit KV", "bits_per_state_elem": 8.51, "weak_tail_err_pct": 1.1328, "full_frob_err_pct": 0.3031, "rollout_w16_top1_pct": 98.52, "rollout_w16_kl_nats": 0.005927, "rollout_w32_top1_pct": 98.86, "rollout_w32_kl_nats": 0.004047}
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "experiment": "idea5_hnet_ube_factor",
+  "date": "2026-12-12",
+  "backend": "CUDA v6 (SMEM-Softmax C=512 BF16 SDPA + Zero-Div Bwd + Fast SFU)",
+  "total_elapsed_sec": 25.574,
+  "references": [
+    "arXiv:2610.22071 (Kim 2026-10: UBE Low-Byte-First Multilingual Boundary Prediction)",
+    "arXiv:2609.35578 (Yang et al. 2026-09: FactorEngram Basis-Level Gating)",
+    "arXiv:2607.29065 (Lim & Chieu 2026-07: Streaming Polynomial Byte-Equivalence Hash)",
+    "arXiv:2611.05255 (Khadangi 2026-11: DEEPMEM Lossless Bipolar Lifting Carrier & R=2 Bottleneck)"
+  ],
+  "verification": {
+    "ube_mismatches": 0,
+    "ube_be_mismatches": 0,
+    "ja_utf8_bytes": 430,
+    "ja_ube_symbols": 290,
+    "ja_symbol_compression_pct": 32.5581,
+    "poly_hash_mismatches": 0,
+    "poly_hash_trials": 256,
+    "carrier_8bit_max_abs_diff": 4.768372e-6,
+    "carrier_9bit_max_abs_diff": 2.503395e-6,
+    "carrier_bit_mismatches": 0,
+    "deepmem_causality_max_prefix_diff": 6.724149e-7,
+    "factor_engram_grad_max_rel_err": 5.809590e-4,
+    "deepmem_grad_max_rel_err": 5.083829e-3
+  },
+  "experiment_a_k1_boundary_prediction": [
+    {
+      "encoding": "UTF-8",
+      "total_eval_symbols": 13041,
+      "symbol_savings_pct": 0.0000,
+      "scalar_boundary_error_pct": 7.6556,
+      "boundary_f1_pct": 91.6745,
+      "same_page_pair_acc_pct": 81.8030
+    },
+    {
+      "encoding": "UBE-BE",
+      "total_eval_symbols": 10021,
+      "symbol_savings_pct": 23.1577,
+      "scalar_boundary_error_pct": 5.3312,
+      "boundary_f1_pct": 94.2879,
+      "same_page_pair_acc_pct": 86.9190
+    },
+    {
+      "encoding": "UBE",
+      "total_eval_symbols": 10021,
+      "symbol_savings_pct": 23.1577,
+      "scalar_boundary_error_pct": 0.7903,
+      "boundary_f1_pct": 99.1880,
+      "same_page_pair_acc_pct": 98.1078
+    }
+  ],
+  "experiment_b_multilingual_bpb_and_polysemy": [
+    {
+      "model": "Base U-Net",
+      "num_params": 485590,
+      "utf8_normalized_bpb": 1.7175,
+      "polysemous_recall_acc_pct": 52.7778,
+      "train_ms": 4073.43
+    },
+    {
+      "model": "+Monolithic Engram (Scalar Gate)",
+      "num_params": 547478,
+      "utf8_normalized_bpb": 1.2421,
+      "polysemous_recall_acc_pct": 56.4815,
+      "train_ms": 5461.48
+    },
+    {
+      "model": "+FactorEngram (Basis Gate + L1)",
+      "num_params": 549462,
+      "utf8_normalized_bpb": 1.1314,
+      "polysemous_recall_acc_pct": 61.1111,
+      "train_ms": 4318.85
+    },
+    {
+      "model": "+DEEPMEM Carrier & R=2 Bottleneck",
+      "num_params": 558166,
+      "utf8_normalized_bpb": 0.8752,
+      "polysemous_recall_acc_pct": 70.3704,
+      "train_ms": 6069.06
+    }
+  ]
+}

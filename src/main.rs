@@ -7,18 +7,32 @@ mod byte_hnet;
 mod cache;
 mod checkpoint;
 mod data;
+mod deltastream_v11;
 mod ffn_grid;
 mod galois_engram;
 mod galois_hnet;
+mod galois_omega;
 mod gga_bench;
 mod hnet_arena;
+mod hnet_sweet4;
+mod idea1_parasitic_tpr;
+mod idea2_stiefel_tucker;
+mod idea3_hybrid_labor;
+mod idea4_gatesight_mes;
+mod idea5_hnet_ube_factor;
 mod infer;
 mod lda_bench;
+mod looped_comm;
+mod req_board;
+mod block_rr;
 mod mes_paper_bench;
 mod looped_mes_bench;
 mod mes_bench;
+mod mes_moe;
 mod mhc_dsca;
 mod model;
+mod omega_core;
+mod omni_hnet;
 mod server;
 mod train;
 mod tri_recur;
@@ -1182,7 +1196,9 @@ Galois Architecture & Submodule Verification:
 
 Other Research Benchmarks:
   arch-arena <MODE>    5-architecture & TPR+MES-KV arena (all|synth|lm|tpr-mes|speed)
+  ds11 <SUB>           DeltaStream v1.1 (Zenodo 25110505) vs Galois comparison (`verify`|`lm`|`mqar`|`z-chase`|`s3`|`profile`|`all`)
   hnet-arena           BPE vs Byte vs H-Net arena
+  omni-hnet <SUB>      Multimodal Galois-OmniHNet (`verify` | `pack` | `train` | `ask` | `demo`)
   gga-bench            Gauge-Transport Attention (GGA) benchmark
   gga-lm               GGA language modeling benchmark
   gga-mes              GGA + MES-KV benchmark
@@ -1535,11 +1551,21 @@ fn main() {
             "meskv" => { run_meskv_cli(&args[2..]); return; }
             "mla" => { run_mla_cli(&args[2..]); return; }
             "arena" | "arch-arena" => { arch_arena::run_arch_arena_cli(&args[2..]); return; }
+            "ds11" | "deltastream" | "deltastream-v11" => { deltastream_v11::run_ds11_cli(&args[2..]); return; }
+            "mes-moe" | "mesmoe" => { mes_moe::run_cli(&args[2..]); return; }
             "hnet-arena" => { hnet_arena::run_hnet_arena_cli(&args[2..]); return; }
+            "omni-hnet" => { omni_hnet::run_omni_hnet_cli(&args[2..]); return; }
             "gga-bench" => { gga_bench::run_gga_bench_cli(&args[2..]); return; }
             "gga-lm" => { gga_bench::run_gga_lm_cli(&args[2..]); return; }
             "gga-mes" => { gga_bench::run_gga_mes_cli(&args[2..]); return; }
             "lda-bench" => { lda_bench::run_lda_bench_cli(&args[2..]); return; }
+            "idea1" | "parasitic-tpr" => { idea1_parasitic_tpr::run_cli(&args[2..]); return; }
+            "idea2" | "stiefel-tucker" => { idea2_stiefel_tucker::run_cli(&args[2..]); return; }
+            "idea3" | "hybrid-labor" => { idea3_hybrid_labor::run_cli(&args[2..]); return; }
+            "idea4" | "gatesight-mes" => { idea4_gatesight_mes::run_cli(&args[2..]); return; }
+            "idea5" | "hnet-ube-factor" => { idea5_hnet_ube_factor::run_cli(&args[2..]); return; }
+            "omega" | "galois-omega" | "all5" => { galois_omega::run_cli(&args[2..]); return; }
+            "hnet-sweet4" | "sweet4" => { hnet_sweet4::run_cli(&args[2..]); return; }
             _ => {}
         }
     }

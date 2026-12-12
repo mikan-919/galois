@@ -3200,7 +3200,7 @@ __global__ void kron_bank_merge_fwd_kernel(
 
 // Fast SMEM-cached parallel active-slot scan for cap in [1, 64] (256 threads = 16 parallel slot workers x 16 lanes).
 // Mathematically identical to kron_bank_merge_fwd_kernel (same tie-breaking via min slot_e, same FIFO eviction via min slot_e).
-__global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
+__global__ void __launch_bounds__(64, 6) kron_bank_merge_fwd_fast_kernel(
     const float* __restrict__ r1,
     const float* __restrict__ r2,
     const float* __restrict__ f,
@@ -3227,7 +3227,7 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
     int b = bh / H;
     int h = bh % H;
     int tid = threadIdx.x;
-    int w = tid >> 4;   // 0..15 sub-warp
+    int w = tid >> 4;   // 0..3 sub-warp (64 threads = 2 warps)
     int a = tid & 15;   // 0..15 dim lane
     int D = H * 16;
 
@@ -3236,12 +3236,14 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
 
     __shared__ float act_r1[64][16];
     __shared__ float act_r2[64][16];
+    __shared__ float act_f[64][16];
     __shared__ int   slot_e[64];
-    __shared__ float red_sim[16];
-    __shared__ int   red_slot[16];
-    __shared__ int   red_e[16];
-    __shared__ int   red_old_slot[16];
-    __shared__ int   red_old_e[16];
+    __shared__ int   slot_mass[64];
+    __shared__ float red_sim[4];
+    __shared__ int   red_slot[4];
+    __shared__ int   red_e[4];
+    __shared__ int   red_old_slot[4];
+    __shared__ int   red_old_e[4];
     __shared__ int   s_do_merge;
 
     int e_cnt = 0;
@@ -3303,7 +3305,7 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                 int my_old_slot = -1;
 
                 unsigned sub_mask = (w & 1) ? 0xffff0000u : 0x0000ffffu;
-                for (int i = w; i < act_len; i += 16) {
+                for (int i = w; i < act_len; i += 4) {
                     int se = slot_e[i];
                     if (se < my_old_e) {
                         my_old_e = se;
@@ -3341,7 +3343,7 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                 int oldest_slot = -1;
                 int oldest_e = 0x7fffffff;
                 if (act_len > 0) {
-                    int n_active_w = min(16, act_len);
+                    int n_active_w = min(4, act_len);
                     bool valid_lane = (a < n_active_w);
                     float b_sim = (valid_lane && need_sim) ? red_sim[a] : -2.0f;
                     int b_slot  = (valid_lane && need_sim) ? red_slot[a] : -1;
@@ -3349,26 +3351,26 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                     int o_e     = valid_lane ? red_old_e[a] : 0x7fffffff;
                     int o_slot  = valid_lane ? red_old_slot[a] : -1;
                     #pragma unroll
-                    for (int sh = 8; sh > 0; sh >>= 1) {
-                        float r_sim = __shfl_xor_sync(0x0000ffffu, b_sim, sh, 16);
-                        int r_slot  = __shfl_xor_sync(0x0000ffffu, b_slot, sh, 16);
-                        int r_e     = __shfl_xor_sync(0x0000ffffu, b_e, sh, 16);
+                    for (int sh = 2; sh > 0; sh >>= 1) {
+                        float r_sim = __shfl_xor_sync(0x0000ffffu, b_sim, sh, 4);
+                        int r_slot  = __shfl_xor_sync(0x0000ffffu, b_slot, sh, 4);
+                        int r_e     = __shfl_xor_sync(0x0000ffffu, b_e, sh, 4);
                         if (r_sim > b_sim || (r_sim == b_sim && r_e < b_e)) {
                             b_sim = r_sim;
                             b_slot = r_slot;
                             b_e = r_e;
                         }
-                        int ro_e    = __shfl_xor_sync(0x0000ffffu, o_e, sh, 16);
-                        int ro_slot = __shfl_xor_sync(0x0000ffffu, o_slot, sh, 16);
+                        int ro_e    = __shfl_xor_sync(0x0000ffffu, o_e, sh, 4);
+                        int ro_slot = __shfl_xor_sync(0x0000ffffu, o_slot, sh, 4);
                         if (ro_e < o_e) {
                             o_e = ro_e;
                             o_slot = ro_slot;
                         }
                     }
-                    best_sim = b_sim;
-                    best_slot = b_slot;
-                    oldest_slot = o_slot;
-                    oldest_e = o_e;
+                    best_sim = __shfl_sync(0x0000ffffu, b_sim, 0, 16);
+                    best_slot = __shfl_sync(0x0000ffffu, b_slot, 0, 16);
+                    oldest_slot = __shfl_sync(0x0000ffffu, o_slot, 0, 16);
+                    oldest_e = __shfl_sync(0x0000ffffu, o_e, 0, 16);
                 }
 
                 bool do_merge = false;
@@ -3393,13 +3395,12 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                 int next_act_len = act_len;
                 if (do_merge) {
                     int p = slot_e[best_slot];
-                    int m_new = mass[bh_t + p] + 1;
+                    int m_new = slot_mass[best_slot] + 1;
                     float eta = g_m / (float)m_new;
                     float one_m_eta = 1.0f - eta;
-                    size_t p_off = bh_v + (size_t)p * 16 + a;
                     float u1 = one_m_eta * act_r1[best_slot][a] + eta * r1_t;
                     float u2 = one_m_eta * act_r2[best_slot][a] + eta * r2_t;
-                    float uf = one_m_eta * mer_f[p_off]         + eta * (g_s * f_t);
+                    float uf = one_m_eta * act_f[best_slot][a]  + eta * (g_s * f_t);
 
                     float n1 = u1 * u1;
                     float n2 = u2 * u2;
@@ -3417,6 +3418,7 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                     mer_f[e_off]  = uf;
                     act_r1[best_slot][a] = nr1;
                     act_r2[best_slot][a] = nr2;
+                    act_f[best_slot][a]  = uf;
                     if (a == 0) {
                         mer_r1_inv[bh_t + e] = inv1;
                         mer_r2_inv[bh_t + e] = inv2;
@@ -3426,14 +3428,16 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                         parent[bh_t + e] = p;
                         mass[bh_t + e] = m_new;
                         slot_e[best_slot] = e;
+                        slot_mass[best_slot] = m_new;
                         s_do_merge = 1;
                     }
                     need_recompute_min = (best_slot == oldest_slot);
                     if (!need_recompute_min) min_act = oldest_e;
                 } else {
+                    float gf_t = g_s * f_t;
                     mer_r1[e_off] = r1_t;
                     mer_r2[e_off] = r2_t;
-                    mer_f[e_off]  = g_s * f_t;
+                    mer_f[e_off]  = gf_t;
                     if (a == 0) {
                         mer_r1_inv[bh_t + e] = 1.0f;
                         mer_r2_inv[bh_t + e] = 1.0f;
@@ -3447,16 +3451,20 @@ __global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
                         int old = slot_e[oldest_slot];
                         act_r1[oldest_slot][a] = r1_t;
                         act_r2[oldest_slot][a] = r2_t;
+                        act_f[oldest_slot][a]  = gf_t;
                         if (a == 0) {
                             superseded_at[bh_t + old] = t;
                             slot_e[oldest_slot] = e;
+                            slot_mass[oldest_slot] = 1;
                         }
                         need_recompute_min = true;
                     } else {
                         act_r1[act_len][a] = r1_t;
                         act_r2[act_len][a] = r2_t;
+                        act_f[act_len][a]  = gf_t;
                         if (a == 0) {
                             slot_e[act_len] = e;
+                            slot_mass[act_len] = 1;
                         }
                         min_act = (act_len == 0) ? e : oldest_e;
                         next_act_len = act_len + 1;
@@ -3805,12 +3813,14 @@ __global__ void kron_bank_merge_bwd_kernel(
     float* __restrict__ dtau_merge_raw,
     float tau, float merge_tau, int B, int T, int H
 ) {
-    int bh = blockIdx.x;
+    int sub_w = threadIdx.x >> 4;
+    int a = threadIdx.x & 15; // 0..15
+    int bh = blockIdx.x * 8 + sub_w;
     if (bh >= B * H) return;
     int b = bh / H;
     int h = bh % H;
-    int a = threadIdx.x; // 0..15
     int D = H * 16;
+    unsigned sub_mask = (sub_w & 1) ? 0xffff0000u : 0x0000ffffu;
 
     size_t bh_t = (size_t)bh * T;
     size_t bh_v = (size_t)bh * T * 16;
@@ -3848,7 +3858,7 @@ __global__ void kron_bank_merge_bwd_kernel(
                 float dg_s = gf * f[t_off];
                 #pragma unroll
                 for (int sh = 8; sh > 0; sh >>= 1) {
-                    dg_s += __shfl_xor_sync(0x0000ffffu, dg_s, sh, 16);
+                    dg_s += __shfl_xor_sync(sub_mask, dg_s, sh, 16);
                 }
                 if (a == 0) d_tau_s_acc += -4.0f * g_s * (1.0f - g_s) * dg_s;
             }
@@ -3859,8 +3869,8 @@ __global__ void kron_bank_merge_bwd_kernel(
             float dot2 = gr2 * y2;
             #pragma unroll
             for (int sh = 8; sh > 0; sh >>= 1) {
-                dot1 += __shfl_xor_sync(0x0000ffffu, dot1, sh, 16);
-                dot2 += __shfl_xor_sync(0x0000ffffu, dot2, sh, 16);
+                dot1 += __shfl_xor_sync(sub_mask, dot1, sh, 16);
+                dot2 += __shfl_xor_sync(sub_mask, dot2, sh, 16);
             }
             float inv1 = mer_r1_inv[bh_t + e];
             float inv2 = mer_r2_inv[bh_t + e];
@@ -3882,8 +3892,8 @@ __global__ void kron_bank_merge_bwd_kernel(
                 c2 = r2_t * p_r2;
                 #pragma unroll
                 for (int sh = 8; sh > 0; sh >>= 1) {
-                    c1 += __shfl_xor_sync(0x0000ffffu, c1, sh, 16);
-                    c2 += __shfl_xor_sync(0x0000ffffu, c2, sh, 16);
+                    c1 += __shfl_xor_sync(sub_mask, c1, sh, 16);
+                    c2 += __shfl_xor_sync(sub_mask, c2, sh, 16);
                 }
                 float sim = c1 * c2;
                 g_m = 1.0f / (1.0f + expf(-6.0f * (sim - tau_m)));
@@ -3901,7 +3911,7 @@ __global__ void kron_bank_merge_bwd_kernel(
                 float dg_s = eta * gf * f_t;
                 #pragma unroll
                 for (int sh = 8; sh > 0; sh >>= 1) {
-                    dg_s += __shfl_xor_sync(0x0000ffffu, dg_s, sh, 16);
+                    dg_s += __shfl_xor_sync(sub_mask, dg_s, sh, 16);
                 }
                 if (a == 0) d_tau_s_acc += -4.0f * g_s * (1.0f - g_s) * dg_s;
             }
@@ -3910,7 +3920,7 @@ __global__ void kron_bank_merge_bwd_kernel(
                 float d_eta = du1 * (r1_t - p_r1) + du2 * (r2_t - p_r2) + gf * (g_s * f_t - p_f);
                 #pragma unroll
                 for (int sh = 8; sh > 0; sh >>= 1) {
-                    d_eta += __shfl_xor_sync(0x0000ffffu, d_eta, sh, 16);
+                    d_eta += __shfl_xor_sync(sub_mask, d_eta, sh, 16);
                 }
                 float d_margin_m = (d_eta / m_new_f) * 6.0f * g_m * (1.0f - g_m);
                 if (a == 0) d_tau_m_acc += -d_margin_m;
@@ -4048,7 +4058,7 @@ void galois_cuda_kron_overflow_v2_fwd_f32(
     int* total_entries = meta_i32 + 6 * bhT;
 
     if (cap > 0 && cap <= 64) {
-        kron_bank_merge_fwd_fast_kernel<<<B * H, 256>>>(
+        kron_bank_merge_fwd_fast_kernel<<<B * H, 64>>>(
             r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
             mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
             entry_t, superseded_at, parent, mass, prefix_cnt, min_active_e,
@@ -4108,7 +4118,7 @@ void galois_cuda_kron_overflow_v2_bwd_f32(
         dmer_r1, dmer_r2, dmer_f, dq1, dq2, dalpha_raw,
         alpha_bias, attn_mode, B, T, H
     );
-    kron_bank_merge_bwd_kernel<<<B * H, 16>>>(
+    kron_bank_merge_bwd_kernel<<<(B * H + 7) / 8, 128>>>(
         r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
         mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
         entry_t, parent, mass, total_entries,

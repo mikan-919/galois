@@ -1,0 +1,17 @@
+{
+  "zenodo_doi": "10.5281/zenodo.25110505",
+  "dim": 256, "n_heads": 4, "n_layers": 6, "seq_len": 512, "batch": 8,
+  "seconds": 30.00, "fixed_steps": 400,
+  "models": [
+    {"name": "Baseline (RoPE + FA2)", "params_m": 4.854, "state_kb_bf16": 196608.00, "steps": 400, "bytes_per_s": 330015.1, "val_bpb": 2.6153, "delta_vs_base": 0.0000, "extrap_bpb": {"512": 2.6534, "2048": 2.8057, "8192": 3.4715, "32768": 4.4820}},
+    {"name": "DeltaFlow v1.1 (1-Tier+SF)", "params_m": 4.887, "state_kb_bf16": 219.00, "steps": 400, "bytes_per_s": 77602.6, "val_bpb": 2.2974, "delta_vs_base": -0.3178, "extrap_bpb": {"512": 2.3013, "2048": 2.4302, "8192": 2.2000, "32768": 2.3300}},
+    {"name": "DeltaStream v1.1 (3-Tier)", "params_m": 4.882, "state_kb_bf16": 247.00, "steps": 400, "bytes_per_s": 73797.1, "val_bpb": 2.3282, "delta_vs_base": -0.2871, "extrap_bpb": {"512": 2.3386, "2048": 2.4677, "8192": 2.2292, "32768": 2.3620}},
+    {"name": "DeltaStream v1.1 (3T+RTC Z2)", "params_m": 4.835, "state_kb_bf16": 343.00, "steps": 400, "bytes_per_s": 42934.8, "val_bpb": 2.3463, "delta_vs_base": -0.2690, "extrap_bpb": {"512": 2.3539, "2048": 2.4733, "8192": 2.2488, "32768": 2.3903}},
+    {"name": "Galois MES-KV (Full, c=64)", "params_m": 4.872, "state_kb_bf16": 780.00, "steps": 400, "bytes_per_s": 215808.4, "val_bpb": 2.4900, "delta_vs_base": -0.1253, "extrap_bpb": {"512": 2.5413, "2048": 2.5924, "8192": 2.3649, "32768": 2.5031}},
+    {"name": "Galois SWA256+MES-KV (5:1)", "params_m": 4.857, "state_kb_bf16": 1410.00, "steps": 400, "bytes_per_s": 335610.3, "val_bpb": 2.6476, "delta_vs_base": 0.0323, "extrap_bpb": {"512": 2.6591, "2048": 2.7333, "8192": 2.5045, "32768": 2.6460}},
+    {"name": "Galois MES-TPR (Full, c=64)", "params_m": 4.927, "state_kb_bf16": 1344.00, "steps": 400, "bytes_per_s": 74140.2, "val_bpb": 2.3819, "delta_vs_base": -0.2334, "extrap_bpb": {"512": 2.3989, "2048": 2.4940, "8192": 2.2693, "32768": 2.4074}},
+    {"name": "Galois SWA256+MES-TPR (5:1)", "params_m": 4.866, "state_kb_bf16": 1504.00, "steps": 400, "bytes_per_s": 206364.3, "val_bpb": 2.5195, "delta_vs_base": -0.0957, "extrap_bpb": {"512": 2.5342, "2048": 2.6352, "8192": 2.3893, "32768": 2.5244}},
+    {"name": "Galois SWA256+DTPR-H (Stat)", "params_m": 4.858, "state_kb_bf16": 1344.00, "steps": 400, "bytes_per_s": 242583.9, "val_bpb": 2.5348, "delta_vs_base": -0.0805, "extrap_bpb": {"512": 2.5465, "2048": 2.6516, "8192": 2.4016, "32768": 2.5346}},
+    {"name": "Galois SWA256+DTPR-H (Dyn)", "params_m": 4.862, "state_kb_bf16": 1344.00, "steps": 400, "bytes_per_s": 243305.8, "val_bpb": 2.5611, "delta_vs_base": -0.0542, "extrap_bpb": {"512": 2.6283, "2048": 2.6619, "8192": 2.4323, "32768": 2.5705}}
+  ]
+}

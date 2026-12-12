@@ -421,3 +421,492 @@ pub fn byte_surprisal_causal(aux_logits: &Buf, tokens: &[usize], batch: usize, s
     }
 }
 
+/// Hadamard-Monarch FFN forward (BF16 Tensor Core StridedBatched):
+/// x2_inout += FWHT( BlockDiag(W2) * ReLU^2( BlockDiag(W1) * FWHT(h2) ) )
+/// Returns `(z_bf16, u_bf16)` packed as f32 buffers (half length).
+pub fn monarch_ffn_fwd_bf16(
+    h2: &Buf, w1: &Buf, w2: &Buf, x2_inout: &mut Buf,
+    rows: usize, d: usize, g: usize, h_g: usize,
+) -> (Buf, Buf) {
+    let mut z_bf16 = Buf::uninit((rows * d + 1) / 2);
+    let mut u_bf16 = Buf::uninit((g * rows * h_g + 1) / 2);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_monarch_ffn_fwd_bf16(
+            h2.as_ptr(), w1.as_ptr(), w2.as_ptr(),
+            x2_inout.as_mut_ptr(), z_bf16.as_mut_ptr(), u_bf16.as_mut_ptr(),
+            rows as i32, d as i32, g as i32, h_g as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (h2, w1, w2, x2_inout, &mut z_bf16, &mut u_bf16); }
+    (z_bf16, u_bf16)
+}
+
+pub fn monarch_ffn_bwd_bf16(
+    dx2: &Buf, z_bf16: &Buf, u_bf16: &Buf,
+    w1: &Buf, w2: &Buf, gw1: &mut Buf, gw2: &mut Buf,
+    rows: usize, d: usize, g: usize, h_g: usize,
+) -> Buf {
+    let mut dh2 = Buf::uninit(rows * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_monarch_ffn_bwd_bf16(
+            dx2.as_ptr(), z_bf16.as_ptr(), u_bf16.as_ptr(),
+            w1.as_ptr(), w2.as_ptr(),
+            dh2.as_mut_ptr(), gw1.as_mut_ptr(), gw2.as_mut_ptr(),
+            rows as i32, d as i32, g as i32, h_g as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dx2, z_bf16, u_bf16, w1, w2, gw1, gw2, &mut dh2); }
+    dh2
+}
+
+pub fn monarch_linear_fwd_bf16(
+    x_in: &Buf, w: &Buf, x_inout: &mut Buf, rows: usize, d: usize, g: usize,
+) -> Buf {
+    let mut z_bf16 = Buf::uninit((rows * d + 1) / 2);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_monarch_linear_fwd_bf16(
+            x_in.as_ptr(), w.as_ptr(), x_inout.as_mut_ptr(), z_bf16.as_mut_ptr(),
+            rows as i32, d as i32, g as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x_in, w, x_inout, &mut z_bf16); }
+    z_bf16
+}
+
+pub fn monarch_linear_bwd_bf16(
+    dout: &Buf, z_bf16: &Buf, w: &Buf, gw: &mut Buf, rows: usize, d: usize, g: usize,
+) -> Buf {
+    let mut dx = Buf::uninit(rows * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_monarch_linear_bwd_bf16(
+            dout.as_ptr(), z_bf16.as_ptr(), w.as_ptr(),
+            dx.as_mut_ptr(), gw.as_mut_ptr(),
+            rows as i32, d as i32, g as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, z_bf16, w, gw, &mut dx); }
+    dx
+}
+
+pub struct HMonMoeTape {
+    pub z_pack_bf16: Buf,
+    pub u_pack_bf16: Buf,
+    pub y_pack_bf16: Buf,
+    pub tok_route: Buf, // i32 bit-stored in f32 Buf
+    pub tok_gate: Buf,
+    pub slot_tok: Buf,  // i32 bit-stored in f32 Buf
+    pub cap: usize,
+}
+
+pub fn hmon_moe_ffn_fwd_bf16(
+    h2: &Buf, w1: &Buf, w2: &Buf, w_r: &Buf, b_r: &mut Buf, x2_inout: &mut Buf,
+    rows: usize, d: usize, g: usize, e_sub: usize, h_e: usize, update_bias: bool,
+) -> HMonMoeTape {
+    let d_g = d / g;
+    let total_ge = g * e_sub;
+    let cap = ((((rows * 11 + 8 * e_sub - 1) / (8 * e_sub)) + 63) / 64 * 64).max(64);
+    let mut z_pack_bf16 = Buf::uninit((total_ge * cap * d_g + 1) / 2);
+    let mut u_pack_bf16 = Buf::uninit((total_ge * cap * h_e + 1) / 2);
+    let mut y_pack_bf16 = Buf::uninit((total_ge * cap * d_g + 1) / 2);
+    let mut tok_route = Buf::uninit(rows * g);
+    let mut tok_gate = Buf::uninit(rows * g);
+    let mut slot_tok = Buf::uninit(total_ge * cap);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_hmon_moe_ffn_fwd_bf16(
+            h2.as_ptr(), w1.as_ptr(), w2.as_ptr(), w_r.as_ptr(),
+            b_r.as_mut_ptr(), x2_inout.as_mut_ptr(),
+            z_pack_bf16.as_mut_ptr(), u_pack_bf16.as_mut_ptr(), y_pack_bf16.as_mut_ptr(),
+            tok_route.as_mut_ptr() as *mut i32, tok_gate.as_mut_ptr(), slot_tok.as_mut_ptr() as *mut i32,
+            rows as i32, d as i32, g as i32, e_sub as i32, h_e as i32, cap as i32,
+            if update_bias { 1 } else { 0 },
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (h2, w1, w2, w_r, b_r, x2_inout, update_bias); }
+    HMonMoeTape { z_pack_bf16, u_pack_bf16, y_pack_bf16, tok_route, tok_gate, slot_tok, cap }
+}
+
+pub fn hmon_moe_ffn_bwd_bf16(
+    dx2: &Buf, tape: &HMonMoeTape, w1: &Buf, w2: &Buf, w_r: &Buf,
+    gw1: &mut Buf, gw2: &mut Buf, gw_r: &mut Buf,
+    rows: usize, d: usize, g: usize, e_sub: usize, h_e: usize,
+) -> Buf {
+    let mut dh2 = Buf::uninit(rows * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_hmon_moe_ffn_bwd_bf16(
+            dx2.as_ptr(),
+            tape.z_pack_bf16.as_ptr(), tape.u_pack_bf16.as_ptr(), tape.y_pack_bf16.as_ptr(),
+            tape.tok_route.as_ptr() as *const i32, tape.tok_gate.as_ptr(), tape.slot_tok.as_ptr() as *const i32,
+            w1.as_ptr(), w2.as_ptr(), w_r.as_ptr(),
+            dh2.as_mut_ptr(), gw1.as_mut_ptr(), gw2.as_mut_ptr(), gw_r.as_mut_ptr(),
+            rows as i32, d as i32, g as i32, e_sub as i32, h_e as i32, tape.cap as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dx2, tape, w1, w2, w_r, gw1, gw2, gw_r, &mut dh2); }
+    dh2
+}
+
+pub fn phasor_pack_fwd(x: &Buf, omega: &Buf, span_start: &[i32], span_end: &[i32], total_slots: usize, dim: usize) -> Buf {
+    let mut out = Buf::uninit(total_slots * dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_phasor_pack_fwd_f32(
+            x.as_ptr(), omega.as_ptr(), span_start.as_ptr(), span_end.as_ptr(),
+            out.as_mut_ptr(), total_slots as i32, dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x, omega, span_start, span_end, &mut out); }
+    out
+}
+
+pub fn phasor_pack_bwd(
+    x: &Buf, omega: &Buf, span_start: &[i32], span_end: &[i32],
+    dout: &Buf, dx_inout: &mut Buf, domega_inout: &mut Buf, total_slots: usize, dim: usize,
+) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_phasor_pack_bwd_f32(
+            x.as_ptr(), omega.as_ptr(), span_start.as_ptr(), span_end.as_ptr(),
+            dout.as_ptr(), dx_inout.as_mut_ptr(), domega_inout.as_mut_ptr(),
+            total_slots as i32, dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x, omega, span_start, span_end, dout, dx_inout, domega_inout, total_slots, dim); }
+}
+
+pub fn phasor_unbind_fwd(c_in: &Buf, omega: &Buf, chunk_of_tok: &[i32], chunk_pos: &[i32], rows: usize, dim: usize) -> Buf {
+    let mut out = Buf::uninit(rows * dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_phasor_unbind_fwd_f32(
+            c_in.as_ptr(), omega.as_ptr(), chunk_of_tok.as_ptr(), chunk_pos.as_ptr(),
+            out.as_mut_ptr(), rows as i32, dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (c_in, omega, chunk_of_tok, chunk_pos, &mut out); }
+    out
+}
+
+pub fn phasor_unbind_bwd(
+    c_in: &Buf, omega: &Buf, dec_start: &[i32], dec_end: &[i32],
+    dout: &Buf, domega_inout: &mut Buf, total_slots: usize, dim: usize,
+) -> Buf {
+    let mut dc_in = Buf::uninit(total_slots * dim);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_phasor_unbind_bwd_f32(
+            c_in.as_ptr(), omega.as_ptr(), dec_start.as_ptr(), dec_end.as_ptr(),
+            dout.as_ptr(), dc_in.as_mut_ptr(), domega_inout.as_mut_ptr(),
+            total_slots as i32, dim as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (c_in, omega, dec_start, dec_end, dout, domega_inout, &mut dc_in); }
+    dc_in
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pixel_pack_fwd(
+    tokens: &[i32], byte_emb: &Buf, eraw: &Buf,
+    batch: usize, seq_len: usize, m_pad: usize, m_act: usize, k: usize, d_b: usize, d_e: usize,
+) -> Buf {
+    let mut out = Buf::uninit(batch * m_pad * k * (d_b + d_e));
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_pixel_pack_fwd_f32(
+            tokens.as_ptr(), byte_emb.as_ptr(), eraw.as_ptr(), out.as_mut_ptr(),
+            batch as i32, seq_len as i32, m_pad as i32, m_act as i32, k as i32, d_b as i32, d_e as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (tokens, byte_emb, eraw, m_act, &mut out); }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pixel_pack_bwd(
+    d_pack: &Buf, tokens: &[i32], g_byte_emb: &mut Buf, d_eraw_inout: &mut Buf,
+    batch: usize, seq_len: usize, m_pad: usize, m_act: usize, k: usize, d_b: usize, d_e: usize,
+) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_pixel_pack_bwd_f32(
+            d_pack.as_ptr(), tokens.as_ptr(), g_byte_emb.as_mut_ptr(), d_eraw_inout.as_mut_ptr(),
+            batch as i32, seq_len as i32, m_pad as i32, m_act as i32, k as i32, d_b as i32, d_e as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (d_pack, tokens, g_byte_emb, d_eraw_inout, batch, seq_len, m_pad, m_act, k, d_b, d_e); }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pixel_cond_fwd(
+    z_slot: &Buf, e_cond: &Buf, cond_emb: &Buf, targets: &[i32],
+    batch: usize, seq_len: usize, m_pad: usize, k: usize, d_h: usize,
+) -> Buf {
+    let mut out = Buf::uninit(batch * seq_len * d_h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_pixel_cond_fwd_f32(
+            z_slot.as_ptr(), e_cond.as_ptr(), cond_emb.as_ptr(), targets.as_ptr(),
+            out.as_mut_ptr(), batch as i32, seq_len as i32, m_pad as i32, k as i32, d_h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (z_slot, e_cond, cond_emb, targets, m_pad, k, &mut out); }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pixel_cond_bwd(
+    du: &Buf, z_slot: &Buf, e_cond: &Buf, cond_emb: &Buf, targets: &[i32],
+    g_cond_emb: &mut Buf,
+    batch: usize, seq_len: usize, m_pad: usize, k: usize, d_h: usize,
+) -> (Buf, Buf) {
+    let mut dz_slot = Buf::uninit(batch * m_pad * k * d_h);
+    let mut de_cond = Buf::uninit(batch * seq_len * d_h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_pixel_cond_bwd_f32(
+            du.as_ptr(), z_slot.as_ptr(), e_cond.as_ptr(), cond_emb.as_ptr(), targets.as_ptr(),
+            dz_slot.as_mut_ptr(), de_cond.as_mut_ptr(), g_cond_emb.as_mut_ptr(),
+            batch as i32, seq_len as i32, m_pad as i32, k as i32, d_h as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (du, z_slot, e_cond, cond_emb, targets, g_cond_emb, &mut dz_slot, &mut de_cond); }
+    (dz_slot, de_cond)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comm_pool_fwd(x: &Buf, w: &Buf, batch: usize, seq_len: usize, m: usize, k: usize, d: usize) -> Buf {
+    let mut out = Buf::uninit(batch * m * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_comm_pool_fwd_f32(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), batch as i32, seq_len as i32, m as i32, k as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x, w, seq_len, k, &mut out); }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comm_pool_bwd(dout: &Buf, x: &Buf, w: &Buf, gw: &mut Buf, batch: usize, seq_len: usize, m: usize, k: usize, d: usize) -> Buf {
+    let mut dx = Buf::uninit(batch * seq_len * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_comm_pool_bwd_f32(dout.as_ptr(), x.as_ptr(), w.as_ptr(), dx.as_mut_ptr(), gw.as_mut_ptr(), batch as i32, seq_len as i32, m as i32, k as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, x, w, gw, m, k, &mut dx); }
+    dx
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comm_bcast_fwd(a: &Buf, w: &Buf, batch: usize, seq_len: usize, m: usize, k: usize, d: usize) -> Buf {
+    let mut out = Buf::uninit(batch * seq_len * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_comm_bcast_fwd_f32(a.as_ptr(), w.as_ptr(), out.as_mut_ptr(), batch as i32, seq_len as i32, m as i32, k as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (a, w, m, k, &mut out); }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn comm_bcast_bwd(dout: &Buf, a: &Buf, w: &Buf, gw: &mut Buf, batch: usize, seq_len: usize, m: usize, k: usize, d: usize) -> Buf {
+    let mut da = Buf::uninit(batch * m * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_comm_bcast_bwd_f32(dout.as_ptr(), a.as_ptr(), w.as_ptr(), da.as_mut_ptr(), gw.as_mut_ptr(), batch as i32, seq_len as i32, m as i32, k as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, a, w, gw, seq_len, k, &mut da); }
+    da
+}
+
+pub fn add_row_vec_fwd(x: &Buf, vec: &Buf, rows: usize, d: usize) -> Buf {
+    let mut out = Buf::uninit(rows * d);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_add_row_vec_fwd_f32(x.as_ptr(), vec.as_ptr(), out.as_mut_ptr(), rows as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (x, vec, &mut out); }
+    out
+}
+
+pub fn add_row_vec_bwd(dout: &Buf, gvec: &mut Buf, rows: usize, d: usize) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_add_row_vec_bwd_f32(dout.as_ptr(), gvec.as_mut_ptr(), rows as i32, d as i32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, gvec, rows, d); }
+}
+
+/// Causal Request-Board forward (S=16 slots, HD=64, checkpoint stride=4).
+/// Returns `(out, ckpt_k, ckpt_v, ckpt_o)`.
+#[allow(clippy::too_many_arguments)]
+pub fn reqboard_fwd(
+    rk: &Buf, rv: &Buf, ak: &Buf, post_logit: &Buf, res_logit: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize,
+) -> (Buf, Buf, Buf, Buf) {
+    let n_ckpt = (seq_len + 3) / 4;
+    let bh = batch * n_heads;
+    let mut out = Buf::uninit(batch * seq_len * n_heads * 64);
+    let mut ckpt_k = Buf::uninit(bh * n_ckpt * 16 * 64);
+    let mut ckpt_v = Buf::uninit(bh * n_ckpt * 16 * 64);
+    let mut ckpt_o = Buf::uninit(bh * n_ckpt * 16);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_reqboard_fwd_f32(
+            rk.as_ptr(), rv.as_ptr(), ak.as_ptr(),
+            post_logit.as_ptr(), res_logit.as_ptr(),
+            out.as_mut_ptr(), ckpt_k.as_mut_ptr(), ckpt_v.as_mut_ptr(), ckpt_o.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, n_ckpt as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (rk, rv, ak, post_logit, res_logit, &mut out, &mut ckpt_k, &mut ckpt_v, &mut ckpt_o); }
+    (out, ckpt_k, ckpt_v, ckpt_o)
+}
+
+/// Causal Request-Board exact BPTT backward.
+/// Returns `(drk, drv, dak, dpost_logit, dres_logit)`.
+#[allow(clippy::too_many_arguments)]
+pub fn reqboard_bwd(
+    dout: &Buf, rk: &Buf, rv: &Buf, ak: &Buf, post_logit: &Buf, res_logit: &Buf,
+    ckpt_k: &Buf, ckpt_v: &Buf, ckpt_o: &Buf,
+    batch: usize, seq_len: usize, n_heads: usize,
+) -> (Buf, Buf, Buf, Buf, Buf) {
+    let n_ckpt = (seq_len + 3) / 4;
+    let rows_d = batch * seq_len * n_heads * 64;
+    let rows_h = batch * seq_len * n_heads;
+    let mut drk = Buf::uninit(rows_d);
+    let mut drv = Buf::uninit(rows_d);
+    let mut dak = Buf::uninit(rows_d);
+    let mut dpost_logit = Buf::uninit(rows_h);
+    let mut dres_logit = Buf::uninit(rows_h);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_reqboard_bwd_f32(
+            dout.as_ptr(), rk.as_ptr(), rv.as_ptr(), ak.as_ptr(),
+            post_logit.as_ptr(), res_logit.as_ptr(),
+            ckpt_k.as_ptr(), ckpt_v.as_ptr(), ckpt_o.as_ptr(),
+            drk.as_mut_ptr(), drv.as_mut_ptr(), dak.as_mut_ptr(),
+            dpost_logit.as_mut_ptr(), dres_logit.as_mut_ptr(),
+            batch as i32, seq_len as i32, n_heads as i32, n_ckpt as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, rk, rv, ak, post_logit, res_logit, ckpt_k, ckpt_v, ckpt_o, &mut drk, &mut drv, &mut dak, &mut dpost_logit, &mut dres_logit); }
+    (drk, drv, dak, dpost_logit, dres_logit)
+}
+
+/// Block-TopK Request-Response: causal Top-4 routing + pair gather.
+/// Returns `(idx_buf_as_f32, w_route, pair_in)`. (`idx_buf` stores raw `i32` bits in a `Buf`.)
+#[allow(clippy::too_many_arguments)]
+pub fn block_rr_route_gather_fwd(
+    h: &Buf, h_k: &Buf, r_src: &Buf, r_q: &Buf,
+    batch: usize, m: usize, ds: usize,
+) -> (Buf, Buf, Buf) {
+    let bm4 = batch * m * 4;
+    let mut idx_buf = Buf::uninit(bm4);
+    let mut w_route = Buf::uninit(bm4);
+    let mut pair_in = Buf::uninit(bm4 * 2 * ds);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_block_rr_route_gather_fwd_f32(
+            h.as_ptr(), h_k.as_ptr(), r_src.as_ptr(), r_q.as_ptr(),
+            idx_buf.as_mut_ptr() as *mut i32, w_route.as_mut_ptr(), pair_in.as_mut_ptr(),
+            batch as i32, m as i32, ds as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (h, h_k, r_src, r_q, &mut idx_buf, &mut w_route, &mut pair_in); }
+    (idx_buf, w_route, pair_in)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn block_rr_route_gather_bwd(
+    d_pair_in: &Buf, d_w_route: &Buf, idx_buf: &Buf, w_route: &Buf,
+    h_k: &Buf, r_q: &Buf, batch: usize, m: usize, ds: usize,
+) -> (Buf, Buf, Buf, Buf) {
+    let n = batch * m * ds;
+    let mut dh = Buf::zeros(n);
+    let mut dh_k = Buf::zeros(n);
+    let mut dr_src = Buf::zeros(n);
+    let mut dr_q = Buf::zeros(n);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_block_rr_route_gather_bwd_f32(
+            d_pair_in.as_ptr(), d_w_route.as_ptr(), idx_buf.as_ptr() as *const i32, w_route.as_ptr(),
+            h_k.as_ptr(), r_q.as_ptr(),
+            dh.as_mut_ptr(), dh_k.as_mut_ptr(), dr_src.as_mut_ptr(), dr_q.as_mut_ptr(),
+            batch as i32, m as i32, ds as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (d_pair_in, d_w_route, idx_buf, w_route, h_k, r_q, &mut dh, &mut dh_k, &mut dr_src, &mut dr_q); }
+    (dh, dh_k, dr_src, dr_q)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn block_rr_read_fwd(
+    tq: &Buf, ans: &Buf, w_route: &Buf, idx_buf: &Buf,
+    batch: usize, seq_len: usize, m: usize, p: usize, ds: usize,
+) -> (Buf, Buf) {
+    let mut out = Buf::uninit(batch * seq_len * ds);
+    let mut alpha = Buf::uninit(batch * seq_len * 4);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_block_rr_read_fwd_f32(
+            tq.as_ptr(), ans.as_ptr(), w_route.as_ptr(), idx_buf.as_ptr() as *const i32,
+            out.as_mut_ptr(), alpha.as_mut_ptr(),
+            batch as i32, seq_len as i32, m as i32, p as i32, ds as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (tq, ans, w_route, idx_buf, m, p, &mut out, &mut alpha); }
+    (out, alpha)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn block_rr_read_bwd(
+    dout: &Buf, tq: &Buf, ans: &Buf, w_route: &Buf, alpha: &Buf, idx_buf: &Buf,
+    batch: usize, seq_len: usize, m: usize, p: usize, ds: usize,
+) -> (Buf, Buf, Buf) {
+    let mut dtq = Buf::uninit(batch * seq_len * ds);
+    let mut dans = Buf::zeros(batch * m * 4 * ds);
+    let mut dw_route = Buf::zeros(batch * m * 4);
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_block_rr_read_bwd_f32(
+            dout.as_ptr(), tq.as_ptr(), ans.as_ptr(), w_route.as_ptr(),
+            alpha.as_ptr(), idx_buf.as_ptr() as *const i32,
+            dtq.as_mut_ptr(), dans.as_mut_ptr(), dw_route.as_mut_ptr(),
+            batch as i32, seq_len as i32, m as i32, p as i32, ds as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = (dout, tq, ans, w_route, alpha, idx_buf, p, &mut dtq, &mut dans, &mut dw_route); }
+    (dtq, dans, dw_route)
+}
+
+
