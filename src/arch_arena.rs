@@ -55,6 +55,9 @@ enum LayerKind {
     MesTpr { topk: u8, tau: f32, cap: usize, attn_mode: u8, merge_tau: f32 },
     WsDps,
     Mla { kv_rank: usize },
+    /// DeltaStream (2D Gated DeltaNet hd=64, WY-Chunked BF16 Tensor Core)
+    /// qaks_mode: 0 = No-QAKS (Pure 2D GDN), 1 = Static QAKS (16.4d), 2 = Dyn-SwiGLU QAKS
+    DeltaStream { qaks_mode: u8 },
 }
 
 const TPR_V1: LayerKind = LayerKind::TriDeltaTpr { r2_act: 0, out_gate: false, use_conv: false, topk: 0, freeze: false };
@@ -154,6 +157,13 @@ enum MixerTape {
         q_attn: Buf, k_attn: Buf,
         o_attn: Buf, lse: Buf,
     },
+    DeltaStream {
+        q_pre: Buf, k_pre: Buf, v_pre: Buf,
+        q_normed: Buf, k_normed: Buf,
+        k_eff: Option<Buf>, k_inv: Option<Buf>, gv: Option<Buf>,
+        alpha: Buf, beta: Buf, s_ckpt: Buf,
+        o_del_raw: Buf,
+    },
 }
 
 struct ArenaTape {
@@ -199,6 +209,15 @@ fn layer_mixer_params(kind: LayerKind, d: usize, h: usize) -> usize {
         }
         LayerKind::WsDps => d * d + d * (3 * h) + d * d,
         LayerKind::Mla { kv_rank } => 2 * d * d + 3 * d * kv_rank + kv_rank + 2 * hd,
+        LayerKind::DeltaStream { qaks_mode } => {
+            let h_ds = d / 64;
+            let qaks_p = match qaks_mode {
+                1 => h_ds,
+                2 => 2 * d * h_ds,
+                _ => 0,
+            };
+            3 * d * d + d + 2 * d * h_ds + 2 * h_ds + qaks_p + d * d
+        }
     }
 }
 
@@ -375,6 +394,38 @@ impl ArenaLM {
                         Some(Param::new(Buf::from_slice(&vec![1.0f32; kv_rank]))),
                         Some(Param::new(rng.normal_buf(kv_rank * dim, std_r))),
                         Some(Param::new(rng.normal_buf(kv_rank * dim, std_r))),
+                    )
+                }
+                LayerKind::DeltaStream { qaks_mode } => {
+                    assert!(dim % 64 == 0, "DeltaStream requires dim % 64 == 0");
+                    let h_ds = dim / 64;
+                    let b_a_init: Vec<f32> = (0..h_ds)
+                        .map(|hi| 1.0 + 3.0 * (hi as f32) / (h_ds.max(2) - 1) as f32)
+                        .collect();
+                    let k_aux = match qaks_mode {
+                        1 => Some(Param::new(Buf::from_slice(&vec![-1.5f32; h_ds]))),
+                        2 => {
+                            let mut w_gv = vec![0.0f32; dim * 2 * h_ds];
+                            let g_raw = rng.normal_buf(dim * h_ds, 0.05 * std_d).to_vec();
+                            let v_raw = rng.normal_buf(dim * h_ds, 0.25 * std_d).to_vec();
+                            for row in 0..dim {
+                                for hi in 0..h_ds {
+                                    w_gv[row * (2 * h_ds) + hi * 2] = g_raw[row * h_ds + hi];
+                                    w_gv[row * (2 * h_ds) + hi * 2 + 1] = v_raw[row * h_ds + hi];
+                                }
+                            }
+                            Some(Param::new(Buf::from_slice(&w_gv)))
+                        }
+                        _ => None,
+                    };
+                    (
+                        Param::new(rng.normal_buf(dim * 3 * dim, std_d)),
+                        Some(Param::new(Buf::from_slice(&vec![1.0f32; dim]))), // norm_del
+                        k_aux,                                                 // QAKS param (None / theta_raw / w_gv)
+                        Some(Param::new(rng.normal_buf(dim * h_ds, 0.1 * std_d))), // w_a
+                        Some(Param::new(Buf::from_slice(&b_a_init))),              // b_a
+                        Some(Param::new(rng.normal_buf(dim * h_ds, 0.1 * std_d))), // w_b
+                        Some(Param::new(Buf::from_slice(&vec![0.0f32; h_ds]))),    // b_b
                     )
                 }
             };
@@ -669,6 +720,38 @@ impl ArenaLM {
                     let (o_attn, lse) = backend::online_sdpa_fwd_lse_batched(&q_attn, &k_attn, &v_pre, batch, seq_len, h, hd, None);
                     let o_post = clone_buf(&o_attn);
                     (o_post, MixerTape::Mla { q_pre, c_raw, c_norm, k_pre, v_pre, q_attn, k_attn, o_attn, lse })
+                }
+                LayerKind::DeltaStream { qaks_mode } => {
+                    let h_ds = d / 64;
+                    let qkv = backend::linear(&h1, &blk.w_main.w, rows, d, 3 * d);
+                    let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, rows, d);
+                    let unit_gamma = Buf::from_slice(&vec![0.125f32; 64]);
+                    let q_normed = backend::rmsnorm(&q_pre, &unit_gamma, rows * h_ds, 64, 1e-6);
+                    let k_normed = backend::rmsnorm(&k_pre, &unit_gamma, rows * h_ds, 64, 1e-6);
+                    let (k_eff, k_inv, gv) = match qaks_mode {
+                        1 => {
+                            let theta_raw = &blk.k_norm.as_ref().unwrap().w;
+                            let (ko, inv) = backend::qaks_shift_hd64_fwd(&k_normed, &q_normed, theta_raw, batch, seq_len, h_ds);
+                            (Some(ko), Some(inv), None)
+                        }
+                        2 => {
+                            let w_gv = &blk.k_norm.as_ref().unwrap().w;
+                            let gv_buf = backend::linear(&h1, w_gv, rows, d, 2 * h_ds);
+                            let (ko, inv) = backend::qaks_swiglu_hd64_fwd(&k_normed, &q_normed, &gv_buf, batch, seq_len, h_ds);
+                            (Some(ko), Some(inv), Some(gv_buf))
+                        }
+                        _ => (None, None, None),
+                    };
+                    let a_lin = backend::linear(&h1, &blk.extra1.as_ref().unwrap().w, rows, d, h_ds);
+                    let alpha = backend::sigmoid_bias(&a_lin, &blk.extra2.as_ref().unwrap().w, rows, h_ds);
+                    let b_lin = backend::linear(&h1, &blk.extra3.as_ref().unwrap().w, rows, d, h_ds);
+                    let beta = backend::sigmoid_bias(&b_lin, &blk.extra4.as_ref().unwrap().w, rows, h_ds);
+                    let k_for_delta = k_eff.as_ref().unwrap_or(&k_normed);
+                    let (o_del_raw, s_ckpt) = backend::delta_fwp_fwd(&q_normed, k_for_delta, &v_pre, &alpha, &beta, batch, seq_len, h_ds);
+                    let o_post = backend::rmsnorm(&o_del_raw, &blk.q_norm.as_ref().unwrap().w, rows, d, 1e-6);
+                    (o_post, MixerTape::DeltaStream {
+                        q_pre, k_pre, v_pre, q_normed, k_normed, k_eff, k_inv, gv, alpha, beta, s_ckpt, o_del_raw,
+                    })
                 }
             };
 
@@ -1009,6 +1092,55 @@ impl ArenaLM {
                     let dh1_q = backend::linear_backward(&dq_pre, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, d);
                     backend::axpy(&dh1_q, &dh1_c, 1.0)
                 }
+                (LayerKind::DeltaStream { qaks_mode }, MixerTape::DeltaStream {
+                    q_pre, k_pre, v_pre, q_normed, k_normed, k_eff, k_inv, gv, alpha, beta, s_ckpt, o_del_raw,
+                }) => {
+                    let h_ds = d / 64;
+                    let nd = blk.q_norm.as_mut().unwrap();
+                    let do_del_raw = backend::rmsnorm_backward(o_del_raw, &nd.w, &do_post, &mut nd.g, rows, d, 1e-6);
+                    let k_for_delta = k_eff.as_ref().unwrap_or(k_normed);
+                    let (mut dq_normed, dk_eff, dv_pre, dalpha, dbeta) = backend::delta_fwp_bwd(
+                        q_normed, k_for_delta, v_pre, alpha, beta, &do_del_raw, s_ckpt, batch, seq_len, h_ds,
+                    );
+                    let mut dh1_extra = None;
+                    let dk_normed = match *qaks_mode {
+                        1 => {
+                            let th = blk.k_norm.as_mut().unwrap();
+                            backend::qaks_shift_hd64_bwd_accum(
+                                k_normed, q_normed, k_eff.as_ref().unwrap(), k_inv.as_ref().unwrap(),
+                                &th.w, &dk_eff, &mut dq_normed, &mut th.g, batch, seq_len, h_ds,
+                            )
+                        }
+                        2 => {
+                            let w_gv = blk.k_norm.as_mut().unwrap();
+                            let (dk, dgv) = backend::qaks_swiglu_hd64_bwd_accum(
+                                k_normed, q_normed, k_eff.as_ref().unwrap(), k_inv.as_ref().unwrap(),
+                                gv.as_ref().unwrap(), &dk_eff, &mut dq_normed, batch, seq_len, h_ds,
+                            );
+                            dh1_extra = Some(backend::linear_backward(&dgv, &tp.h1, &w_gv.w, &mut w_gv.g, rows, d, 2 * h_ds));
+                            dk
+                        }
+                        _ => dk_eff,
+                    };
+                    let da_log = backend::sigmoid_bias_bwd(alpha, &dalpha, &mut blk.extra2.as_mut().unwrap().g, rows, h_ds);
+                    let wa = blk.extra1.as_mut().unwrap();
+                    let dh1_a = backend::linear_backward(&da_log, &tp.h1, &wa.w, &mut wa.g, rows, d, h_ds);
+                    let db_log = backend::sigmoid_bias_bwd(beta, &dbeta, &mut blk.extra4.as_mut().unwrap().g, rows, h_ds);
+                    let wb = blk.extra3.as_mut().unwrap();
+                    let dh1_b = backend::linear_backward(&db_log, &tp.h1, &wb.w, &mut wb.g, rows, d, h_ds);
+                    let unit_gamma = Buf::from_slice(&vec![0.125f32; 64]);
+                    let mut dummy_g = Buf::zeros(64);
+                    let dq_pre = backend::rmsnorm_backward(q_pre, &unit_gamma, &dq_normed, &mut dummy_g, rows * h_ds, 64, 1e-6);
+                    let dk_pre = backend::rmsnorm_backward(k_pre, &unit_gamma, &dk_normed, &mut dummy_g, rows * h_ds, 64, 1e-6);
+                    let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv_pre, rows, d);
+                    let mut dh1 = backend::linear_backward(&dqkv, &tp.h1, &blk.w_main.w, &mut blk.w_main.g, rows, d, 3 * d);
+                    dh1 = backend::axpy(&dh1, &dh1_a, 1.0);
+                    dh1 = backend::axpy(&dh1, &dh1_b, 1.0);
+                    if let Some(ref dh1_gv) = dh1_extra {
+                        dh1 = backend::axpy(&dh1, dh1_gv, 1.0);
+                    }
+                    dh1
+                }
                 _ => unreachable!(),
             };
 
@@ -1050,12 +1182,15 @@ impl ArenaLM {
                 LayerKind::MesTpr { attn_mode, .. } if (attn_mode & 64) != 0 => (lr, wd, lr, wd),
                 LayerKind::MesTpr { attn_mode, .. } if (attn_mode & 16) != 0 => (lr * 10.0, 0.0, lr * 10.0, 0.0),
                 LayerKind::MesTpr { attn_mode, .. } if (attn_mode & 8) != 0 => (lr * 5.0, 0.0, lr * 5.0, 0.0),
+                LayerKind::DeltaStream { qaks_mode: 1 } => (lr, 0.0, lr * 5.0, 0.0),
+                LayerKind::DeltaStream { qaks_mode: 2 } => (lr, 0.0, lr, wd),
                 _ => (lr, 0.0, lr, 0.0),
             };
             if let Some(ref mut p) = b.q_norm { p.step(q_lr, q_wd, step, gscale); }
             if let Some(ref mut p) = b.k_norm { p.step(k_lr, k_wd, step, gscale); }
             if let Some(ref mut p) = b.extra1 { p.step(lr, wd, step, gscale); }
-            if let Some(ref mut p) = b.extra2 { p.step(lr, wd, step, gscale); }
+            let e2_wd = if matches!(b.kind, LayerKind::DeltaStream { .. }) { 0.0 } else { wd };
+            if let Some(ref mut p) = b.extra2 { p.step(lr, e2_wd, step, gscale); }
             let (e3_lr, e3_wd, e4_lr, e4_wd) = match b.kind {
                 LayerKind::MesTpr { tau, merge_tau, .. } => (
                     if tau <= -15.0 { lr * 10.0 } else { lr },
@@ -1063,6 +1198,7 @@ impl ArenaLM {
                     if merge_tau <= -15.0 { lr * 10.0 } else { lr },
                     0.0,
                 ),
+                LayerKind::DeltaStream { .. } => (lr, wd, lr, 0.0),
                 _ => (lr, wd, lr, wd),
             };
             if let Some(ref mut p) = b.extra3 { p.step(e3_lr, e3_wd, step, gscale); }
@@ -1800,6 +1936,18 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("Dyn-SwiGLU QAKS-R1Only",        make_full(dyn_r1, false)),
             ("Hybrid QAKS-R1 (b=0.0d)",       make_full(hyb_0, false)),
             ("Hybrid QAKS-R1 (b=16.4d)",      make_full(hyb_16, false)),
+        ]
+    } else if suite == "ds-lm" {
+        let ds_no  = LayerKind::DeltaStream { qaks_mode: 0 };
+        let ds_st  = LayerKind::DeltaStream { qaks_mode: 1 };
+        let ds_dyn = LayerKind::DeltaStream { qaks_mode: 2 };
+        let mes_r1 = LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 64 | 32 | 2, merge_tau: -20.0 };
+        vec![
+            ("Baseline (RoPE + FA2)",         make_full(LayerKind::Baseline, true)),
+            ("DeltaStream (No-QAKS, 2D)",     make_full(ds_no, false)),
+            ("DeltaStream (Static QAKS)",     make_full(ds_st, false)),
+            ("DeltaStream (Dyn-SwiGLU)",      make_full(ds_dyn, false)),
+            ("MES-TPR (Dyn-QAKS-R1Only)",     make_full(mes_r1, false)),
         ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
@@ -2719,23 +2867,25 @@ fn run_auto_mes_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: u
             label, train_secs, res[0].0, res[0].1, res[1].0, res[1].1, res[2].0, res[2].1, res[3].0, res[3].1);
         summary.push((label.to_string(), train_secs, res));
 
-        let knobs: Vec<(&str, f32, usize)> = vec![
-            ("O(1) Pure TPR (off)",      1e9,       0),
-            ("O(1) Bounded (c=64)",      *base_tau, 64),
-            ("O(1) Expanded (c=256)",    *base_tau, 256),
-            ("O(L) Adaptive (c=0)",      *base_tau, 0),
-            ("O(L) Full Exact (tau=0)",  0.0,       0),
-        ];
-        println!("  --- Elastic Sweep ({}) ---", label);
-        for (klabel, tau, cap) in knobs {
-            model.set_mes_tpr_knobs(tau, cap);
-            let k_res = eval_all(&model);
-            println!("     {:<28} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
-                klabel,
-                k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
-                k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
-            );
-            sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+        if matches!(kind, LayerKind::MesTpr { .. }) {
+            let knobs: Vec<(&str, f32, usize)> = vec![
+                ("O(1) Pure TPR (off)",      1e9,       0),
+                ("O(1) Bounded (c=64)",      *base_tau, 64),
+                ("O(1) Expanded (c=256)",    *base_tau, 256),
+                ("O(L) Adaptive (c=0)",      *base_tau, 0),
+                ("O(L) Full Exact (tau=0)",  0.0,       0),
+            ];
+            println!("  --- Elastic Sweep ({}) ---", label);
+            for (klabel, tau, cap) in knobs {
+                model.set_mes_tpr_knobs(tau, cap);
+                let k_res = eval_all(&model);
+                println!("     {:<28} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+                    klabel,
+                    k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
+                    k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
+                );
+                sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+            }
         }
         println!();
         drop(model);
@@ -2764,10 +2914,19 @@ fn run_learn_tau_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: 
     let head_dim = dim / n_heads;
     let make_full = |k: LayerKind| -> Vec<(LayerKind, bool, usize)> {
         let fd = iso_ffn_d(k, dim, n_heads, 4);
-        (0..n_layers).map(|_| (k, false, fd)).collect()
+        let use_rope = matches!(k, LayerKind::Baseline);
+        (0..n_layers).map(|_| (k, use_rope, fd)).collect()
     };
 
-    let configs: Vec<(&str, LayerKind, f32)> = if mode_id == 5 {
+    let configs: Vec<(&str, LayerKind, f32)> = if mode_id == 6 {
+        vec![
+            ("Baseline (RoPE + FA2)",         LayerKind::Baseline, 0.0),
+            ("DeltaStream (No-QAKS, 2D)",     LayerKind::DeltaStream { qaks_mode: 0 }, 0.0),
+            ("DeltaStream (Static QAKS)",     LayerKind::DeltaStream { qaks_mode: 1 }, 0.0),
+            ("DeltaStream (Dyn-SwiGLU)",      LayerKind::DeltaStream { qaks_mode: 2 }, 0.0),
+            ("MES-TPR (Dyn-QAKS-R1Only)",     LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 64 | 32 | 2, merge_tau: -20.00 }, -20.0),
+        ]
+    } else if mode_id == 5 {
         vec![
             ("No-QAKS ReLU^3",                LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 2,            merge_tau: -20.00 }, -20.0),
             ("Dyn-SwiGLU QAKS-R1Only",        LayerKind::MesTpr { topk: 4, tau: -20.0, cap: 64, attn_mode: 64 | 32 | 2,  merge_tau: -20.00 }, -20.0),
@@ -2879,23 +3038,25 @@ fn run_learn_tau_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: 
             label, train_secs, res[0].0, res[0].1, res[1].0, res[1].1, res[2].0, res[2].1, res[3].0, res[3].1);
         summary.push((label.to_string(), train_secs, res));
 
-        let knobs: Vec<(&str, f32, usize)> = vec![
-            ("O(1) Pure TPR (off)",      1e9,       0),
-            ("O(1) Bounded (c=64)",      *base_tau, 64),
-            ("O(1) Expanded (c=256)",    *base_tau, 256),
-            ("O(L) Adaptive (c=0)",      *base_tau, 0),
-            ("O(L) Full Exact (tau=0)",  0.0,       0),
-        ];
-        println!("  --- Elastic Sweep ({}) ---", label);
-        for (klabel, tau, cap) in knobs {
-            model.set_mes_tpr_knobs(tau, cap);
-            let k_res = eval_all(&model);
-            println!("     {:<28} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
-                klabel,
-                k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
-                k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
-            );
-            sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+        if matches!(kind, LayerKind::MesTpr { .. }) {
+            let knobs: Vec<(&str, f32, usize)> = vec![
+                ("O(1) Pure TPR (off)",      1e9,       0),
+                ("O(1) Bounded (c=64)",      *base_tau, 64),
+                ("O(1) Expanded (c=256)",    *base_tau, 256),
+                ("O(L) Adaptive (c=0)",      *base_tau, 0),
+                ("O(L) Full Exact (tau=0)",  0.0,       0),
+            ];
+            println!("  --- Elastic Sweep ({}) ---", label);
+            for (klabel, tau, cap) in knobs {
+                model.set_mes_tpr_knobs(tau, cap);
+                let k_res = eval_all(&model);
+                println!("     {:<28} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+                    klabel,
+                    k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
+                    k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
+                );
+                sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+            }
         }
         println!();
         drop(model);
@@ -3030,6 +3191,15 @@ pub fn run_arch_arena_cli(args: &[String]) {
         let steps = fixed_steps.unwrap_or(1200);
         let mqar_batch = batch_opt.unwrap_or(16);
         run_learn_tau_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch, 5);
+    }
+    if mode == "ds-lm" {
+        let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "ds-lm", curve_every, &lens);
+    }
+    if mode == "ds-mqar" {
+        let steps = fixed_steps.unwrap_or(1200);
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_learn_tau_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch, 6);
     }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };

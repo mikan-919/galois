@@ -520,6 +520,24 @@
             dk: *mut f32, dq_accum: *mut f32, dgv: *mut f32, dbase_accum: *mut f32,
             b: i32, t: i32, h: i32,
         );
+        pub fn galois_cuda_qaks_shift_hd64_fwd_f32(
+            k: *const f32, q: *const f32, theta_raw: *const f32,
+            k_out: *mut f32, inv_norm: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_qaks_shift_hd64_bwd_f32(
+            k: *const f32, q: *const f32, k_out: *const f32, inv_norm: *const f32,
+            theta_raw: *const f32, dk_out: *const f32,
+            dk: *mut f32, dq_accum: *mut f32, dtheta_raw: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_qaks_swiglu_hd64_fwd_f32(
+            k: *const f32, q: *const f32, gv: *const f32,
+            k_out: *mut f32, inv_norm: *mut f32, b: i32, t: i32, h: i32,
+        );
+        pub fn galois_cuda_qaks_swiglu_hd64_bwd_f32(
+            k: *const f32, q: *const f32, k_out: *const f32, inv_norm: *const f32,
+            gv: *const f32, dk_out: *const f32,
+            dk: *mut f32, dq_accum: *mut f32, dgv: *mut f32, b: i32, t: i32, h: i32,
+        );
         pub fn galois_cuda_monarch_ffn_fwd_bf16(
             h2: *const f32, w1: *const f32, w2: *const f32,
             x2_inout: *mut f32, z_bf16_out: *mut f32, u_bf16_out: *mut f32,
@@ -530,6 +548,15 @@
             w1: *const f32, w2: *const f32,
             dh2_out: *mut f32, gw1: *mut f32, gw2: *mut f32,
             rows: i32, d: i32, g: i32, h_g: i32,
+        );
+        pub fn galois_cuda_monarch_linear_fwd_bf16(
+            x_in: *const f32, w: *const f32, x_inout: *mut f32, z_bf16_out: *mut f32,
+            rows: i32, d: i32, g: i32,
+        );
+        pub fn galois_cuda_monarch_linear_bwd_bf16(
+            dout: *const f32, z_bf16: *const f32, w: *const f32,
+            dx_out: *mut f32, gw: *mut f32,
+            rows: i32, d: i32, g: i32,
         );
         pub fn galois_cuda_phasor_pack_fwd_f32(
             x: *const f32, omega: *const f32,
@@ -552,5 +579,20 @@
             dec_start_host: *const i32, dec_end_host: *const i32,
             dout: *const f32, dc_in_out: *mut f32, domega_inout: *mut f32,
             total_slots: i32, dim: i32,
+        );
+        pub fn galois_cuda_hmon_moe_ffn_fwd_bf16(
+            h2: *const f32, w1: *const f32, w2: *const f32, w_r: *const f32,
+            b_r_inout: *mut f32, x2_inout: *mut f32,
+            z_pack_bf16_out: *mut f32, u_pack_bf16_out: *mut f32, y_pack_bf16_out: *mut f32,
+            tok_route_out: *mut i32, tok_gate_out: *mut f32, slot_tok_out: *mut i32,
+            rows: i32, d: i32, g_cnt: i32, e_sub: i32, h_e: i32, cap: i32, update_bias: i32,
+        );
+        pub fn galois_cuda_hmon_moe_ffn_bwd_bf16(
+            dx2: *const f32,
+            z_pack_bf16: *const f32, u_pack_bf16: *const f32, y_pack_bf16: *const f32,
+            tok_route: *const i32, tok_gate: *const f32, slot_tok: *const i32,
+            w1: *const f32, w2: *const f32, w_r: *const f32,
+            dh2_out: *mut f32, gw1: *mut f32, gw2: *mut f32, gw_r: *mut f32,
+            rows: i32, d: i32, g_cnt: i32, e_sub: i32, h_e: i32, cap: i32,
         );
     }

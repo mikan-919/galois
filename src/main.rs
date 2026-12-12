@@ -1310,6 +1310,16 @@ fn run_tpr_cli(args: &[String]) {
             forwarded.extend_from_slice(&args[1..]);
             arch_arena::run_arch_arena_cli(&forwarded);
         }
+        "ds-lm" => {
+            let mut forwarded = vec!["ds-lm".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
+        "ds-mqar" => {
+            let mut forwarded = vec!["ds-mqar".to_string()];
+            forwarded.extend_from_slice(&args[1..]);
+            arch_arena::run_arch_arena_cli(&forwarded);
+        }
         "hard-mqar" => {
             let mut forwarded = vec!["hard-mqar".to_string()];
             forwarded.extend_from_slice(&args[1..]);

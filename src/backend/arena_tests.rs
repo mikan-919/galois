@@ -837,3 +837,101 @@ fn test_profile_mes_tpr() {
     });
     eprintln!("  --- TOTAL MIXER FWD={:.1} us | BWD={:.1} us | FWD+BWD={:.1} us/layer ---\n", tot_fwd, tot_bwd, tot_fwd + tot_bwd);
 }
+
+#[test]
+fn test_qaks_hd64_gradcheck() {
+    let (b, t, h, hd) = (2usize, 6usize, 3usize, 64usize);
+    let mut s = 0xD317A57Fu64;
+    let mut rnd = |n: usize| -> Vec<f32> {
+        (0..n).map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 33) as f32) / (u32::MAX as f32) - 0.5) * 1.4
+        }).collect()
+    };
+    let mut k_vec = rnd(b * t * h * hd);
+    let mut q_vec = rnd(b * t * h * hd);
+    for i in 0..(b * t * h) {
+        let kn: f32 = k_vec[i * hd..(i + 1) * hd].iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        let qn: f32 = q_vec[i * hd..(i + 1) * hd].iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        for d in 0..hd {
+            k_vec[i * hd + d] /= kn;
+            q_vec[i * hd + d] /= qn;
+        }
+    }
+    let dy_vec = rnd(b * t * h * hd);
+    let th_vec = vec![-1.2f32, 0.3, -0.4];
+    let gv_vec = rnd(b * t * h * 2);
+
+    // 1. Static QAKS hd=64
+    let k_buf = Buf::from_slice(&k_vec);
+    let q_buf = Buf::from_slice(&q_vec);
+    let dy_buf = Buf::from_slice(&dy_vec);
+    let th_buf = Buf::from_slice(&th_vec);
+    let (ko, inv) = qaks_shift_hd64_fwd(&k_buf, &q_buf, &th_buf, b, t, h);
+    let mut dq_acc = Buf::zeros(b * t * h * hd);
+    let mut dth = Buf::zeros(h);
+    let dk_buf = qaks_shift_hd64_bwd_accum(&k_buf, &q_buf, &ko, &inv, &th_buf, &dy_buf, &mut dq_acc, &mut dth, b, t, h);
+    let dk_ana = dk_buf.to_vec();
+    let dq_ana = dq_acc.to_vec();
+    let dth_ana = dth.to_vec();
+
+    let loss_st = |kv: &[f32], qv: &[f32], tv: &[f32]| -> f64 {
+        let (y, _) = qaks_shift_hd64_fwd(&Buf::from_slice(kv), &Buf::from_slice(qv), &Buf::from_slice(tv), b, t, h);
+        y.to_vec().iter().zip(dy_vec.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+    };
+    let eps = 2e-3f32;
+    let (mut dk_err, mut dq_err, mut dt_err) = (0.0f64, 0.0f64, 0.0f64);
+    for &idx in &[0usize, 64, 195, 512, 1025] {
+        let mut kp = k_vec.clone(); kp[idx] += eps;
+        let mut km = k_vec.clone(); km[idx] -= eps;
+        let num = (loss_st(&kp, &q_vec, &th_vec) - loss_st(&km, &q_vec, &th_vec)) / (2.0 * eps as f64);
+        dk_err = dk_err.max((num - dk_ana[idx] as f64).abs());
+
+        let mut qp = q_vec.clone(); qp[idx] += eps;
+        let mut qm = q_vec.clone(); qm[idx] -= eps;
+        let num_q = (loss_st(&k_vec, &qp, &th_vec) - loss_st(&k_vec, &qm, &th_vec)) / (2.0 * eps as f64);
+        dq_err = dq_err.max((num_q - dq_ana[idx] as f64).abs());
+    }
+    for hi in 0..h {
+        let mut tp = th_vec.clone(); tp[hi] += eps;
+        let mut tm = th_vec.clone(); tm[hi] -= eps;
+        let num_t = (loss_st(&k_vec, &q_vec, &tp) - loss_st(&k_vec, &q_vec, &tm)) / (2.0 * eps as f64);
+        dt_err = dt_err.max((num_t - dth_ana[hi] as f64).abs());
+    }
+    eprintln!("QAKS-hd64 Static gradcheck: dk={:.3e}, dq={:.3e}, dth={:.3e}", dk_err, dq_err, dt_err);
+    assert!(dk_err < 5e-3 && dq_err < 5e-3 && dt_err < 5e-3, "Static QAKS hd64 gradcheck failed");
+
+    // 2. Dyn-SwiGLU QAKS hd=64
+    let gv_buf = Buf::from_slice(&gv_vec);
+    let (ko2, inv2) = qaks_swiglu_hd64_fwd(&k_buf, &q_buf, &gv_buf, b, t, h);
+    let mut dq2_acc = Buf::zeros(b * t * h * hd);
+    let (dk2_buf, dgv_buf) = qaks_swiglu_hd64_bwd_accum(&k_buf, &q_buf, &ko2, &inv2, &gv_buf, &dy_buf, &mut dq2_acc, b, t, h);
+    let dk2_ana = dk2_buf.to_vec();
+    let dq2_ana = dq2_acc.to_vec();
+    let dgv_ana = dgv_buf.to_vec();
+
+    let loss_dyn = |kv: &[f32], qv: &[f32], gvv: &[f32]| -> f64 {
+        let (y, _) = qaks_swiglu_hd64_fwd(&Buf::from_slice(kv), &Buf::from_slice(qv), &Buf::from_slice(gvv), b, t, h);
+        y.to_vec().iter().zip(dy_vec.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+    };
+    let (mut dk2_err, mut dq2_err, mut dgv_err) = (0.0f64, 0.0f64, 0.0f64);
+    for &idx in &[0usize, 64, 200, 600, 1100] {
+        let mut kp = k_vec.clone(); kp[idx] += eps;
+        let mut km = k_vec.clone(); km[idx] -= eps;
+        let num = (loss_dyn(&kp, &q_vec, &gv_vec) - loss_dyn(&km, &q_vec, &gv_vec)) / (2.0 * eps as f64);
+        dk2_err = dk2_err.max((num - dk2_ana[idx] as f64).abs());
+
+        let mut qp = q_vec.clone(); qp[idx] += eps;
+        let mut qm = q_vec.clone(); qm[idx] -= eps;
+        let num_q = (loss_dyn(&k_vec, &qp, &gv_vec) - loss_dyn(&k_vec, &qm, &gv_vec)) / (2.0 * eps as f64);
+        dq2_err = dq2_err.max((num_q - dq2_ana[idx] as f64).abs());
+    }
+    for idx in 0..gv_vec.len().min(16) {
+        let mut gp = gv_vec.clone(); gp[idx] += eps;
+        let mut gm = gv_vec.clone(); gm[idx] -= eps;
+        let num_g = (loss_dyn(&k_vec, &q_vec, &gp) - loss_dyn(&k_vec, &q_vec, &gm)) / (2.0 * eps as f64);
+        dgv_err = dgv_err.max((num_g - dgv_ana[idx] as f64).abs());
+    }
+    eprintln!("QAKS-hd64 Dyn-SwiGLU gradcheck: dk={:.3e}, dq={:.3e}, dgv={:.3e}", dk2_err, dq2_err, dgv_err);
+    assert!(dk2_err < 5e-3 && dq2_err < 5e-3 && dgv_err < 5e-3, "Dyn-SwiGLU QAKS hd64 gradcheck failed");
+}
