@@ -1031,7 +1031,7 @@ __global__ void asqe_update_bwd_kernel(
 // =============================================================================
 
 #define TPR_CHUNK 16
-#define TPR_CKPT_EVERY 2
+#define TPR_CKPT_EVERY 1
 
 __device__ __forceinline__ void store_bf16_16(__nv_bfloat16* dst, const float* src) {
     uint4* dst4 = reinterpret_cast<uint4*>(dst);
@@ -1440,7 +1440,9 @@ __global__ void tpr_bwd_grads_kernel(
     __shared__ float D_s[16][16], L_s[16][16];
     __shared__ float dr1_s[16][16], dr2_s[16][16], dq1_s[16][16], dq2_s[16][16];
     __shared__ float warp_ds_dot[8];
+#if TPR_CKPT_EVERY > 1
     __shared__ __nv_bfloat16 sub_state_bf16[4096]; // 8 KB: holds S_[c0+1] during k=1, then dS_[c0+1] during k=0
+#endif
 
     __shared__ union {
         struct {
@@ -1453,6 +1455,7 @@ __global__ void tpr_bwd_grads_kernel(
         } tiles;
     } sm;
 
+#if TPR_CKPT_EVERY > 1
     // If n_sub == 2, advance S_[c0] -> S_[c0+1] once and store into sub_state_bf16
     if (n_sub == 2) {
         int t0 = c0 * TPR_CHUNK;
@@ -1528,6 +1531,7 @@ __global__ void tpr_bwd_grads_kernel(
         store_bf16_16(sub_state_bf16 + (a * 16 + m) * 16, s);
         __syncthreads();
     }
+#endif
 
     // Process sub-chunks k = n_sub - 1 down to 0
     for (int k = n_sub - 1; k >= 0; --k) {
@@ -1536,8 +1540,13 @@ __global__ void tpr_bwd_grads_kernel(
         int clen = min(TPR_CHUNK, T - t0);
         size_t chunk_id = (size_t)bh * n_c + c;
         const float* mb = bwd_meta + chunk_id * 1024;
+#if TPR_CKPT_EVERY > 1
         const __nv_bfloat16* s_src  = (k == 1) ? sub_state_bf16 : s_ckpt_base;
         const __nv_bfloat16* ds_src = (k == n_sub - 1) ? ds_ckpt_base : sub_state_bf16;
+#else
+        const __nv_bfloat16* s_src  = s_ckpt_base;
+        const __nv_bfloat16* ds_src = ds_ckpt_base;
+#endif
 
         // 1. Load chunk inputs + bwd_meta
         if (m < clen) {
@@ -1846,6 +1855,7 @@ __global__ void tpr_bwd_grads_kernel(
             dq2[off] = gq2;
         }
 
+#if TPR_CKPT_EVERY > 1
         // If k == 1 (going to k == 0 next), step dS back through chunk c0+1 into sub_state_bf16
         if (k == 1) {
             float ds[16];
@@ -1864,6 +1874,7 @@ __global__ void tpr_bwd_grads_kernel(
             store_bf16_16(sub_state_bf16 + (a * 16 + m) * 16, ds);
             __syncthreads();
         }
+#endif
     }
 }
 
@@ -3187,6 +3198,303 @@ __global__ void kron_bank_merge_fwd_kernel(
     }
 }
 
+// Fast SMEM-cached parallel active-slot scan for cap in [1, 64] (256 threads = 16 parallel slot workers x 16 lanes).
+// Mathematically identical to kron_bank_merge_fwd_kernel (same tie-breaking via min slot_e, same FIFO eviction via min slot_e).
+__global__ void __launch_bounds__(256, 2) kron_bank_merge_fwd_fast_kernel(
+    const float* __restrict__ r1,
+    const float* __restrict__ r2,
+    const float* __restrict__ f,
+    const float* __restrict__ surp,
+    const float* __restrict__ tau_surp_raw,
+    const float* __restrict__ tau_merge_raw,
+    float* __restrict__ mer_r1,
+    float* __restrict__ mer_r2,
+    float* __restrict__ mer_f,
+    float* __restrict__ mer_r1_inv,
+    float* __restrict__ mer_r2_inv,
+    int* __restrict__ entry_t,
+    int* __restrict__ superseded_at,
+    int* __restrict__ parent,
+    int* __restrict__ mass,
+    int* __restrict__ prefix_cnt,
+    int* __restrict__ min_active_e,
+    int* __restrict__ bank_len,
+    int* __restrict__ total_entries,
+    float tau, float merge_tau, int cap, int B, int T, int H
+) {
+    int bh = blockIdx.x;
+    if (bh >= B * H) return;
+    int b = bh / H;
+    int h = bh % H;
+    int tid = threadIdx.x;
+    int w = tid >> 4;   // 0..15 sub-warp
+    int a = tid & 15;   // 0..15 dim lane
+    int D = H * 16;
+
+    size_t bh_t = (size_t)bh * T;
+    size_t bh_v = (size_t)bh * T * 16;
+
+    __shared__ float act_r1[64][16];
+    __shared__ float act_r2[64][16];
+    __shared__ int   slot_e[64];
+    __shared__ float red_sim[16];
+    __shared__ int   red_slot[16];
+    __shared__ int   red_e[16];
+    __shared__ int   red_old_slot[16];
+    __shared__ int   red_old_e[16];
+    __shared__ int   s_do_merge;
+
+    int e_cnt = 0;
+    int active_cnt = 0;
+    int act_len = 0;
+    int min_act = 0;
+
+    float ema_mu = 0.0f;
+    float ema_var = 0.01f;
+
+    bool use_learn_ts = (tau_surp_raw != nullptr && tau < -5.0f);
+    bool use_learn_tm = (tau_merge_raw != nullptr && merge_tau < -5.0f);
+    float tau_s = 0.0f;
+    if (use_learn_ts) {
+        float raw_ts = tau_surp_raw[h];
+        tau_s = (raw_ts > 20.0f) ? raw_ts : log1pf(expf(raw_ts));
+    }
+    float tau_m = 0.0f;
+    if (use_learn_tm) {
+        tau_m = 1.0f / (1.0f + expf(-tau_merge_raw[h]));
+    }
+    bool need_sim = (use_learn_tm || merge_tau <= 1.0f);
+
+    for (int t = 0; t < T; ++t) {
+        float s = surp[(size_t)(b * T + t) * H + h];
+        bool admit = false;
+        float g_s = 1.0f;
+        if (use_learn_ts) {
+            admit = (s > tau_s);
+            if (admit) {
+                g_s = 1.0f / (1.0f + expf(-4.0f * (s - tau_s)));
+            }
+        } else if (tau >= 0.0f) {
+            admit = (s > tau);
+        } else {
+            if (t == 0) {
+                ema_mu = s;
+                ema_var = 0.01f;
+                admit = true;
+            } else {
+                float sigma = sqrtf(ema_var + 1e-6f);
+                admit = (s > ema_mu + (-tau) * sigma);
+                float diff = s - ema_mu;
+                ema_mu += 0.05f * diff;
+                ema_var = 0.95f * (ema_var + 0.05f * diff * diff);
+            }
+        }
+
+        if (admit) {
+            size_t t_off = ((size_t)(b * T + t) * D) + h * 16 + a;
+            float r1_t = r1[t_off];
+            float r2_t = r2[t_off];
+
+            if (act_len > 0) {
+                float my_best_sim = -2.0f;
+                int my_best_slot = -1;
+                int my_best_e = 0x7fffffff;
+                int my_old_e = 0x7fffffff;
+                int my_old_slot = -1;
+
+                unsigned sub_mask = (w & 1) ? 0xffff0000u : 0x0000ffffu;
+                for (int i = w; i < act_len; i += 16) {
+                    int se = slot_e[i];
+                    if (se < my_old_e) {
+                        my_old_e = se;
+                        my_old_slot = i;
+                    }
+                    if (need_sim) {
+                        float c1 = r1_t * act_r1[i][a];
+                        float c2 = r2_t * act_r2[i][a];
+                        #pragma unroll
+                        for (int sh = 8; sh > 0; sh >>= 1) {
+                            c1 += __shfl_xor_sync(sub_mask, c1, sh, 16);
+                            c2 += __shfl_xor_sync(sub_mask, c2, sh, 16);
+                        }
+                        float sim = c1 * c2;
+                        if (sim > my_best_sim || (sim == my_best_sim && se < my_best_e)) {
+                            my_best_sim = sim;
+                            my_best_slot = i;
+                            my_best_e = se;
+                        }
+                    }
+                }
+                if (a == 0) {
+                    red_sim[w] = my_best_sim;
+                    red_slot[w] = my_best_slot;
+                    red_e[w] = my_best_e;
+                    red_old_slot[w] = my_old_slot;
+                    red_old_e[w] = my_old_e;
+                }
+                __syncthreads();
+            }
+
+            if (w == 0) {
+                float best_sim = -2.0f;
+                int best_slot = -1;
+                int oldest_slot = -1;
+                int oldest_e = 0x7fffffff;
+                if (act_len > 0) {
+                    int n_active_w = min(16, act_len);
+                    bool valid_lane = (a < n_active_w);
+                    float b_sim = (valid_lane && need_sim) ? red_sim[a] : -2.0f;
+                    int b_slot  = (valid_lane && need_sim) ? red_slot[a] : -1;
+                    int b_e     = (valid_lane && need_sim) ? red_e[a] : 0x7fffffff;
+                    int o_e     = valid_lane ? red_old_e[a] : 0x7fffffff;
+                    int o_slot  = valid_lane ? red_old_slot[a] : -1;
+                    #pragma unroll
+                    for (int sh = 8; sh > 0; sh >>= 1) {
+                        float r_sim = __shfl_xor_sync(0x0000ffffu, b_sim, sh, 16);
+                        int r_slot  = __shfl_xor_sync(0x0000ffffu, b_slot, sh, 16);
+                        int r_e     = __shfl_xor_sync(0x0000ffffu, b_e, sh, 16);
+                        if (r_sim > b_sim || (r_sim == b_sim && r_e < b_e)) {
+                            b_sim = r_sim;
+                            b_slot = r_slot;
+                            b_e = r_e;
+                        }
+                        int ro_e    = __shfl_xor_sync(0x0000ffffu, o_e, sh, 16);
+                        int ro_slot = __shfl_xor_sync(0x0000ffffu, o_slot, sh, 16);
+                        if (ro_e < o_e) {
+                            o_e = ro_e;
+                            o_slot = ro_slot;
+                        }
+                    }
+                    best_sim = b_sim;
+                    best_slot = b_slot;
+                    oldest_slot = o_slot;
+                    oldest_e = o_e;
+                }
+
+                bool do_merge = false;
+                float g_m = 1.0f;
+                if (use_learn_tm) {
+                    do_merge = (best_slot >= 0 && best_sim > tau_m);
+                    if (do_merge) {
+                        g_m = 1.0f / (1.0f + expf(-6.0f * (best_sim - tau_m)));
+                    }
+                } else if (merge_tau < 0.0f) {
+                    bool near_exact = (best_slot >= 0 && best_sim > 0.985f);
+                    bool cap_full_merge = (active_cnt >= cap && best_slot >= 0 && best_sim > 0.0f);
+                    do_merge = near_exact || cap_full_merge;
+                } else if (merge_tau <= 1.0f) {
+                    do_merge = (best_slot >= 0 && best_sim > merge_tau);
+                }
+
+                float f_t = f[t_off];
+                int e = e_cnt;
+                size_t e_off = bh_v + (size_t)e * 16 + a;
+                bool need_recompute_min = false;
+                int next_act_len = act_len;
+                if (do_merge) {
+                    int p = slot_e[best_slot];
+                    int m_new = mass[bh_t + p] + 1;
+                    float eta = g_m / (float)m_new;
+                    float one_m_eta = 1.0f - eta;
+                    size_t p_off = bh_v + (size_t)p * 16 + a;
+                    float u1 = one_m_eta * act_r1[best_slot][a] + eta * r1_t;
+                    float u2 = one_m_eta * act_r2[best_slot][a] + eta * r2_t;
+                    float uf = one_m_eta * mer_f[p_off]         + eta * (g_s * f_t);
+
+                    float n1 = u1 * u1;
+                    float n2 = u2 * u2;
+                    #pragma unroll
+                    for (int sh = 8; sh > 0; sh >>= 1) {
+                        n1 += __shfl_xor_sync(0x0000ffffu, n1, sh, 16);
+                        n2 += __shfl_xor_sync(0x0000ffffu, n2, sh, 16);
+                    }
+                    float inv1 = rsqrtf(n1 + 1e-12f);
+                    float inv2 = rsqrtf(n2 + 1e-12f);
+                    float nr1 = u1 * inv1;
+                    float nr2 = u2 * inv2;
+                    mer_r1[e_off] = nr1;
+                    mer_r2[e_off] = nr2;
+                    mer_f[e_off]  = uf;
+                    act_r1[best_slot][a] = nr1;
+                    act_r2[best_slot][a] = nr2;
+                    if (a == 0) {
+                        mer_r1_inv[bh_t + e] = inv1;
+                        mer_r2_inv[bh_t + e] = inv2;
+                        entry_t[bh_t + e] = t;
+                        superseded_at[bh_t + e] = T;
+                        superseded_at[bh_t + p] = t;
+                        parent[bh_t + e] = p;
+                        mass[bh_t + e] = m_new;
+                        slot_e[best_slot] = e;
+                        s_do_merge = 1;
+                    }
+                    need_recompute_min = (best_slot == oldest_slot);
+                    if (!need_recompute_min) min_act = oldest_e;
+                } else {
+                    mer_r1[e_off] = r1_t;
+                    mer_r2[e_off] = r2_t;
+                    mer_f[e_off]  = g_s * f_t;
+                    if (a == 0) {
+                        mer_r1_inv[bh_t + e] = 1.0f;
+                        mer_r2_inv[bh_t + e] = 1.0f;
+                        entry_t[bh_t + e] = t;
+                        superseded_at[bh_t + e] = T;
+                        parent[bh_t + e] = -1;
+                        mass[bh_t + e] = 1;
+                        s_do_merge = 0;
+                    }
+                    if (active_cnt + 1 > cap) {
+                        int old = slot_e[oldest_slot];
+                        act_r1[oldest_slot][a] = r1_t;
+                        act_r2[oldest_slot][a] = r2_t;
+                        if (a == 0) {
+                            superseded_at[bh_t + old] = t;
+                            slot_e[oldest_slot] = e;
+                        }
+                        need_recompute_min = true;
+                    } else {
+                        act_r1[act_len][a] = r1_t;
+                        act_r2[act_len][a] = r2_t;
+                        if (a == 0) {
+                            slot_e[act_len] = e;
+                        }
+                        min_act = (act_len == 0) ? e : oldest_e;
+                        next_act_len = act_len + 1;
+                    }
+                }
+                if (need_recompute_min) {
+                    __syncwarp(0x0000ffffu);
+                    int my_m = 0x7fffffff;
+                    for (int i = a; i < next_act_len; i += 16) {
+                        int se = slot_e[i];
+                        if (se < my_m) my_m = se;
+                    }
+                    #pragma unroll
+                    for (int sh = 8; sh > 0; sh >>= 1) {
+                        int rm = __shfl_xor_sync(0x0000ffffu, my_m, sh, 16);
+                        if (rm < my_m) my_m = rm;
+                    }
+                    min_act = my_m;
+                }
+            }
+            __syncthreads();
+            if (!s_do_merge && active_cnt + 1 <= cap) {
+                active_cnt++;
+                act_len++;
+            }
+            e_cnt++;
+        }
+        if (tid == 0) {
+            prefix_cnt[bh_t + t] = e_cnt;
+            min_active_e[bh_t + t] = min_act;
+        }
+    }
+    if (tid == 0) {
+        bank_len[bh] = active_cnt;
+        total_entries[bh] = e_cnt;
+    }
+}
+
 __global__ void kron_overflow_attn_fwd_kernel_v2(
     const float* __restrict__ mer_r1,
     const float* __restrict__ mer_r2,
@@ -3240,16 +3548,22 @@ __global__ void kron_overflow_attn_fwd_kernel_v2(
 
     for (int k0 = blk_e_start; k0 < blk_e_end; k0 += 16) {
         int klen = min(16, blk_e_end - k0);
+        int sv = 0;
         if (m < klen) {
+            sv = superseded_at[bh_t + (k0 + m)];
+            if (a == 0) sup_s[m] = sv;
+        }
+        if (!__syncthreads_or(m < klen && sv > t0)) continue;
+        if (m < klen && sv > t0) {
             size_t e_off = bh_v + (size_t)(k0 + m) * 16 + a;
             r1_s[m][a] = mer_r1[e_off];
             r2_s[m][a] = mer_r2[e_off];
             f_s[m][a]  = mer_f[e_off];
-            if (a == 0) sup_s[m] = superseded_at[bh_t + (k0 + m)];
         }
         __syncthreads();
 
         for (int k = 0; k < klen; ++k) {
+            if (sup_s[k] <= t0) continue;
             int e_idx = k0 + k;
             float c1 = q1_reg * r1_s[k][a];
             float c2 = q2_reg * r2_s[k][a];
@@ -3365,25 +3679,33 @@ __global__ void kron_overflow_attn_bwd_kernel_v2(
 
     float dq1_acc = 0.0f, dq2_acc = 0.0f;
 
+    __shared__ float q1_s[16][16], q2_s[16][16], do_s[16][16];
     __shared__ float r1_s[16][16], r2_s[16][16], f_s[16][16];
-    __shared__ float dr1_s[16][16], dr2_s[16][16], df_s[16][16];
+    __shared__ float dc1_s[16][16], dc2_s[16][16], p_s[16][16];
     __shared__ int sup_s[16];
+
+    q1_s[m][a] = q1_reg;
+    q2_s[m][a] = q2_reg;
+    do_s[m][a] = do_reg;
 
     for (int k0 = blk_e_start; k0 < blk_e_end; k0 += 16) {
         int klen = min(16, blk_e_end - k0);
+        int sv = 0;
         if (m < klen) {
+            sv = superseded_at[bh_t + (k0 + m)];
+            if (a == 0) sup_s[m] = sv;
+        }
+        if (!__syncthreads_or(m < klen && sv > t0)) continue;
+        if (m < klen && sv > t0) {
             size_t e_off = bh_v + (size_t)(k0 + m) * 16 + a;
             r1_s[m][a] = mer_r1[e_off];
             r2_s[m][a] = mer_r2[e_off];
             f_s[m][a]  = mer_f[e_off];
-            if (a == 0) sup_s[m] = superseded_at[bh_t + (k0 + m)];
         }
-        dr1_s[m][a] = 0.0f;
-        dr2_s[m][a] = 0.0f;
-        df_s[m][a]  = 0.0f;
         __syncthreads();
 
         for (int k = 0; k < klen; ++k) {
+            if (sup_s[k] <= t0) continue;
             int e_idx = k0 + k;
             float c1 = q1_reg * r1_s[k][a];
             float c2 = q2_reg * r2_s[k][a];
@@ -3394,18 +3716,17 @@ __global__ void kron_overflow_attn_bwd_kernel_v2(
                 c2  += __shfl_xor_sync(0xffffffff, c2,  sh, 16);
                 dof += __shfl_xor_sync(0xffffffff, dof, sh, 16);
             }
+            float dc1_v = 0.0f, dc2_v = 0.0f, p_v = 0.0f;
             if (m < qlen && e_idx < my_e_end && my_t < sup_s[k]) {
                 if (attn_mode == 0) {
                     float score = 16.0f * c1 * c2;
                     float p = expf(score - lse_reg);
                     float ds = p * (dof - D_reg);
-                    float dc1 = 16.0f * ds * c2;
-                    float dc2 = 16.0f * ds * c1;
-                    dq1_acc += dc1 * r1_s[k][a];
-                    dq2_acc += dc2 * r2_s[k][a];
-                    atomicAdd(&dr1_s[k][a], dc1 * q1_reg);
-                    atomicAdd(&dr2_s[k][a], dc2 * q2_reg);
-                    atomicAdd(&df_s[k][a],  p * do_reg);
+                    dc1_v = 16.0f * ds * c2;
+                    dc2_v = 16.0f * ds * c1;
+                    p_v = p;
+                    dq1_acc += dc1_v * r1_s[k][a];
+                    dq2_acc += dc2_v * r2_s[k][a];
                 } else {
                     float c = c1 * c2;
                     if (c > 0.0f) {
@@ -3414,24 +3735,36 @@ __global__ void kron_overflow_attn_bwd_kernel_v2(
                         float p = w * inv_z;
                         float dw = (dof - D_reg) * inv_z;
                         float dc = dw * ((attn_mode == 1) ? (2.0f * c) : (3.0f * c * c));
-                        float dc1 = dc * c2;
-                        float dc2 = dc * c1;
-                        dq1_acc += dc1 * r1_s[k][a];
-                        dq2_acc += dc2 * r2_s[k][a];
-                        atomicAdd(&dr1_s[k][a], dc1 * q1_reg);
-                        atomicAdd(&dr2_s[k][a], dc2 * q2_reg);
-                        atomicAdd(&df_s[k][a],  p * do_reg);
+                        dc1_v = dc * c2;
+                        dc2_v = dc * c1;
+                        p_v = p;
+                        dq1_acc += dc1_v * r1_s[k][a];
+                        dq2_acc += dc2_v * r2_s[k][a];
                     }
                 }
+            }
+            if (a == 0) {
+                dc1_s[m][k] = dc1_v;
+                dc2_s[m][k] = dc2_v;
+                p_s[m][k]   = p_v;
             }
         }
         __syncthreads();
 
-        if (m < klen) {
+        if (m < klen && sup_s[m] > t0) {
+            float gr1 = 0.0f, gr2 = 0.0f, gf = 0.0f;
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                if (q < qlen) {
+                    gr1 += dc1_s[q][m] * q1_s[q][a];
+                    gr2 += dc2_s[q][m] * q2_s[q][a];
+                    gf  += p_s[q][m]   * do_s[q][a];
+                }
+            }
             size_t e_off = bh_v + (size_t)(k0 + m) * 16 + a;
-            atomicAdd(&dmer_r1[e_off], dr1_s[m][a]);
-            atomicAdd(&dmer_r2[e_off], dr2_s[m][a]);
-            atomicAdd(&dmer_f[e_off],  df_s[m][a]);
+            atomicAdd(&dmer_r1[e_off], gr1);
+            atomicAdd(&dmer_r2[e_off], gr2);
+            atomicAdd(&dmer_f[e_off],  gf);
         }
         __syncthreads();
     }
@@ -3714,13 +4047,23 @@ void galois_cuda_kron_overflow_v2_fwd_f32(
     int* min_active_e  = meta_i32 + 5 * bhT;
     int* total_entries = meta_i32 + 6 * bhT;
 
-    kron_bank_merge_fwd_kernel<<<B * H, 16>>>(
-        r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
-        mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
-        entry_t, superseded_at, parent, mass, prefix_cnt, min_active_e,
-        bank_len, total_entries,
-        tau, merge_tau, cap, B, T, H
-    );
+    if (cap > 0 && cap <= 64) {
+        kron_bank_merge_fwd_fast_kernel<<<B * H, 256>>>(
+            r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
+            mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
+            entry_t, superseded_at, parent, mass, prefix_cnt, min_active_e,
+            bank_len, total_entries,
+            tau, merge_tau, cap, B, T, H
+        );
+    } else {
+        kron_bank_merge_fwd_kernel<<<B * H, 16>>>(
+            r1, r2, f, surp, tau_surp_raw, tau_merge_raw,
+            mer_r1, mer_r2, mer_f, mer_r1_inv, mer_r2_inv,
+            entry_t, superseded_at, parent, mass, prefix_cnt, min_active_e,
+            bank_len, total_entries,
+            tau, merge_tau, cap, B, T, H
+        );
+    }
     dim3 grid((T + 15) / 16, B * H);
     kron_overflow_attn_fwd_kernel_v2<<<grid, 256>>>(
         mer_r1, mer_r2, mer_f, q1, q2, y_base, alpha_raw,
@@ -3753,7 +4096,7 @@ void galois_cuda_kron_overflow_v2_bwd_f32(
     const int* total_entries = meta_i32 + 6 * bhT;
 
     float* scratch = ensure_buf(g_arena_scratch, g_arena_scratch_cap, 3 * vec_elems);
-    cudaMemset(scratch, 0, 3 * vec_elems * sizeof(float));
+    cudaMemsetAsync(scratch, 0, 3 * vec_elems * sizeof(float), 0);
     float* dmer_r1 = scratch;
     float* dmer_r2 = scratch + vec_elems;
     float* dmer_f  = scratch + 2 * vec_elems;

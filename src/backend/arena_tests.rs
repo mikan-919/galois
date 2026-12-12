@@ -742,3 +742,98 @@ fn test_qaks_hybrid_gradcheck() {
         dot_f32(&ko.to_vec(), &dy_v)
     });
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+fn test_profile_mes_tpr() {
+    use std::time::Instant;
+    let (b, t, d) = (8usize, 512usize, 256usize);
+    let h = d / 16; // 16
+    let rows = b * t;
+    let iters = 50usize;
+    let mut rng = Rng::new(0x1234_5678u64);
+
+    let h1 = rng.normal_buf(rows * d, 0.5);
+    let w_main = rng.normal_buf(d * 5 * d, 0.05);
+    let w_gates = rng.normal_buf(d * 2 * h, 0.05);
+    let w_alpha = rng.normal_buf(d * h, 0.05);
+    let w_dyn = rng.normal_buf(d * 2 * h, 0.05);
+    let ts_raw = Buf::from_slice(&vec![-0.433f32; h]); // tau_surp ~ 0.50
+    let tm_raw = Buf::from_slice(&vec![0.619f32; h]);  // tau_merge ~ 0.65
+    let do_post = rng.normal_buf(rows * d, 0.1);
+
+    let proj = crate::backend::linear(&h1, &w_main, rows, d, 5 * d);
+    let gates_raw = crate::backend::linear(&h1, &w_gates, rows, d, 2 * h);
+    let alpha_raw = crate::backend::linear(&h1, &w_alpha, rows, d, h);
+    let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta) =
+        tpr_prep_fwd(&proj, &gates_raw, rows, h, 1, 4);
+    let gv1 = crate::backend::linear(&h1, &w_dyn, rows, d, 2 * h);
+    let (r1_sh, r1_sh_inv) = qaks_swiglu_fwd(&r1, &q1, &gv1, None, b, t, h);
+    let (y_base, s_ckpt, surp) = tri_delta_tpr_fwd_surp(&r1_sh, &r2, &q1, &q2, &f, &gamma, &beta, b, t, h);
+    let (_y_out, tape) = kron_overflow_v2_fwd(
+        &r1_sh, &r2, &q1, &q2, &f, &y_base, &alpha_raw, &surp,
+        Some(&ts_raw), Some(&tm_raw),
+        -20.0, -20.0, -2.0, 64, 2, b, t, h,
+    );
+    crate::backend::sync();
+
+    fn bench<F: FnMut()>(name: &str, iters: usize, mut f_op: F) -> f64 {
+        for _ in 0..10 { f_op(); }
+        crate::backend::sync();
+        let t0 = Instant::now();
+        for _ in 0..iters { f_op(); }
+        crate::backend::sync();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("  {:<30} : {:8.1} us/layer", name, us);
+        us
+    }
+
+    eprintln!("\n=== PER-KERNEL GPU PROFILE (B={}, T={}, d={}, H={}, cap=64, 1 layer) ===", b, t, d, h);
+    let mut tot_fwd = 0.0;
+    tot_fwd += bench("1. linear proj+gates+alpha", iters, || {
+        let _ = crate::backend::linear(&h1, &w_main, rows, d, 5 * d);
+        let _ = crate::backend::linear(&h1, &w_gates, rows, d, 2 * h);
+        let _ = crate::backend::linear(&h1, &w_alpha, rows, d, h);
+    });
+    tot_fwd += bench("2. tpr_prep_fwd", iters, || {
+        let _ = tpr_prep_fwd(&proj, &gates_raw, rows, h, 1, 4);
+    });
+    tot_fwd += bench("3. qaks_swiglu (lin + fwd)", iters, || {
+        let g = crate::backend::linear(&h1, &w_dyn, rows, d, 2 * h);
+        let _ = qaks_swiglu_fwd(&r1, &q1, &g, None, b, t, h);
+    });
+    tot_fwd += bench("4. tri_delta_tpr_fwd_surp", iters, || {
+        let _ = tri_delta_tpr_fwd_surp(&r1_sh, &r2, &q1, &q2, &f, &gamma, &beta, b, t, h);
+    });
+    tot_fwd += bench("5. kron_overflow_v2_fwd", iters, || {
+        let _ = kron_overflow_v2_fwd(
+            &r1_sh, &r2, &q1, &q2, &f, &y_base, &alpha_raw, &surp,
+            Some(&ts_raw), Some(&tm_raw),
+            -20.0, -20.0, -2.0, 64, 2, b, t, h,
+        );
+    });
+
+    let mut tot_bwd = 0.0;
+    let (mut dr1, mut dr2, mut dq1, mut dq2, mut df, dgam, dbet) =
+        tri_delta_tpr_bwd(&r1_sh, &r2, &q1, &q2, &f, &gamma, &beta, &s_ckpt, &do_post, b, t, h);
+    let mut dts = Buf::zeros(h);
+    let mut dtm = Buf::zeros(h);
+    tot_bwd += bench("6. tri_delta_tpr_bwd", iters, || {
+        let _ = tri_delta_tpr_bwd(&r1_sh, &r2, &q1, &q2, &f, &gamma, &beta, &s_ckpt, &do_post, b, t, h);
+    });
+    tot_bwd += bench("7. kron_overflow_v2_bwd_accum", iters, || {
+        let _ = kron_overflow_v2_bwd_accum(
+            &tape, &r1_sh, &r2, &f, &surp, Some(&ts_raw), Some(&tm_raw),
+            &q1, &q2, &alpha_raw, &do_post,
+            &mut dr1, &mut dr2, &mut dq1, &mut dq2, &mut df, Some(&mut dts), Some(&mut dtm),
+            -20.0, -20.0, -2.0, 2, b, t, h,
+        );
+    });
+    tot_bwd += bench("8. qaks_swiglu_bwd", iters, || {
+        let _ = qaks_swiglu_bwd_accum(&r1, &q1, &r1_sh, &r1_sh_inv, &gv1, None, &dr1, &mut dq1, None, b, t, h);
+    });
+    tot_bwd += bench("9. tpr_prep_bwd", iters, || {
+        let _ = tpr_prep_bwd(&r1, &r1_inv, &r2, &r2_inv, &q1, &q1_inv, &q2, &q2_inv, &gamma, &beta, &dr1, &dr2, &dq1, &dq2, &df, &dgam, &dbet, rows, h, 1, 4);
+    });
+    eprintln!("  --- TOTAL MIXER FWD={:.1} us | BWD={:.1} us | FWD+BWD={:.1} us/layer ---\n", tot_fwd, tot_bwd, tot_fwd + tot_bwd);
+}

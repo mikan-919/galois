@@ -344,7 +344,7 @@ pub fn tri_delta_tpr_fwd(
     b: usize, t: usize, h: usize,
 ) -> (Buf, Buf) {
     let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
-    let n_macro = (n_c + 1) / 2;
+    let n_macro = n_c; // TPR_CKPT_EVERY = 1 (zero fwd/dS recompute in bwd)
     let mut y = Buf::uninit(b * t * h * 16);
     let mut s_ckpt = Buf::uninit((b * h * n_macro * 4096 + 1) / 2);
     #[cfg(feature = "cuda")]
@@ -394,7 +394,7 @@ pub fn tri_delta_tpr_fwd_surp(
     b: usize, t: usize, h: usize,
 ) -> (Buf, Buf, Buf) {
     let n_c = (t + TPR_CHUNK - 1) / TPR_CHUNK;
-    let n_macro = (n_c + 1) / 2;
+    let n_macro = n_c; // TPR_CKPT_EVERY = 1 (zero fwd/dS recompute in bwd)
     let mut y = Buf::uninit(b * t * h * 16);
     let mut s_ckpt = Buf::uninit((b * h * n_macro * 4096 + 1) / 2);
     let mut surp = Buf::uninit(b * t * h);
