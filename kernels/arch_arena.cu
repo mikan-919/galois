@@ -3014,43 +3014,74 @@ __global__ void kron_bank_merge_fwd_kernel(
     int e_cnt = 0;
     int active_cnt = 0;
     int min_act = 0;
+    __shared__ int act_ids[512];
+    int act_len = 0;
+
+    float ema_mu = 0.0f;
+    float ema_var = 0.01f;
 
     for (int t = 0; t < T; ++t) {
         float s = surp[(size_t)(b * T + t) * H + h];
-        if (s > tau) {
+        bool admit = false;
+        if (tau >= 0.0f) {
+            admit = (s > tau);
+        } else {
+            // Auto Z-score admission (strictly causal EMA): admit if s > mu + (-tau) * sigma
+            if (t == 0) {
+                ema_mu = s;
+                ema_var = 0.01f;
+                admit = true;
+            } else {
+                float sigma = sqrtf(ema_var + 1e-6f);
+                admit = (s > ema_mu + (-tau) * sigma);
+                float diff = s - ema_mu;
+                ema_mu += 0.05f * diff;
+                ema_var = 0.95f * (ema_var + 0.05f * diff * diff);
+            }
+        }
+        if (admit) {
             size_t t_off = ((size_t)(b * T + t) * D) + h * 16 + a;
             float r1_t = r1[t_off];
             float r2_t = r2[t_off];
             float f_t  = f[t_off];
 
-            int best_c = -1;
-            float best_sim = merge_tau;
-            if (merge_tau <= 1.0f && active_cnt > 0) {
-                int checked = 0;
-                for (int c = e_cnt - 1; c >= min_act && checked < 256; --c) {
-                    if (superseded_at[bh_t + c] == T) {
-                        size_t c_off = bh_v + (size_t)c * 16 + a;
-                        float c1 = r1_t * mer_r1[c_off];
-                        float c2 = r2_t * mer_r2[c_off];
-                        #pragma unroll
-                        for (int sh = 8; sh > 0; sh >>= 1) {
-                            c1 += __shfl_xor_sync(0x0000ffffu, c1, sh, 16);
-                            c2 += __shfl_xor_sync(0x0000ffffu, c2, sh, 16);
-                        }
-                        float sim = c1 * c2;
-                        if (sim > best_sim) {
-                            best_sim = sim;
-                            best_c = c;
-                        }
-                        checked++;
+            int best_pos = -1;
+            float best_sim = -2.0f;
+            if (merge_tau <= 1.0f && act_len > 0) {
+                for (int i = 0; i < act_len; ++i) {
+                    int c = act_ids[i];
+                    size_t c_off = bh_v + (size_t)c * 16 + a;
+                    float c1 = r1_t * mer_r1[c_off];
+                    float c2 = r2_t * mer_r2[c_off];
+                    #pragma unroll
+                    for (int sh = 8; sh > 0; sh >>= 1) {
+                        c1 += __shfl_xor_sync(0x0000ffffu, c1, sh, 16);
+                        c2 += __shfl_xor_sync(0x0000ffffu, c2, sh, 16);
+                    }
+                    float sim = c1 * c2;
+                    if (sim > best_sim) {
+                        best_sim = sim;
+                        best_pos = i;
                     }
                 }
             }
 
+            bool do_merge = false;
+            if (merge_tau < 0.0f) {
+                // Capacity-Triggered Auto 3D-Merge:
+                // 1) Always collapse near-exact duplicates (sim > 0.985)
+                // 2) When bank hits physical cap, merge into most similar positively-correlated slot
+                bool near_exact = (best_pos >= 0 && best_sim > 0.985f);
+                bool cap_full_merge = (cap > 0 && active_cnt >= cap && best_pos >= 0 && best_sim > 0.0f);
+                do_merge = near_exact || cap_full_merge;
+            } else if (merge_tau <= 1.0f) {
+                do_merge = (best_pos >= 0 && best_sim > merge_tau);
+            }
+
             int e = e_cnt;
             size_t e_off = bh_v + (size_t)e * 16 + a;
-            if (best_c >= 0) {
-                int p = best_c;
+            if (do_merge) {
+                int p = act_ids[best_pos];
                 int m_new = mass[bh_t + p] + 1;
                 float eta = 1.0f / (float)m_new;
                 float one_m_eta = 1.0f - eta;
@@ -3079,6 +3110,8 @@ __global__ void kron_bank_merge_fwd_kernel(
                     superseded_at[bh_t + p] = t;
                     parent[bh_t + e] = p;
                     mass[bh_t + e] = m_new;
+                    for (int i = best_pos; i < act_len - 1; ++i) act_ids[i] = act_ids[i + 1];
+                    act_ids[act_len - 1] = e;
                 }
             } else {
                 mer_r1[e_off] = r1_t;
@@ -3094,12 +3127,21 @@ __global__ void kron_bank_merge_fwd_kernel(
                 }
                 active_cnt++;
                 if (cap > 0 && active_cnt > cap) {
-                    int old = min_act;
-                    while (old < e && superseded_at[bh_t + old] != T) old++;
-                    if (a == 0 && old < e) {
+                    if (a == 0 && act_len > 0) {
+                        int old = act_ids[0];
                         superseded_at[bh_t + old] = t;
+                        for (int i = 0; i < act_len - 1; ++i) act_ids[i] = act_ids[i + 1];
+                        act_ids[act_len - 1] = e;
                     }
                     active_cnt--;
+                } else {
+                    if (act_len < 512) {
+                        if (a == 0) act_ids[act_len] = e;
+                        act_len++;
+                    } else if (a == 0) {
+                        for (int i = 0; i < 511; ++i) act_ids[i] = act_ids[i + 1];
+                        act_ids[511] = e;
+                    }
                 }
             }
             e_cnt++;

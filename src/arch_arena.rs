@@ -1350,6 +1350,21 @@ fn run_lm_arena(train_path: &str, val_path: &str, seconds: f64, fixed_steps: Opt
             ("v2 ReLU^2 + 3D-Merge",      make_full(r2_m3d, false)),
             ("v2 ReLU^3 + 3D-Merge",      make_full(r3_m3d, false)),
         ]
+    } else if suite == "auto-lm" {
+        let bs_k4 = LayerKind::TriDeltaTpr { r2_act: 1, out_gate: false, use_conv: false, topk: 4, freeze: false };
+        let v2_sm1   = LayerKind::MesTpr { topk: 4, tau: 0.5,  cap: 64, attn_mode: 0, merge_tau: 0.70 };
+        let cap_r3   = LayerKind::MesTpr { topk: 4, tau: 0.5,  cap: 64, attn_mode: 2, merge_tau: -1.0 };
+        let auto_sm1 = LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 0, merge_tau: -1.0 };
+        let auto_r2  = LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 1, merge_tau: -1.0 };
+        let auto_r3  = LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 2, merge_tau: -1.0 };
+        vec![
+            ("BiSparse WY (k=4, O1)",     make_full(bs_k4, false)),
+            ("v2 Softmax-1 + Merge0.70",  make_full(v2_sm1, false)),
+            ("CapAuto-Merge ReLU^3",      make_full(cap_r3, false)),
+            ("Auto-MES Softmax-1 (Z+Cap)",make_full(auto_sm1, false)),
+            ("Auto-MES ReLU^2 (Z+Cap)",   make_full(auto_r2, false)),
+            ("Auto-MES ReLU^3 (Z+Cap)",   make_full(auto_r3, false)),
+        ]
     } else if suite == "mla" {
         let mes = LayerKind::MesKv { chunk: 64, cap: 128, tau: 0.85 };
         let mla64 = LayerKind::Mla { kv_rank: 64 };
@@ -2184,6 +2199,125 @@ fn run_mes_v2_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usi
     }
 }
 
+fn run_auto_mes_mqar_suite(steps: usize, dim: usize, n_heads: usize, n_layers: usize, train_len: usize, batch: usize) {
+    let n_kv_train = 64usize;
+    let n_q_train = 32usize;
+    let head_dim = dim / n_heads;
+    let make_full = |k: LayerKind| -> Vec<(LayerKind, bool, usize)> {
+        let fd = iso_ffn_d(k, dim, n_heads, 4);
+        (0..n_layers).map(|_| (k, false, fd)).collect()
+    };
+
+    // Compare Fixed-0.70 ref vs Plan 1 (CapAuto) vs Plan 1+2 (Full Auto Z-score + CapAuto) across Softmax-1/ReLU^2/ReLU^3
+    let configs: Vec<(&str, LayerKind, f32)> = vec![
+        ("v2 ReLU^3 (Fix 0.70)",      LayerKind::MesTpr { topk: 4, tau:  0.5, cap: 64, attn_mode: 2, merge_tau:  0.70 },  0.5),
+        ("CapAuto ReLU^3 (Plan1)",    LayerKind::MesTpr { topk: 4, tau:  0.5, cap: 64, attn_mode: 2, merge_tau: -1.00 },  0.5),
+        ("Auto-MES Softmax-1 (1+2)",  LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 0, merge_tau: -1.00 }, -0.8),
+        ("Auto-MES ReLU^2    (1+2)",  LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 1, merge_tau: -1.00 }, -0.8),
+        ("Auto-MES ReLU^3    (1+2)",  LayerKind::MesTpr { topk: 4, tau: -0.8, cap: 64, attn_mode: 2, merge_tau: -1.00 }, -0.8),
+    ];
+
+    let eval_cases: Vec<(&str, usize, usize, usize, usize, usize, bool)> = vec![
+        ("ID 512/64",   train_len, 64,  32, 16, 2, true),
+        ("OOD 2K/128",  2048,      128, 32,  4, 4, false),
+        ("OOD 4K/192",  4096,      192, 32,  2, 4, false),
+        ("OOD 8K/256*", 8192,      256, 32,  1, 8, false),
+    ];
+
+    println!("\n========================================================================================================================");
+    println!("  AUTO-MES-TPR HARD-MQAR (Plan 1: Capacity-Triggered Auto 3D-Merge + Plan 2: Causal EMA Z-score Auto tau_surp)");
+    println!("  d={}, H={}, hd={}, L={}, train L={}, KV={}, Q={}, B={}, {} steps | BiSparse k=4 | Random = 12.50%",
+        dim, n_heads, head_dim, n_layers, train_len, n_kv_train, n_q_train, batch, steps);
+    println!("========================================================================================================================");
+
+    let mut summary: Vec<(String, f64, Vec<(f32, f32)>)> = Vec::new();
+    let mut sweep_rows: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
+
+    for (label, kind, base_tau) in &configs {
+        let layer_cfg = make_full(*kind);
+        let mut model = ArenaLM::new(2320, 8, dim, n_heads, &layer_cfg, 42);
+        let mut rng = Rng::new(20261211);
+        let t0 = Instant::now();
+        let warmup = (steps / 20).clamp(20, 60);
+        for step in 1..=steps {
+            let (toks, tgts) = gen_hard_mqar_batch(&mut rng, batch, train_len, n_kv_train, n_q_train, true);
+            let lr = if step <= warmup {
+                2.0e-3 * (step as f32 / warmup as f32)
+            } else {
+                let p = (step - warmup) as f32 / (steps - warmup).max(1) as f32;
+                2.0e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f32::consts::PI * p).cos()))
+            };
+            let (loss, acc, _) = model.train_step_masked(&toks, &tgts, batch, train_len, lr, step);
+            if step % (steps / 4).max(1) == 0 || step == steps {
+                println!("  [{:<25}] step {:>4}/{} | loss={:.4} | train_acc={:6.2}% | {:.1}s",
+                    label, step, steps, loss, acc * 100.0, t0.elapsed().as_secs_f64());
+            }
+        }
+        backend::sync();
+        let train_secs = t0.elapsed().as_secs_f64();
+
+        let eval_all = |m: &ArenaLM| -> Vec<(f32, f32)> {
+            let mut out = Vec::with_capacity(eval_cases.len());
+            for &(_cname, elen, nkv, nq, eb, nb, scatter) in &eval_cases {
+                backend::clear_pool();
+                let mut erng = Rng::new(77700 + elen as u64 + nkv as u64);
+                let mut acc_sum = 0.0f32;
+                let mut bf_sum = 0.0f32;
+                for _ in 0..nb {
+                    let (et, eg) = gen_hard_mqar_batch(&mut erng, eb, elen, nkv, nq, scatter);
+                    let (acc, _, bf) = m.eval_masked_with_bank(&et, &eg, eb, elen);
+                    acc_sum += acc;
+                    bf_sum += bf;
+                }
+                out.push((acc_sum / nb as f32 * 100.0, bf_sum / nb as f32 * 100.0));
+            }
+            out
+        };
+
+        let res = eval_all(&model);
+        println!("  => {:<25} | {:5.1}s | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+            label, train_secs, res[0].0, res[0].1, res[1].0, res[1].1, res[2].0, res[2].1, res[3].0, res[3].1);
+        summary.push((label.to_string(), train_secs, res));
+
+        let knobs: Vec<(&str, f32, usize)> = vec![
+            ("O(1) Pure TPR (off)",      1e9,       0),
+            ("O(1) Bounded (c=64)",      *base_tau, 64),
+            ("O(1) Expanded (c=256)",    *base_tau, 256),
+            ("O(L) Adaptive (c=0)",      *base_tau, 0),
+            ("O(L) Full Exact (tau=0)",  0.0,       0),
+        ];
+        println!("  --- Elastic Sweep ({}) ---", label);
+        for (klabel, tau, cap) in knobs {
+            model.set_mes_tpr_knobs(tau, cap);
+            let k_res = eval_all(&model);
+            println!("     {:<28} | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+                klabel,
+                k_res[0].0, k_res[0].1, k_res[1].0, k_res[1].1,
+                k_res[2].0, k_res[2].1, k_res[3].0, k_res[3].1,
+            );
+            sweep_rows.push((format!("{} | {}", label, klabel), k_res));
+        }
+        println!();
+        drop(model);
+        backend::clear_pool();
+    }
+
+    println!("========================================================================================================================");
+    println!("  AUTO-MES-TPR HARD-MQAR SUMMARY (Train knob c=64 | Acc% and Active Bank % of L)");
+    println!("========================================================================================================================");
+    for (label, secs, r) in &summary {
+        println!("  {:<25} | {:5.1}s | 512: {:6.2}% ({:4.1}%) | 2K: {:6.2}% ({:4.1}%) | 4K: {:6.2}% ({:4.1}%) | 8K*: {:6.2}% ({:4.1}%)",
+            label, secs, r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1);
+    }
+    println!("\n========================================================================================================================");
+    println!("  AUTO-MES-TPR FULL ELASTICITY MATRIX (All 5 Models x 5 Inference Knobs)");
+    println!("========================================================================================================================");
+    for (name, r) in &sweep_rows {
+        println!("  {:<56} | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%) | {:6.2}% ({:4.1}%)",
+            name, r[0].0, r[0].1, r[1].0, r[1].1, r[2].0, r[2].1, r[3].0, r[3].1);
+    }
+}
+
 pub fn run_arch_arena_cli(args: &[String]) {
     let mode = args.first().map(|s| s.as_str()).unwrap_or("all");
     let mut seconds = 30.0f64;
@@ -2239,6 +2373,14 @@ pub fn run_arch_arena_cli(args: &[String]) {
         let steps = fixed_steps.unwrap_or(1200);
         let mqar_batch = batch_opt.unwrap_or(16);
         run_mes_v2_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch);
+    }
+    if mode == "auto-lm" {
+        run_lm_arena(&train_path, &val_path, seconds, fixed_steps, 256, 4, 6, seq_len, batch, "auto-lm", curve_every, &eval_lens);
+    }
+    if mode == "auto-mqar" {
+        let steps = fixed_steps.unwrap_or(1200);
+        let mqar_batch = batch_opt.unwrap_or(16);
+        run_auto_mes_mqar_suite(steps, 128, 4, 6, seq_len, mqar_batch);
     }
     if mode == "extrap" {
         let lens = if eval_lens.is_empty() { vec![512, 2048, 8192, 16384, 32768] } else { eval_lens.clone() };
