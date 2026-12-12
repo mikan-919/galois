@@ -1,12 +1,34 @@
-# galois-rs — MES-KV: Constant-Memory Explicit Softmax KV with Query-Aligned Key-Shift
+# Project Galois (`galois-rs`) — Constant-Memory Sequence Architectures in Zero-Crate Rust + Custom CUDA
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
+[![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
+[![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
-Zero-dependency Rust + custom CUDA C++ training & inference engine featuring **MES-KV (Memory-Eviction Slot KV)**, **Gated DeltaNet (BF16 Tensor-Core WY)**, **Sliding-Window Attention (SWA)**, and **Full Causal Attention** baselines.
+**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for constant-memory ($O(1)$-state) language models, housing modular sequence-modeling submodules and reproducible RTX 5060 Ti benchmarks:
 
-> **Technical Paper:** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605)) · **License:** MIT OR Apache-2.0
+> **Published Preprints:**
+> - **MES-MoE (Dec 2026):** [MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models (PDF)](paper/mes_moe.pdf) ([LaTeX](paper/mes_moe.tex) · [Zenodo `10.5281/zenodo.25129971`](https://doi.org/10.5281/zenodo.25129971) · [Ablation Report](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md))
+> - **MES-KV (Dec 2026):** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex) · [Zenodo `10.5281/zenodo.25060605`](https://doi.org/10.5281/zenodo.25060605))
+> - **License:** MIT OR Apache-2.0
 
-All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`) and synthetic associative recall benchmarks.
+All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`) and synthetic associative recall / algebraic state-tracking benchmarks.
+
+---
+
+## Submodule II: MES-MoE (`[NoPE MES-KV ×2, Pure DTPR-H ×2]` + Looped `Z`-Core)
+
+Resolves the structural three-way conflict across **1-token atomic episodic recall** (requires neighbor-invariant NoPE keys), **2-token relational induction** (requires Query-Aligned Key Shift, QAKS), and **non-abelian $S_3$ group state tracking** (requires dense $\det = -1$ orthogonal reflections):
+
+- **Orthogonal Division of Labor (`src/mes_moe.rs`, `kernels/deltastream_v11.cu`)**: Pairs two symmetric even/odd head-sharded **NoPE MES-KV** eviction slot banks ($C = 64 \to 256$ zero-shot test-time elastic scaling) with two bank-free **Pure `DTPR-H`** ($16^3$ Householder tensor-product trackers with Role-1-isolated `Dyn-SwiGLU QAKS-R1Only`), governed by a **Key-Query Aligned 4-Expert CUDA Router** with negative-only write shard attenuation and an optional **Tied-Key Shared-Bank Looped `Z`-Core** (`0.10M` params).
+- **Headline RTX 5060 Ti Results (`galois mes-moe all`)**:
+  - **50.7M `32K` Prefill & $O(1)$ State**: **`83,345 tok/s`** (`393.2 ms`, **`7.64 MB`** state at `128K`) in `5:1` SWA256 hybrid (**`1.92×` faster** than 3D-bank `[MES-KV + MES-TPR]`, **`2.55×` faster** than `DeltaStream v1.1`) and **`27,562 tok/s`** (`6.06 MB`, **`2.48×` faster**) in full 16L MoE.
+  - **Equal Wall-Clock LM (`15s`, `6L`, `T=512`) & `64×` Extrapolation**: `SWA256 + [MESKV + PureDTPR-H] (5:1)` overtakes `RoPE + FlashAttention-2` (**`2.1473` vs. `2.1727 BPB`**) while extrapolating `64×` zero-shot to `32K` without degradation (**`2.1998` vs. `4.8811 BPB`**).
+  - **Simultaneous Synthetic Mastery**: **`78.32%`** on $S_3$ non-abelian group tracking (`+36.50 pt` over 3D-bank `MES-TPR` MoE), **`99.85% / 95.46%`** on Zoology 2-token MQAR (`KV=16/32`), **`65.62%`** on `4K` Hard-MQAR via zero-retraining KV slot scaling (`C=64 -> 256`), and **`99.71%`** zero-shot `Z=8` cycle pointer chasing (`trained on Z <= 4`).
+
+```bash
+# Reproduce MES-MoE verification, MQAR, S_3 + Z-loop, 15s/400-step LM + 64x extrap, and 50M 32K prefill
+nix develop -c cargo build --release --features cuda --bin mes_moe_runner
+nix develop -c ./target/release/mes_moe_runner all
+```
 
 ---
 
@@ -162,6 +184,15 @@ Closest to MES-KV is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv
 ## Citation
 
 ```bibtex
+@misc{mikan919_2026_mesmoe,
+  author       = {mikan-919},
+  title        = {MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models},
+  year         = {2026},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25129971},
+  url          = {https://doi.org/10.5281/zenodo.25129971}
+}
+
 @misc{mikan919_2026_meskv,
   author       = {mikan-919},
   title        = {MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks},
