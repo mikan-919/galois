@@ -658,3 +658,40 @@ fn test_qaks_shift_gradcheck() {
         dot_f32(&ko.to_vec(), &dy_v)
     });
 }
+
+#[test]
+#[cfg(feature = "cuda")]
+fn test_qaks_swiglu_gradcheck() {
+    let (b, t, h) = (2usize, 8usize, 4usize);
+    let n = b * t * h * 16;
+    let ngv = b * t * h * 2;
+    let mut rng = Rng::new(0x517C_C1B7_2722_0A95u64);
+    let k_v = rng.normal_buf(n, 0.8).to_vec();
+    let q_v = rng.normal_buf(n, 0.8).to_vec();
+    let gv_v = rng.normal_buf(ngv, 0.7).to_vec();
+    let dy_v = rng.normal_buf(n, 0.5).to_vec();
+
+    let k = Buf::from_slice(&k_v);
+    let q = Buf::from_slice(&q_v);
+    let gv = Buf::from_slice(&gv_v);
+    let dy = Buf::from_slice(&dy_v);
+
+    let (k_out, inv_norm) = qaks_swiglu_fwd(&k, &q, &gv, b, t, h);
+    let mut dq = Buf::zeros(n);
+    let (dk, dgv) = qaks_swiglu_bwd_accum(&k, &q, &k_out, &inv_norm, &gv, &dy, &mut dq, b, t, h);
+
+    let idxs = [0, 5, 64, 71, 200, 513, n - 17, n - 3];
+    let gv_idxs = [0, 1, 8, 9, 14, 15, ngv - 4, ngv - 3, ngv - 2, ngv - 1];
+    check_fd("qaks_swiglu.dk", &k_v, &dk.to_vec(), &idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_swiglu_fwd(&Buf::from_slice(x), &q, &gv, b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+    check_fd("qaks_swiglu.dq", &q_v, &dq.to_vec(), &idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_swiglu_fwd(&k, &Buf::from_slice(x), &gv, b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+    check_fd("qaks_swiglu.dgv", &gv_v, &dgv.to_vec(), &gv_idxs, 1e-3, 1.0e-2, |x| {
+        let (ko, _) = qaks_swiglu_fwd(&k, &q, &Buf::from_slice(x), b, t, h);
+        dot_f32(&ko.to_vec(), &dy_v)
+    });
+}
