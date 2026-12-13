@@ -24,9 +24,13 @@ size_t g_free_pool_bytes = 0;
 
 static inline size_t round_up_pool(size_t bytes) {
     if (bytes <= 256) return 256;
-    if (bytes >= (16ULL << 20)) {
-        // >= 16 MiB: 256 KiB alignment eliminates multi-GiB slab padding on 1B+ parameters
+    if (bytes >= (64ULL << 20)) {
+        // >= 64 MiB: 256 KiB alignment eliminates multi-GiB slab padding on giant 1B/3.5B weights
         return (bytes + 262143ULL) & ~size_t(262143ULL);
+    }
+    if (bytes >= (16ULL << 20)) {
+        // [16 MiB, 64 MiB): 2 MiB buckets eliminate cache misses across High-M packed Core/Stage-1 tapes
+        return (bytes + 2097151ULL) & ~size_t(2097151ULL);
     }
     if (bytes >= (1ULL << 20)) {
         // [1 MiB, 16 MiB): 1 MiB buckets maximize reuse across dynamic Router-1/Router-2 m_step shapes
@@ -64,9 +68,10 @@ void* pool_alloc(size_t bytes) {
         }
     }
     // WSL2 WDDM silently spills cudaMalloc > 15 GiB into host PCIe RAM without returning cudaErrorMemoryAllocation!
-    // Reclaim idle wrong-shape dynamic buckets proactively whenever free slack > 1.5 GiB or pool nears 12.5 GiB.
-    if (g_free_pool_bytes > (1536ULL << 20)
-        || (g_free_pool_bytes > 0 && g_live_pool_bytes + key > (12500ULL << 20))) {
+    // Keep up to 5.5 GiB of reusable activation tape slabs hot in the pool (zero per-step cudaFree/cudaMalloc stalls!)
+    // while hard-capping total live pool allocation at 12.8 GiB so 1B never crosses WDDM's 15 GiB cliff.
+    if (g_free_pool_bytes > (5632ULL << 20)
+        || (g_free_pool_bytes > 0 && g_live_pool_bytes + key > (12800ULL << 20))) {
         pool_clear();
     }
     void* ptr = nullptr;

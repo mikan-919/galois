@@ -1472,3 +1472,383 @@ pub fn flagship_prefill_pool_segs(
     }
     out
 }
+
+// =============================================================================
+// 100% GPU-Resident Router-1 / Router-2 / Tiled Stage-0 / Device Gather-Scatter
+// =============================================================================
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub struct GpuRoute1Dev {
+    pub m1_step: usize,
+    pub uncapped_fires: usize,
+    pub d_sel_idx: *const i32,
+    pub d_p_sel: *const f32,
+    pub d_pool_dst: *const i32,
+    pub d_span_h0: *const i32,
+    pub d_span_h1: *const i32,
+    pub d_chunk_pos: *const i32,
+    pub d_subslot_idx: *const i32,
+    pub d_seq_offs: *const i32,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+pub struct GpuRoute2Dev {
+    pub m2_step: usize,
+    pub uncapped_fires2: usize,
+    pub tot_act1: usize,
+    pub d_sel2_idx: *const i32,
+    pub d_p2_sel: *const f32,
+    pub d_pool2_dst: *const i32,
+    pub d_span2_h0: *const i32,
+    pub d_span2_h1: *const i32,
+    pub d_chunk2_pos: *const i32,
+    pub d_subslot2_idx: *const i32,
+    pub d_seq2_offs: *const i32,
+}
+
+#[cfg(feature = "cuda")]
+pub fn stage_tiles_begin(n_tiles: usize, tile_rows: usize, b_tile: usize) {
+    unsafe {
+        ffi::galois_cuda_stage_tiles_begin(n_tiles as i32, tile_rows as i32, b_tile as i32);
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn stage_tile_tokens_reuse(
+    tile_idx: usize,
+    tokens: &[usize],
+    targets: &[usize],
+    vocab_valid: usize,
+    tok_s: &mut Vec<i32>,
+    tgt_s: &mut Vec<i32>,
+) {
+    tok_s.clear();
+    tgt_s.clear();
+    tok_s.reserve(tokens.len());
+    tgt_s.reserve(targets.len());
+    for (&tk, &tg) in tokens.iter().zip(targets.iter()) {
+        tok_s.push(tk as i32);
+        tgt_s.push(if tg < vocab_valid { tg as i32 } else { -1 });
+    }
+    unsafe {
+        ffi::galois_cuda_stage_tile_tokens(
+            tile_idx as i32,
+            tok_s.as_ptr(),
+            tgt_s.as_ptr(),
+            tokens.len() as i32,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn bind_staged_tile(tile_idx: usize, tile_rows: usize) {
+    unsafe {
+        ffi::galois_cuda_bind_staged_tile(tile_idx as i32, tile_rows as i32);
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn gather_rows_dev(src: &Buf, d_idx: *const i32, idx_offset: usize, n_idx: usize, dim: usize) -> Buf {
+    let mut dst = Buf::uninit(n_idx * dim);
+    unsafe {
+        ffi::galois_cuda_gather_rows_dev_f32(
+            src.as_ptr(),
+            d_idx.add(idx_offset),
+            dst.as_mut_ptr(),
+            n_idx as i32,
+            dim as i32,
+        );
+    }
+    dst
+}
+
+#[cfg(feature = "cuda")]
+pub fn scatter_add_rows_dev(src: &Buf, d_idx: *const i32, idx_offset: usize, dst: &mut Buf, n_idx: usize, dim: usize) {
+    unsafe {
+        ffi::galois_cuda_scatter_add_rows_dev_f32(
+            src.as_ptr(),
+            d_idx.add(idx_offset),
+            dst.as_mut_ptr(),
+            n_idx as i32,
+            dim as i32,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn embed_lookup_dev(tbl: &Buf, d_idx: *const i32, idx_offset: usize, rows: usize, dim: usize, vocab: usize) -> Buf {
+    let mut out = Buf::uninit(rows * dim);
+    unsafe {
+        ffi::galois_cuda_embed_fwd_dev_f32(
+            tbl.as_ptr(),
+            d_idx.add(idx_offset),
+            out.as_mut_ptr(),
+            rows as i32,
+            dim as i32,
+            vocab as i32,
+        );
+    }
+    out
+}
+
+#[cfg(feature = "cuda")]
+pub fn embed_bwd_dev(dout: &Buf, d_idx: *const i32, idx_offset: usize, dtbl: &mut Buf, rows: usize, dim: usize, vocab: usize) {
+    unsafe {
+        ffi::galois_cuda_embed_bwd_dev_f32(
+            dout.as_ptr(),
+            d_idx.add(idx_offset),
+            dtbl.as_mut_ptr(),
+            rows as i32,
+            dim as i32,
+            vocab as i32,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn hnet_ema_fwd_dev(c_in: &Buf, d_p_sel: *const f32, d_seq_offs: *const i32, batch: usize, total_m: usize, dim: usize) -> Buf {
+    let mut c_bar = Buf::uninit(total_m * dim);
+    unsafe {
+        ffi::galois_cuda_hnet_ema_fwd_dev_f32(
+            c_in.as_ptr(),
+            d_p_sel,
+            d_seq_offs,
+            c_bar.as_mut_ptr(),
+            batch as i32,
+            dim as i32,
+        );
+    }
+    c_bar
+}
+
+#[cfg(feature = "cuda")]
+pub fn hnet_ema_bwd_dev_nodp(d_p_sel: *const f32, d_seq_offs: *const i32, d_cbar: &Buf, batch: usize, total_m: usize, dim: usize) -> Buf {
+    let mut dc_in = Buf::uninit(total_m * dim);
+    unsafe {
+        ffi::galois_cuda_hnet_ema_bwd_dev_nodp_f32(
+            d_p_sel,
+            d_seq_offs,
+            d_cbar.as_ptr(),
+            dc_in.as_mut_ptr(),
+            batch as i32,
+            dim as i32,
+        );
+    }
+    dc_in
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_router1_tile_prep_and_scan(
+    tile_idx: usize,
+    h_aux: &Buf,
+    w_aux: &Buf,
+    w_r1: Option<&Buf>,
+    d_mlp1_state: &Buf,
+    b_tile: usize,
+    seq_len: usize,
+    dl: usize,
+    span_slots: usize,
+    h1_bits: f32,
+    use_toll: bool,
+) {
+    unsafe {
+        ffi::galois_cuda_gpu_router1_tile_prep_and_scan(
+            tile_idx as i32,
+            h_aux.as_ptr(),
+            w_aux.as_ptr(),
+            w_r1.map_or(core::ptr::null(), |b| b.as_ptr()),
+            d_mlp1_state.as_ptr(),
+            b_tile as i32,
+            seq_len as i32,
+            dl as i32,
+            span_slots as i32,
+            h1_bits,
+            (use_toll && w_r1.is_some()) as i32,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn gpu_router1_finalize(b_super: usize, seq_len: usize, align1: usize, dechunk_slots: usize) -> GpuRoute1Dev {
+    let mut raw = ffi::CudaRoute1Layout {
+        m1_step: 0,
+        uncapped_fires: 0,
+        d_sel_idx: core::ptr::null(),
+        d_p_sel: core::ptr::null(),
+        d_pool_dst: core::ptr::null(),
+        d_span_h0: core::ptr::null(),
+        d_span_h1: core::ptr::null(),
+        d_chunk_pos: core::ptr::null(),
+        d_subslot_idx: core::ptr::null(),
+        d_seq_offs: core::ptr::null(),
+    };
+    unsafe {
+        ffi::galois_cuda_gpu_router1_finalize(
+            b_super as i32,
+            seq_len as i32,
+            align1 as i32,
+            dechunk_slots as i32,
+            &mut raw,
+        );
+    }
+    GpuRoute1Dev {
+        m1_step: raw.m1_step as usize,
+        uncapped_fires: raw.uncapped_fires as usize,
+        d_sel_idx: raw.d_sel_idx,
+        d_p_sel: raw.d_p_sel,
+        d_pool_dst: raw.d_pool_dst,
+        d_span_h0: raw.d_span_h0,
+        d_span_h1: raw.d_span_h1,
+        d_chunk_pos: raw.d_chunk_pos,
+        d_subslot_idx: raw.d_subslot_idx,
+        d_seq_offs: raw.d_seq_offs,
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_router2_run(
+    r2_proj8: Option<&Buf>,
+    d_mlp2_state: Option<&Buf>,
+    b_super: usize,
+    m1_step: usize,
+    align2: usize,
+    dechunk2_slots: usize,
+    span_slots: usize,
+    h1_bits: f32,
+    h2_bits: f32,
+    use_toll: bool,
+) -> GpuRoute2Dev {
+    let mut raw = ffi::CudaRoute2Layout {
+        m2_step: 0,
+        uncapped_fires2: 0,
+        tot_act1: 0,
+        d_sel2_idx: core::ptr::null(),
+        d_p2_sel: core::ptr::null(),
+        d_pool2_dst: core::ptr::null(),
+        d_span2_h0: core::ptr::null(),
+        d_span2_h1: core::ptr::null(),
+        d_chunk2_pos: core::ptr::null(),
+        d_subslot2_idx: core::ptr::null(),
+        d_seq2_offs: core::ptr::null(),
+    };
+    unsafe {
+        ffi::galois_cuda_gpu_router2_run(
+            r2_proj8.map_or(core::ptr::null(), |b| b.as_ptr()),
+            d_mlp2_state.map_or(core::ptr::null(), |b| b.as_ptr()),
+            b_super as i32,
+            m1_step as i32,
+            align2 as i32,
+            dechunk2_slots as i32,
+            span_slots as i32,
+            h1_bits,
+            h2_bits,
+            (use_toll && r2_proj8.is_some() && d_mlp2_state.is_some()) as i32,
+            &mut raw,
+        );
+    }
+    GpuRoute2Dev {
+        m2_step: raw.m2_step as usize,
+        uncapped_fires2: raw.uncapped_fires2 as usize,
+        tot_act1: raw.tot_act1 as usize,
+        d_sel2_idx: raw.d_sel2_idx,
+        d_p2_sel: raw.d_p2_sel,
+        d_pool2_dst: raw.d_pool2_dst,
+        d_span2_h0: raw.d_span2_h0,
+        d_span2_h1: raw.d_span2_h1,
+        d_chunk2_pos: raw.d_chunk2_pos,
+        d_subslot2_idx: raw.d_subslot2_idx,
+        d_seq2_offs: raw.d_seq2_offs,
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn gpu_route_sup_reset(total_rows: usize) {
+    unsafe {
+        ffi::galois_cuda_gpu_route_sup_reset(total_rows as i32);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_route1_sup_tile(
+    tile_idx: usize,
+    h_f: &Buf,
+    lm_head: &Buf,
+    h_aux: &Buf,
+    g_w_route1: &mut Buf,
+    d_mlp1_state: &Buf,
+    n_tiles: usize,
+    b_tile: usize,
+    seq_len: usize,
+    dl: usize,
+    vocab_pad: usize,
+    eff_l1: f32,
+) {
+    unsafe {
+        ffi::galois_cuda_gpu_route1_sup_tile(
+            tile_idx as i32,
+            h_f.as_ptr(),
+            lm_head.as_ptr(),
+            h_aux.as_ptr(),
+            g_w_route1.as_mut_ptr(),
+            d_mlp1_state.as_ptr(),
+            n_tiles as i32,
+            b_tile as i32,
+            seq_len as i32,
+            dl as i32,
+            vocab_pad as i32,
+            eff_l1,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub fn gpu_route1_adam_step(d_mlp1_state: &mut Buf, b_super: usize, seq_len: usize, step: usize) {
+    unsafe {
+        ffi::galois_cuda_gpu_route1_adam_step(
+            d_mlp1_state.as_mut_ptr(),
+            b_super as i32,
+            seq_len as i32,
+            step as i32,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_route2_sup_and_adam(
+    r2_proj8: &Buf,
+    hr2: &Buf,
+    w_route2: &Buf,
+    g_w_route2: &mut Buf,
+    d_mlp2_state: &mut Buf,
+    b_super: usize,
+    m1_step: usize,
+    total_rows: usize,
+    dm: usize,
+    eff_l2: f32,
+    step: usize,
+) -> Buf {
+    let mut dhr2 = Buf::uninit(b_super * m1_step * dm);
+    unsafe {
+        ffi::galois_cuda_gpu_route2_sup_and_adam(
+            r2_proj8.as_ptr(),
+            hr2.as_ptr(),
+            w_route2.as_ptr(),
+            dhr2.as_mut_ptr(),
+            g_w_route2.as_mut_ptr(),
+            d_mlp2_state.as_mut_ptr(),
+            b_super as i32,
+            m1_step as i32,
+            total_rows as i32,
+            dm as i32,
+            eff_l2,
+            step as i32,
+        );
+    }
+    dhr2
+}

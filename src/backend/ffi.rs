@@ -17,6 +17,37 @@
     }
     const _: () = assert!(std::mem::size_of::<CudaAdamWDesc>() == 64);
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CudaRoute1Layout {
+        pub m1_step: i32,
+        pub uncapped_fires: i32,
+        pub d_sel_idx: *const i32,
+        pub d_p_sel: *const f32,
+        pub d_pool_dst: *const i32,
+        pub d_span_h0: *const i32,
+        pub d_span_h1: *const i32,
+        pub d_chunk_pos: *const i32,
+        pub d_subslot_idx: *const i32,
+        pub d_seq_offs: *const i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CudaRoute2Layout {
+        pub m2_step: i32,
+        pub uncapped_fires2: i32,
+        pub tot_act1: i32,
+        pub d_sel2_idx: *const i32,
+        pub d_p2_sel: *const f32,
+        pub d_pool2_dst: *const i32,
+        pub d_span2_h0: *const i32,
+        pub d_span2_h1: *const i32,
+        pub d_chunk2_pos: *const i32,
+        pub d_subslot2_idx: *const i32,
+        pub d_seq2_offs: *const i32,
+    }
+
     extern "C" {
         pub fn galois_cuda_malloc(bytes: usize) -> *mut c_void;
         pub fn galois_cuda_free(ptr: *mut c_void);
@@ -910,6 +941,46 @@
         pub fn galois_cuda_moe4_gates_reset();
         pub fn galois_cuda_moe4_gates_accum_async(gates_r4: *const f32, rows: i32, layer_idx: i32);
         pub fn galois_cuda_moe4_gates_sync_read(means_out: *mut f32, cnts_out: *mut i32, n_layers: i32);
+
+        // Multi-tile staging + 100% GPU-Resident Router-1/Router-2 + Device Gather/Scatter/EMA + GPU TollMlp sup
+        pub fn galois_cuda_stage_tiles_begin(n_tiles: i32, tile_rows: i32, b_tile: i32);
+        pub fn galois_cuda_stage_tile_tokens(tile_idx: i32, tok_h: *const i32, tgt_h: *const i32, tile_rows: i32);
+        pub fn galois_cuda_bind_staged_tile(tile_idx: i32, tile_rows: i32);
+        pub fn galois_cuda_gather_rows_dev_f32(src: *const f32, d_idx: *const i32, dst: *mut f32, n_idx: i32, dim: i32);
+        pub fn galois_cuda_scatter_add_rows_dev_f32(src: *const f32, d_idx: *const i32, dst: *mut f32, n_idx: i32, dim: i32);
+        pub fn galois_cuda_embed_fwd_dev_f32(tbl: *const f32, d_idx: *const i32, out: *mut f32, rows: i32, dim: i32, vocab: i32);
+        pub fn galois_cuda_embed_bwd_dev_f32(dout: *const f32, d_idx: *const i32, dtbl: *mut f32, rows: i32, dim: i32, vocab: i32);
+        pub fn galois_cuda_hnet_ema_fwd_dev_f32(
+            c_in: *const f32, d_p_sel: *const f32, d_seq_offs: *const i32, c_bar: *mut f32, batch: i32, dim: i32,
+        );
+        pub fn galois_cuda_hnet_ema_bwd_dev_nodp_f32(
+            d_p_sel: *const f32, d_seq_offs: *const i32, d_cbar: *const f32, dc_in: *mut f32, batch: i32, dim: i32,
+        );
+        pub fn galois_cuda_gpu_router1_tile_prep_and_scan(
+            tile_idx: i32, h_aux: *const f32, w_aux: *const f32, w_r1: *const f32,
+            d_mlp1_state: *const f32, b_tile: i32, seq_len: i32, dl: i32,
+            span_slots: i32, h1_bits: f32, use_toll: i32,
+        );
+        pub fn galois_cuda_gpu_router1_finalize(
+            b_super: i32, seq_len: i32, align1: i32, dechunk_slots: i32, out_layout: *mut CudaRoute1Layout,
+        );
+        pub fn galois_cuda_gpu_router2_run(
+            d_r2_proj8: *const f32, d_mlp2_state: *const f32,
+            b_super: i32, m1_step: i32, align2: i32, dechunk2_slots: i32, span_slots: i32,
+            h1_bits: f32, h2_bits: f32, use_toll: i32, out_layout: *mut CudaRoute2Layout,
+        );
+        pub fn galois_cuda_gpu_route_sup_reset(total_rows: i32);
+        pub fn galois_cuda_gpu_route1_sup_tile(
+            tile_idx: i32, h_f: *const f32, lm_head: *const f32,
+            h_aux: *const f32, g_w_route1: *mut f32, d_mlp1_state: *const f32,
+            n_tiles: i32, b_tile: i32, seq_len: i32, dl: i32, vocab_pad: i32, eff_l1: f32,
+        );
+        pub fn galois_cuda_gpu_route1_adam_step(d_mlp1_state: *mut f32, b_super: i32, seq_len: i32, step: i32);
+        pub fn galois_cuda_gpu_route2_sup_and_adam(
+            d_r2_proj8: *const f32, d_hr2: *const f32, w_route2: *const f32,
+            d_dhr2_out: *mut f32, g_w_route2: *mut f32, d_mlp2_state: *mut f32,
+            b_super: i32, m1_step: i32, total_rows: i32, dm: i32, eff_l2: f32, step: i32,
+        );
 
         // Parallel batched prefill & fused streaming decode (flagship_stream.cu)
         pub fn galois_cuda_flagship_c1_ema_scan_f32(c_out: *const f32, p_eff: *const f32, c_bar_state: *mut f32, c_bar_all: *mut f32, m_fire: i32, dim: i32);
