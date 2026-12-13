@@ -835,9 +835,21 @@
             lr: f32, beta1: f32, beta2: f32, wd: f32, bc2: f32,
             norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
         );
+        pub fn galois_cuda_normuon_batched_clipped_ex(
+            p_ptrs: *const *mut f32, g_ptrs: *const *const c_void,
+            m_ptrs: *const *mut c_void, v_ptrs: *const *mut f32,
+            count: i32, rows: i32, cols: i32,
+            lr: f32, beta1: f32, beta2: f32, wd: f32, bc2: f32,
+            norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+            g_is_bf16: i32, m_is_bf16: i32,
+        );
 
         // Flagship fast training pipeline (flagship_train_fast.cu)
         pub fn galois_cuda_invalidate_multi_w_cache();
+        pub fn galois_cuda_linear_bwd_bf16g(
+            dy: *const f32, x: *const f32, w: *const f32,
+            dx: *mut f32, dw_bf16: *mut c_void, m: i32, k: i32, n: i32,
+        );
         pub fn galois_cuda_ffn_relu2_nores_fwd_bf16(
             h2: *const f32, w1: *const f32, w2: *const f32,
             f2_out: *mut f32, u_bf16_out: *mut c_void, rows: i32, d: i32, w: i32,
@@ -846,6 +858,11 @@
             df2: *const f32, h2: *const f32, u_bf16: *const c_void,
             w1: *const f32, w2: *const f32, dh2_out: *mut f32, gw1: *mut f32, gw2: *mut f32,
             rows: i32, d: i32, w: i32,
+        );
+        pub fn galois_cuda_ffn_relu2_nores_bwd_bf16_ex(
+            df2: *const f32, h2: *const f32, u_bf16: *const c_void,
+            w1: *const f32, w2: *const f32, dh2_out: *mut f32, gw1: *mut c_void, gw2: *mut c_void,
+            rows: i32, d: i32, w: i32, gw_is_bf16: i32,
         );
         pub fn galois_cuda_rmsnorm_add_fwd_f32(
             x: *const f32, w: *const f32, residual: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32,
@@ -857,6 +874,10 @@
         pub fn galois_cuda_multi_linear_bwd_bf16(
             x: *const f32, nw: i32, wp: *const *const f32, dwp: *const *mut f32, wd: *const i32,
             no: i32, dop: *const *const f32, od: *const i32, dx: *mut f32, dx_beta: f32, rows: i32, in_d: i32,
+        );
+        pub fn galois_cuda_multi_linear_bwd_bf16_ex(
+            x: *const f32, nw: i32, wp: *const *const f32, dwp: *const *mut f32, wd: *const i32,
+            no: i32, dop: *const *const f32, od: *const i32, dx: *mut f32, dx_beta: f32, rows: i32, in_d: i32, dw_bf16_mask: u32,
         );
         pub fn galois_cuda_stage_tokens_targets(tok_h: *const i32, tgt_h: *const i32, rows: i32);
         pub fn galois_cuda_embed_lookup_staged_f32(tbl: *const f32, out: *mut f32, rows: i32, dim: i32, vocab: i32);

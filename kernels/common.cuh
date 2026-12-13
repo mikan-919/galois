@@ -113,6 +113,13 @@ void galois_cuda_normuon_batched_clipped_f32(
     int count, int rows, int cols,
     float lr, float beta1, float beta2, float wd, float bc2,
     const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm);
+void galois_cuda_normuon_batched_clipped_ex(
+    float* const* p_ptrs_host, const void* const* g_ptrs_host,
+    void* const* m_ptrs_host, float* const* v_ptrs_host,
+    int count, int rows, int cols,
+    float lr, float beta1, float beta2, float wd, float bc2,
+    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm,
+    int g_is_bf16, int m_is_bf16);
 }
 
 // FP32 -> BF16 vectorized cast & persistent O(1) BF16 weight cache (defined in kernels/common.cu)

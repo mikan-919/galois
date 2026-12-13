@@ -732,15 +732,19 @@ struct Opt2D {
     rows: usize,
     cols: usize,
     use_normuon: bool,
+    m_is_bf16: bool,
 }
 impl Opt2D {
     fn new(rows: usize, cols: usize, use_normuon: bool) -> Self {
+        let m_is_bf16 = use_normuon && cfg!(feature = "cuda") && backend::is_fast_gemm();
+        let m_words = if m_is_bf16 { (rows * cols + 1) / 2 } else { rows * cols };
         Self {
-            m: Buf::zeros(rows * cols),
+            m: Buf::zeros(m_words),
             v: Buf::zeros(if use_normuon { rows } else { rows * cols }),
             rows,
             cols,
             use_normuon,
+            m_is_bf16,
         }
     }
     #[allow(dead_code)]
@@ -1495,21 +1499,25 @@ impl FlagshipTrunkBlock {
 
         let df2 = backend::rmsnorm_backward(&tp.f2, &self.post_norm2, dx_out, &mut g.post_norm2, rows, d, 1e-6);
         let dh2 = if let Some(ref u_b) = tp.u_bf16 {
-            backend::ffn_relu2_nores_bwd_bf16(
+            backend::ffn_relu2_nores_bwd_bf16_ex(
                 &df2, &tp.h2, u_b, &self.ffn_w1, &self.ffn_w2,
-                &mut g.ffn_w1, &mut g.ffn_w2, rows, d, self.ffn_d,
+                &mut g.ffn_w1, &mut g.ffn_w2, rows, d, self.ffn_d, g.bf16_heavy,
             )
         } else {
-            let df_act = backend::linear_backward(&df2, tp.f_act.as_ref().unwrap(), &self.ffn_w2, &mut g.ffn_w2, rows, self.ffn_d, d);
+            let df_act = backend::linear_backward_opt_bf16g(
+                &df2, tp.f_act.as_ref().unwrap(), &self.ffn_w2, &mut g.ffn_w2, rows, self.ffn_d, d, g.bf16_heavy,
+            );
             let df1 = backend::relu2_backward(tp.f1.as_ref().unwrap(), &df_act);
-            backend::linear_backward(&df1, &tp.h2, &self.ffn_w1, &mut g.ffn_w1, rows, d, self.ffn_d)
+            backend::linear_backward_opt_bf16g(&df1, &tp.h2, &self.ffn_w1, &mut g.ffn_w1, rows, d, self.ffn_d, g.bf16_heavy)
         };
         let dx_mid_n = backend::rmsnorm_backward(&tp.x_mid, &self.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx_mid = backend::axpy(dx_out, &dx_mid_n, 1.0);
 
         let o_in_d = if self.is_moe { d + d / 2 } else { d };
         let do_proj = backend::rmsnorm_backward(&tp.o_proj, &self.post_norm1, &dx_mid, &mut g.post_norm1, rows, d, 1e-6);
-        let dy_comb = backend::linear_backward(&do_proj, &tp.y_comb, &self.o_w, &mut g.o_w, rows, o_in_d, d);
+        let dy_comb = backend::linear_backward_opt_bf16g(
+            &do_proj, &tp.y_comb, &self.o_w, &mut g.o_w, rows, o_in_d, d, g.bf16_heavy,
+        );
 
         let dh1 = match &tp.mixer_tape {
             TrunkMixerTape::Swa { q_pre, k_pre, v_pre, q_attn, k_attn, o_attn, lse } => {
@@ -1524,7 +1532,9 @@ impl FlagshipTrunkBlock {
                     k_pre, self.swa_kn.as_ref().unwrap(), &dk, g.swa_kn.as_mut().unwrap(), rows * nh, hd, 1e-6,
                 );
                 let dqkv = backend::qkv_merge(&dq_pre, &dk_pre, &dv, rows, d);
-                backend::linear_backward(&dqkv, &tp.h1, self.swa_qkv.as_ref().unwrap(), g.swa_qkv.as_mut().unwrap(), rows, d, 3 * d)
+                backend::linear_backward_opt_bf16g(
+                    &dqkv, &tp.h1, self.swa_qkv.as_ref().unwrap(), g.swa_qkv.as_mut().unwrap(), rows, d, 3 * d, g.bf16_heavy,
+                )
             }
             TrunkMixerTape::MesMoe {
                 d_kv, h_kv, hd_kv, d_tpr, h_tpr,
@@ -1611,7 +1621,8 @@ impl FlagshipTrunkBlock {
                         (&dbeta_kv_routed, *h_kv), (&dgloc, *h_kv), (&dgglb, *h_kv),
                         (&dproj_tpr, 5 * *d_tpr), (&dgates_tpr, 2 * *h_tpr), (&dgv_tpr, 2 * *h_tpr), (&dz_fam, 1),
                     ];
-                    backend::multi_linear_bwd_bf16(&tp.h1, &mut wg, &douts, &mut dh, 0.0, rows, d);
+                    let dw_mask = if g.bf16_heavy { (1u32 << 0) | (1u32 << 4) } else { 0u32 };
+                    backend::multi_linear_bwd_bf16_ex(&tp.h1, &mut wg, &douts, &mut dh, 0.0, rows, d, dw_mask);
                     dh
                 } else {
                     let dqkv_kv_g = backend::qkv_merge(&dq_pre_kv_g, &dk_pre_kv_g, &dv_kv_g, rows, *d_kv);
@@ -1672,6 +1683,7 @@ struct TrunkBlockTape {
 }
 
 struct TrunkBlockGrads {
+    bf16_heavy: bool,
     norm1: Buf, post_norm1: Buf, norm2: Buf, post_norm2: Buf,
     swa_qkv: Option<Buf>, swa_qn: Option<Buf>, swa_kn: Option<Buf>,
     kv_qkv: Option<Buf>, kv_qn: Option<Buf>, kv_kn: Option<Buf>,
@@ -1682,22 +1694,56 @@ struct TrunkBlockGrads {
 }
 
 impl TrunkBlockGrads {
-    fn new(b: &FlagshipTrunkBlock) -> Self {
+    fn new_ex(b: &FlagshipTrunkBlock, bf16_heavy: bool) -> Self {
         let zb = |opt: &Option<Buf>| opt.as_ref().map(|x| Buf::zeros(x.len()));
+        let zb_h = |opt: &Option<Buf>| {
+            opt.as_ref().map(|x| Buf::zeros(if bf16_heavy { (x.len() + 1) / 2 } else { x.len() }))
+        };
+        let z_h = |n: usize| Buf::zeros(if bf16_heavy { (n + 1) / 2 } else { n });
         Self {
+            bf16_heavy,
             norm1: Buf::zeros(b.norm1.len()),
             post_norm1: Buf::zeros(b.post_norm1.len()),
             norm2: Buf::zeros(b.norm2.len()),
             post_norm2: Buf::zeros(b.post_norm2.len()),
-            swa_qkv: zb(&b.swa_qkv), swa_qn: zb(&b.swa_qn), swa_kn: zb(&b.swa_kn),
-            kv_qkv: zb(&b.kv_qkv), kv_qn: zb(&b.kv_qn), kv_kn: zb(&b.kv_kn),
+            swa_qkv: zb_h(&b.swa_qkv), swa_qn: zb(&b.swa_qn), swa_kn: zb(&b.swa_kn),
+            kv_qkv: zb_h(&b.kv_qkv), kv_qn: zb(&b.kv_qn), kv_kn: zb(&b.kv_kn),
             kv_beta: zb(&b.kv_beta), kv_gloc: zb(&b.kv_gloc), kv_gglb: zb(&b.kv_gglb),
-            tpr_main: zb(&b.tpr_main), tpr_gates: zb(&b.tpr_gates), tpr_qaks: zb(&b.tpr_qaks),
+            tpr_main: zb_h(&b.tpr_main), tpr_gates: zb(&b.tpr_gates), tpr_qaks: zb(&b.tpr_qaks),
             r_wfam: zb(&b.r_wfam), r_bfam: zb(&b.r_bfam), r_wkv_sh: zb(&b.r_wkv_sh), r_wtpr_sh: zb(&b.r_wtpr_sh),
-            o_w: Buf::zeros(b.o_w.len()),
-            ffn_w1: Buf::zeros(b.ffn_w1.len()),
-            ffn_w2: Buf::zeros(b.ffn_w2.len()),
+            o_w: z_h(b.o_w.len()),
+            ffn_w1: z_h(b.ffn_w1.len()),
+            ffn_w2: z_h(b.ffn_w2.len()),
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn push_norm_descs(&self, b: &FlagshipTrunkBlock, ptrs: &mut Vec<*const f32>, lens: &mut Vec<i32>) {
+        let p_f32 = |buf: &Buf, ptrs: &mut Vec<*const f32>, lens: &mut Vec<i32>| {
+            ptrs.push(buf.as_ptr());
+            lens.push(buf.len() as i32);
+        };
+        let p_h = |buf: &Buf, true_n: usize, ptrs: &mut Vec<*const f32>, lens: &mut Vec<i32>| {
+            ptrs.push(buf.as_ptr());
+            lens.push(if self.bf16_heavy { -(true_n as i32) } else { buf.len() as i32 });
+        };
+        for x in [&self.norm1, &self.post_norm1, &self.norm2, &self.post_norm2] {
+            p_f32(x, ptrs, lens);
+        }
+        if let (Some(g), Some(w)) = (&self.swa_qkv, &b.swa_qkv) { p_h(g, w.len(), ptrs, lens); }
+        for opt in [
+            &self.swa_qn, &self.swa_kn, &self.kv_qn, &self.kv_kn,
+            &self.kv_beta, &self.kv_gloc, &self.kv_gglb,
+            &self.tpr_gates, &self.tpr_qaks,
+            &self.r_wfam, &self.r_bfam, &self.r_wkv_sh, &self.r_wtpr_sh,
+        ] {
+            if let Some(ref x) = opt { p_f32(x, ptrs, lens); }
+        }
+        if let (Some(g), Some(w)) = (&self.kv_qkv, &b.kv_qkv) { p_h(g, w.len(), ptrs, lens); }
+        if let (Some(g), Some(w)) = (&self.tpr_main, &b.tpr_main) { p_h(g, w.len(), ptrs, lens); }
+        p_h(&self.o_w, b.o_w.len(), ptrs, lens);
+        p_h(&self.ffn_w1, b.ffn_w1.len(), ptrs, lens);
+        p_h(&self.ffn_w2, b.ffn_w2.len(), ptrs, lens);
     }
 
     #[allow(dead_code)]
@@ -3054,6 +3100,8 @@ struct NorMuonBatchGroup {
     cols: usize,
     lr: f32,
     wd: f32,
+    g_is_bf16: bool,
+    m_is_bf16: bool,
     p_ptrs: Vec<*mut f32>,
     g_ptrs: Vec<*const f32>,
     m_ptrs: Vec<*mut f32>,
@@ -3097,12 +3145,19 @@ impl FlagshipOptScratch {
 
     #[inline]
     fn push_2d(&mut self, o: &mut Opt2D, p: &mut Buf, g: &Buf, lr: f32, wd: f32, mode: i32) {
+        self.push_2d_ex(o, p, g, lr, wd, mode, false);
+    }
+
+    #[inline]
+    fn push_2d_ex(&mut self, o: &mut Opt2D, p: &mut Buf, g: &Buf, lr: f32, wd: f32, mode: i32, g_is_bf16: bool) {
         if o.use_normuon && mode == 0 {
             let nm_lr = lr * 6.0;
             let lr_bits = nm_lr.to_bits();
             let wd_bits = wd.to_bits();
+            let m_bf16 = o.m_is_bf16;
             if let Some(grp) = self.nm_groups.iter_mut().find(|x| {
                 x.rows == o.rows && x.cols == o.cols && x.lr.to_bits() == lr_bits && x.wd.to_bits() == wd_bits
+                    && x.g_is_bf16 == g_is_bf16 && x.m_is_bf16 == m_bf16
             }) {
                 grp.p_ptrs.push(p.as_mut_ptr());
                 grp.g_ptrs.push(g.as_ptr());
@@ -3114,6 +3169,8 @@ impl FlagshipOptScratch {
                     cols: o.cols,
                     lr: nm_lr,
                     wd,
+                    g_is_bf16,
+                    m_is_bf16: m_bf16,
                     p_ptrs: vec![p.as_mut_ptr()],
                     g_ptrs: vec![g.as_ptr()],
                     m_ptrs: vec![o.m.as_mut_ptr()],
@@ -3143,19 +3200,20 @@ impl FlagshipOptScratch {
     }
 
     fn push_trunk(&mut self, o: &mut TrunkBlockOpt, b: &mut FlagshipTrunkBlock, g: &TrunkBlockGrads, lr: f32, wd: f32) {
+        let gh = g.bf16_heavy;
         self.push_1d(&mut o.norm1, &mut b.norm1, &g.norm1, lr, 0.0, 0);
         self.push_1d(&mut o.post_norm1, &mut b.post_norm1, &g.post_norm1, lr, 0.0, 0);
         self.push_1d(&mut o.norm2, &mut b.norm2, &g.norm2, lr, 0.0, 0);
         self.push_1d(&mut o.post_norm2, &mut b.post_norm2, &g.post_norm2, lr, 0.0, 0);
         if !b.is_moe {
-            self.push_2d(o.swa_qkv.as_mut().unwrap(), b.swa_qkv.as_mut().unwrap(), g.swa_qkv.as_ref().unwrap(), lr, wd, 0);
-            self.push_2d(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0);
+            self.push_2d_ex(o.swa_qkv.as_mut().unwrap(), b.swa_qkv.as_mut().unwrap(), g.swa_qkv.as_ref().unwrap(), lr, wd, 0, gh);
+            self.push_2d_ex(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0, gh);
             self.push_1d(o.swa_qn.as_mut().unwrap(), b.swa_qn.as_mut().unwrap(), g.swa_qn.as_ref().unwrap(), lr, 0.0, 0);
             self.push_1d(o.swa_kn.as_mut().unwrap(), b.swa_kn.as_mut().unwrap(), g.swa_kn.as_ref().unwrap(), lr, 0.0, 0);
         } else {
-            self.push_2d(o.kv_qkv.as_mut().unwrap(), b.kv_qkv.as_mut().unwrap(), g.kv_qkv.as_ref().unwrap(), lr, wd, 0);
-            self.push_2d(o.tpr_main.as_mut().unwrap(), b.tpr_main.as_mut().unwrap(), g.tpr_main.as_ref().unwrap(), lr, wd, 0);
-            self.push_2d(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0);
+            self.push_2d_ex(o.kv_qkv.as_mut().unwrap(), b.kv_qkv.as_mut().unwrap(), g.kv_qkv.as_ref().unwrap(), lr, wd, 0, gh);
+            self.push_2d_ex(o.tpr_main.as_mut().unwrap(), b.tpr_main.as_mut().unwrap(), g.tpr_main.as_ref().unwrap(), lr, wd, 0, gh);
+            self.push_2d_ex(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0, gh);
             self.push_1d(o.kv_qn.as_mut().unwrap(), b.kv_qn.as_mut().unwrap(), g.kv_qn.as_ref().unwrap(), lr, 0.0, 0);
             self.push_1d(o.kv_kn.as_mut().unwrap(), b.kv_kn.as_mut().unwrap(), g.kv_kn.as_ref().unwrap(), lr, 0.0, 0);
             self.push_2d(o.kv_beta.as_mut().unwrap(), b.kv_beta.as_mut().unwrap(), g.kv_beta.as_ref().unwrap(), lr, wd, 0);
@@ -3168,8 +3226,8 @@ impl FlagshipOptScratch {
             self.push_1d(o.r_wkv_sh.as_mut().unwrap(), b.r_wkv_sh.as_mut().unwrap(), g.r_wkv_sh.as_ref().unwrap(), lr * 2.0, 0.0, 0);
             self.push_1d(o.r_wtpr_sh.as_mut().unwrap(), b.r_wtpr_sh.as_mut().unwrap(), g.r_wtpr_sh.as_ref().unwrap(), lr * 2.0, 0.0, 0);
         }
-        self.push_2d(&mut o.ffn_w1, &mut b.ffn_w1, &g.ffn_w1, lr, wd, 0);
-        self.push_2d(&mut o.ffn_w2, &mut b.ffn_w2, &g.ffn_w2, lr, wd, 0);
+        self.push_2d_ex(&mut o.ffn_w1, &mut b.ffn_w1, &g.ffn_w1, lr, wd, 0, gh);
+        self.push_2d_ex(&mut o.ffn_w2, &mut b.ffn_w2, &g.ffn_w2, lr, wd, 0, gh);
     }
 }
 
@@ -3212,6 +3270,7 @@ pub struct FlagshipTrainer {
     pub last_m2_step: usize,
     last_did_route1_sup: bool,
     last_did_route2_sup: bool,
+    bf16_heavy_g: bool,
     pub step: usize,
 
     g_emb: Buf,
@@ -3303,6 +3362,9 @@ impl FlagshipTrainer {
         let ks = model.cfg.dechunk_slots;
         let is_ms = model.cfg.is_multiscale();
 
+        let bf16_heavy_g = use_nm && cfg!(feature = "cuda") && backend::is_fast_gemm();
+        let z_heavy = |n: usize| Buf::zeros(if bf16_heavy_g { (n + 1) / 2 } else { n });
+
         let g_emb = Buf::zeros(model.tok_emb.len());
         let g_engram_tables = model.engram_tables.iter().map(|t| Buf::zeros(t.len())).collect();
         let g_enc = LocalGrads::new(&model.enc_block);
@@ -3314,9 +3376,9 @@ impl FlagshipTrainer {
         let g_span_gate = Buf::zeros(ds1);
         let g_pool_norm = Buf::zeros(dl);
         let g_pool_scale = Buf::zeros(dl);
-        let g_w_up = Buf::zeros(model.w_up.len());
+        let g_w_up = z_heavy(model.w_up.len());
 
-        let g_mid_enc = model.mid_enc_blocks.iter().map(TrunkBlockGrads::new).collect();
+        let g_mid_enc = model.mid_enc_blocks.iter().map(|b| TrunkBlockGrads::new_ex(b, bf16_heavy_g)).collect();
         let g_route2_norm = model.route2_norm.as_ref().map(|b| Buf::zeros(b.len()));
         let g_w_route2 = model.w_route2.as_ref().map(|b| Buf::zeros(b.len()));
         let g_span2_tables = model.span2_tables.iter().map(|t| Buf::zeros(t.len())).collect();
@@ -3324,16 +3386,16 @@ impl FlagshipTrainer {
         let g_span2_gate = model.span2_gate.as_ref().map(|b| Buf::zeros(b.len()));
         let g_pool2_norm = model.pool2_norm.as_ref().map(|b| Buf::zeros(b.len()));
         let g_pool2_scale = model.pool2_scale.as_ref().map(|b| Buf::zeros(b.len()));
-        let g_w_up2 = model.w_up2.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_w_up2 = model.w_up2.as_ref().map(|b| z_heavy(b.len()));
 
-        let g_trunk = model.trunk_blocks.iter().map(TrunkBlockGrads::new).collect();
+        let g_trunk = model.trunk_blocks.iter().map(|b| TrunkBlockGrads::new_ex(b, bf16_heavy_g)).collect();
 
-        let g_w_down2 = model.w_down2.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_w_down2 = model.w_down2.as_ref().map(|b| z_heavy(b.len()));
         let g_coarse_scale2 = model.coarse_scale2.as_ref().map(|b| Buf::zeros(b.len()));
         let g_chunk2_pos_emb = model.chunk2_pos_emb.as_ref().map(|b| Buf::zeros(b.len()));
-        let g_mid_dec = model.mid_dec_blocks.iter().map(TrunkBlockGrads::new).collect();
+        let g_mid_dec = model.mid_dec_blocks.iter().map(|b| TrunkBlockGrads::new_ex(b, bf16_heavy_g)).collect();
 
-        let g_w_down = Buf::zeros(model.w_down.len());
+        let g_w_down = z_heavy(model.w_down.len());
         let g_coarse_scale = Buf::zeros(dl);
         let g_chunk_pos_emb = Buf::zeros(model.chunk_pos_emb.len());
         let g_dec = model.dec_blocks.iter().map(LocalGrads::new).collect();
@@ -3394,6 +3456,7 @@ impl FlagshipTrainer {
             last_m2_step: 64,
             last_did_route1_sup: false,
             last_did_route2_sup: false,
+            bf16_heavy_g,
             step: 0,
             g_emb, g_engram_tables, g_enc, g_aux_norm, g_w_aux, g_w_route1,
             g_span_tables, g_w_span_proj, g_span_gate, g_pool_norm, g_pool_scale, g_w_up,
@@ -3921,8 +3984,8 @@ impl FlagshipTrainer {
 
         let mut d_c1_bar_dl = Buf::zeros(total_m1 * ks * dl);
         backend::scatter_add_rows(&d_c1_full, &subslot_idx, &mut d_c1_bar_dl, dl);
-        let d_c1_bar = backend::linear_backward(
-            &d_c1_bar_dl, &c1_bar, &self.model.w_down, &mut self.g_w_down, total_m1, ds1, ks * dl,
+        let d_c1_bar = backend::linear_backward_opt_bf16g(
+            &d_c1_bar_dl, &c1_bar, &self.model.w_down, &mut self.g_w_down, total_m1, ds1, ks * dl, self.bf16_heavy_g,
         );
         let (dc1_out, _dp1) = backend::hnet_ema_bwd(
             &c1_out, &c1_bar, &p1_buf, &route1.seq_offs, &d_c1_bar, batch, total_m1, ds1,
@@ -3963,9 +4026,9 @@ impl FlagshipTrainer {
 
             let mut d_c2_bar_dm = Buf::zeros(total_m2 * ks2 * dm);
             backend::scatter_add_rows(&d_c2_full, &ms.subslot2_idx, &mut d_c2_bar_dm, dm);
-            let d_c2_bar = backend::linear_backward(
+            let d_c2_bar = backend::linear_backward_opt_bf16g(
                 &d_c2_bar_dm, &ms.c2_bar, self.model.w_down2.as_ref().unwrap(),
-                self.g_w_down2.as_mut().unwrap(), total_m2, dt, ks2 * dm,
+                self.g_w_down2.as_mut().unwrap(), total_m2, dt, ks2 * dm, self.bf16_heavy_g,
             );
             let (mut dc2_cur, _dp2) = backend::hnet_ema_bwd(
                 &ms.c2_out, &ms.c2_bar, &ms.p2_buf, &ms.route2.seq2_offs, &d_c2_bar, batch, total_m2, dt,
@@ -4000,9 +4063,9 @@ impl FlagshipTrainer {
             backend::scatter_add_rows(&dsp2_0, &ms.route2.span2_h0, &mut self.g_span2_tables[0], self.model.cfg.span_hd);
             backend::scatter_add_rows(&dsp2_1, &ms.route2.span2_h1, &mut self.g_span2_tables[1], self.model.cfg.span_hd);
 
-            let dc2_mid = backend::linear_backward(
+            let dc2_mid = backend::linear_backward_opt_bf16g(
                 &dc2_up, &ms.c2_mid, self.model.w_up2.as_ref().unwrap(),
-                self.g_w_up2.as_mut().unwrap(), total_m2, dm, dt,
+                self.g_w_up2.as_mut().unwrap(), total_m2, dm, dt, self.bf16_heavy_g,
             );
             let dc2_pool_norm = backend::vec_scale_bwd(
                 &ms.c2_pool_norm, self.model.pool2_scale.as_ref().unwrap(), &dc2_mid,
@@ -4070,7 +4133,9 @@ impl FlagshipTrainer {
         backend::scatter_add_rows(&ds0, &route1.span_h0, &mut self.g_span_tables[0], self.model.cfg.span_hd);
         backend::scatter_add_rows(&ds1_h, &route1.span_h1, &mut self.g_span_tables[1], self.model.cfg.span_hd);
 
-        let dc1_byte = backend::linear_backward(&dc1_up, &c1_byte, &self.model.w_up, &mut self.g_w_up, total_m1, dl, ds1);
+        let dc1_byte = backend::linear_backward_opt_bf16g(
+            &dc1_up, &c1_byte, &self.model.w_up, &mut self.g_w_up, total_m1, dl, ds1, self.bf16_heavy_g,
+        );
         let dc1_pool_norm = backend::vec_scale_bwd(
             &c1_pool_norm, &self.model.pool_scale, &dc1_byte, &mut self.g_pool_scale, total_m1, dl,
         );
@@ -4106,33 +4171,50 @@ impl FlagshipTrainer {
         {
             self.opt_scratch.clear_step();
             {
-                let mut main_g: Vec<&Buf> = Vec::with_capacity(512);
-                main_g.push(&self.g_emb);
-                for g in &self.g_engram_tables { main_g.push(g); }
-                for g in &self.g_span_tables { main_g.push(g); }
-                for g in &self.g_span2_tables { main_g.push(g); }
-                self.g_enc.collect(&mut main_g);
+                let gh = self.bf16_heavy_g;
+                let mut main_f32: Vec<&Buf> = Vec::with_capacity(256);
+                main_f32.push(&self.g_emb);
+                for g in &self.g_engram_tables { main_f32.push(g); }
+                for g in &self.g_span_tables { main_f32.push(g); }
+                for g in &self.g_span2_tables { main_f32.push(g); }
+                self.g_enc.collect(&mut main_f32);
                 if !self.decouple_aux_opt {
-                    main_g.extend([&self.g_aux_norm, &self.g_w_aux]);
+                    main_f32.extend([&self.g_aux_norm, &self.g_w_aux]);
                 }
-                main_g.extend([
+                main_f32.extend([
                     &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
-                    &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
+                    &self.g_coarse_scale, &self.g_chunk_pos_emb,
                 ]);
-                for mg in &self.g_mid_enc { mg.collect(&mut main_g); }
                 for opt in [
                     &self.g_w_span2_proj, &self.g_span2_gate, &self.g_pool2_norm, &self.g_pool2_scale,
-                    &self.g_w_up2, &self.g_w_down2, &self.g_coarse_scale2, &self.g_chunk2_pos_emb,
+                    &self.g_coarse_scale2, &self.g_chunk2_pos_emb,
                 ] {
-                    if let Some(ref b) = opt { main_g.push(b); }
+                    if let Some(ref b) = opt { main_f32.push(b); }
                 }
-                for tg in &self.g_trunk { tg.collect(&mut main_g); }
-                for mg in &self.g_mid_dec { mg.collect(&mut main_g); }
-                for dg in &self.g_dec { dg.collect(&mut main_g); }
-                main_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
-                for b in main_g {
+                for dg in &self.g_dec { dg.collect(&mut main_f32); }
+                main_f32.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
+                for b in main_f32 {
                     self.opt_scratch.main_g_ptrs.push(b.as_ptr());
                     self.opt_scratch.main_g_lens.push(b.len() as i32);
+                }
+                for (gb, wb) in [(&self.g_w_up, &self.model.w_up), (&self.g_w_down, &self.model.w_down)] {
+                    self.opt_scratch.main_g_ptrs.push(gb.as_ptr());
+                    self.opt_scratch.main_g_lens.push(if gh { -(wb.len() as i32) } else { gb.len() as i32 });
+                }
+                for (g_opt, w_opt) in [(&self.g_w_up2, &self.model.w_up2), (&self.g_w_down2, &self.model.w_down2)] {
+                    if let (Some(gb), Some(wb)) = (g_opt, w_opt) {
+                        self.opt_scratch.main_g_ptrs.push(gb.as_ptr());
+                        self.opt_scratch.main_g_lens.push(if gh { -(wb.len() as i32) } else { gb.len() as i32 });
+                    }
+                }
+                for (mg, mb) in self.g_mid_enc.iter().zip(&self.model.mid_enc_blocks) {
+                    mg.push_norm_descs(mb, &mut self.opt_scratch.main_g_ptrs, &mut self.opt_scratch.main_g_lens);
+                }
+                for (tg, tb) in self.g_trunk.iter().zip(&self.model.trunk_blocks) {
+                    tg.push_norm_descs(tb, &mut self.opt_scratch.main_g_ptrs, &mut self.opt_scratch.main_g_lens);
+                }
+                for (mg, mb) in self.g_mid_dec.iter().zip(&self.model.mid_dec_blocks) {
+                    mg.push_norm_descs(mb, &mut self.opt_scratch.main_g_ptrs, &mut self.opt_scratch.main_g_lens);
                 }
                 if self.decouple_aux_opt {
                     self.opt_scratch.aux_g_ptrs.extend([self.g_aux_norm.as_ptr(), self.g_w_aux.as_ptr()]);
@@ -4172,11 +4254,12 @@ impl FlagshipTrainer {
                 sc.push_1d(&mut self.o_w_route1, &mut self.model.w_route1, &self.g_w_route1, lr * 5.0, 0.01, 2);
             }
 
+            let gh = self.bf16_heavy_g;
             sc.push_2d(&mut self.o_w_span_proj, &mut self.model.w_span_proj, &self.g_w_span_proj, lr, wd, 0);
             sc.push_1d(&mut self.o_span_gate, &mut self.model.span_gate, &self.g_span_gate, lr, 0.0, 0);
             sc.push_1d(&mut self.o_pool_norm, &mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, 0);
             sc.push_1d(&mut self.o_pool_scale, &mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, 0);
-            sc.push_2d(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr, wd, 0);
+            sc.push_2d_ex(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr, wd, 0, gh);
 
             if self.model.cfg.is_multiscale() {
                 for i in 0..self.model.mid_enc_blocks.len() {
@@ -4220,17 +4303,17 @@ impl FlagshipTrainer {
                     self.g_pool2_scale.as_ref().unwrap(),
                     lr, 0.0, 0,
                 );
-                sc.push_2d(
+                sc.push_2d_ex(
                     self.o_w_up2.as_mut().unwrap(),
                     self.model.w_up2.as_mut().unwrap(),
                     self.g_w_up2.as_ref().unwrap(),
-                    lr, wd, 0,
+                    lr, wd, 0, gh,
                 );
-                sc.push_2d(
+                sc.push_2d_ex(
                     self.o_w_down2.as_mut().unwrap(),
                     self.model.w_down2.as_mut().unwrap(),
                     self.g_w_down2.as_ref().unwrap(),
-                    lr, wd, 0,
+                    lr, wd, 0, gh,
                 );
                 sc.push_1d(
                     self.o_coarse_scale2.as_mut().unwrap(),
@@ -4249,7 +4332,7 @@ impl FlagshipTrainer {
                 }
             }
 
-            sc.push_2d(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr, wd, 0);
+            sc.push_2d_ex(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr, wd, 0, gh);
             sc.push_1d(&mut self.o_coarse_scale, &mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, 0);
             sc.push_1d(&mut self.o_chunk_pos_emb, &mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, 0);
 
@@ -4278,7 +4361,7 @@ impl FlagshipTrainer {
             );
             for grp in &sc.nm_groups {
                 if !grp.p_ptrs.is_empty() {
-                    backend::normuon_step_batched_clipped(
+                    backend::normuon_step_batched_clipped_ex(
                         &grp.p_ptrs,
                         &grp.g_ptrs,
                         &grp.m_ptrs,
@@ -4291,6 +4374,8 @@ impl FlagshipTrainer {
                         norm_sq_dev,
                         grad_scale,
                         max_grad_norm,
+                        grp.g_is_bf16,
+                        grp.m_is_bf16,
                     );
                 }
             }

@@ -1304,14 +1304,33 @@ pub fn normuon_step_batched_clipped(
     rows: usize, cols: usize, lr: f32, wd: f32, step: usize,
     norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
 ) {
+    normuon_step_batched_clipped_ex(
+        p_ptrs, g_ptrs, m_ptrs, v_ptrs, rows, cols, lr, wd, step,
+        norm_sq_dev_ptr, grad_scale, max_grad_norm, false, false,
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn normuon_step_batched_clipped_ex(
+    p_ptrs: &[*mut f32], g_ptrs: &[*const f32], m_ptrs: &[*mut f32], v_ptrs: &[*mut f32],
+    rows: usize, cols: usize, lr: f32, wd: f32, step: usize,
+    norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+    g_is_bf16: bool, m_is_bf16: bool,
+) {
     if p_ptrs.is_empty() { return; }
     let (beta1, beta2) = (0.95f32, 0.95f32);
     let bc2 = 1.0 - beta2.powi(step.max(1) as i32);
     unsafe {
-        ffi::galois_cuda_normuon_batched_clipped_f32(
-            p_ptrs.as_ptr(), g_ptrs.as_ptr(), m_ptrs.as_ptr(), v_ptrs.as_ptr(),
+        ffi::galois_cuda_normuon_batched_clipped_ex(
+            p_ptrs.as_ptr(),
+            g_ptrs.as_ptr() as *const *const _,
+            m_ptrs.as_ptr() as *const *mut _,
+            v_ptrs.as_ptr(),
             p_ptrs.len() as i32, rows as i32, cols as i32, lr, beta1, beta2, wd, bc2,
             norm_sq_dev_ptr, grad_scale, max_grad_norm,
+            i32::from(g_is_bf16), i32::from(m_is_bf16),
         );
     }
 }

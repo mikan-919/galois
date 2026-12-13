@@ -683,29 +683,57 @@ pub fn ffn_relu2_nores_fwd_bf16(h2: &Buf, w1: &Buf, w2: &Buf, rows: usize, d: us
     }
 }
 
+pub fn linear_backward_opt_bf16g(
+    dy: &Buf, x: &Buf, w: &Buf, dw: &mut Buf, m: usize, k: usize, n: usize, dw_is_bf16: bool,
+) -> Buf {
+    #[cfg(feature = "cuda")]
+    if dw_is_bf16 {
+        let mut dx = Buf::uninit(m * k);
+        unsafe {
+            ffi::galois_cuda_linear_bwd_bf16g(
+                dy.as_ptr(), x.as_ptr(), w.as_ptr(), dx.as_mut_ptr(),
+                dw.as_mut_ptr() as *mut _, m as i32, k as i32, n as i32,
+            );
+        }
+        return dx;
+    }
+    let _ = dw_is_bf16;
+    super::linear_backward(dy, x, w, dw, m, k, n)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn ffn_relu2_nores_bwd_bf16(
+pub fn ffn_relu2_nores_bwd_bf16_ex(
     df2: &Buf, h2: &Buf, u: &Buf, w1: &Buf, w2: &Buf,
-    gw1: &mut Buf, gw2: &mut Buf, rows: usize, d: usize, w: usize,
+    gw1: &mut Buf, gw2: &mut Buf, rows: usize, d: usize, w: usize, gw_is_bf16: bool,
 ) -> Buf {
     #[cfg(feature = "cuda")]
     {
         let mut dh2 = Buf::uninit(rows * d);
         unsafe {
-            ffi::galois_cuda_ffn_relu2_nores_bwd_bf16(
+            ffi::galois_cuda_ffn_relu2_nores_bwd_bf16_ex(
                 df2.as_ptr(), h2.as_ptr(), u.as_ptr() as *const _, w1.as_ptr(), w2.as_ptr(),
-                dh2.as_mut_ptr(), gw1.as_mut_ptr(), gw2.as_mut_ptr(), rows as i32, d as i32, w as i32,
+                dh2.as_mut_ptr(), gw1.as_mut_ptr() as *mut _, gw2.as_mut_ptr() as *mut _,
+                rows as i32, d as i32, w as i32, i32::from(gw_is_bf16),
             );
         }
         dh2
     }
     #[cfg(not(feature = "cuda"))]
     {
+        let _ = gw_is_bf16;
         let fa = super::relu2(u);
         let dfa = super::linear_backward(df2, &fa, w2, gw2, rows, w, d);
         let df1 = super::relu2_backward(u, &dfa);
         super::linear_backward(&df1, h2, w1, gw1, rows, d, w)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_relu2_nores_bwd_bf16(
+    df2: &Buf, h2: &Buf, u: &Buf, w1: &Buf, w2: &Buf,
+    gw1: &mut Buf, gw2: &mut Buf, rows: usize, d: usize, w: usize,
+) -> Buf {
+    ffn_relu2_nores_bwd_bf16_ex(df2, h2, u, w1, w2, gw1, gw2, rows, d, w, false)
 }
 
 pub fn rmsnorm_add(x: &Buf, w: &Buf, residual: &Buf, rows: usize, dim: usize, eps: f32) -> Buf {
@@ -766,6 +794,14 @@ pub fn multi_linear_bwd_bf16(
     x: &Buf, wg: &mut [(&Buf, &mut Buf, usize)], douts: &[(&Buf, usize)],
     dx: &mut Buf, dx_beta: f32, rows: usize, in_d: usize,
 ) {
+    multi_linear_bwd_bf16_ex(x, wg, douts, dx, dx_beta, rows, in_d, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn multi_linear_bwd_bf16_ex(
+    x: &Buf, wg: &mut [(&Buf, &mut Buf, usize)], douts: &[(&Buf, usize)],
+    dx: &mut Buf, dx_beta: f32, rows: usize, in_d: usize, dw_bf16_mask: u32,
+) {
     #[cfg(feature = "cuda")]
     {
         let (mut wp, mut dwp, mut wd) = ([core::ptr::null(); 12], [core::ptr::null_mut(); 12], [0i32; 12]);
@@ -773,14 +809,16 @@ pub fn multi_linear_bwd_bf16(
         for (i, (w, dw, d)) in wg.iter_mut().enumerate() { wp[i] = w.as_ptr(); dwp[i] = dw.as_mut_ptr(); wd[i] = *d as i32; }
         for (j, (db, d)) in douts.iter().enumerate() { dop[j] = db.as_ptr(); dod[j] = *d as i32; }
         unsafe {
-            ffi::galois_cuda_multi_linear_bwd_bf16(
+            ffi::galois_cuda_multi_linear_bwd_bf16_ex(
                 x.as_ptr(), wg.len() as i32, wp.as_ptr(), dwp.as_ptr(), wd.as_ptr(),
-                douts.len() as i32, dop.as_ptr(), dod.as_ptr(), dx.as_mut_ptr(), dx_beta, rows as i32, in_d as i32,
+                douts.len() as i32, dop.as_ptr(), dod.as_ptr(), dx.as_mut_ptr(), dx_beta,
+                rows as i32, in_d as i32, dw_bf16_mask,
             );
         }
     }
     #[cfg(not(feature = "cuda"))]
     {
+        let _ = dw_bf16_mask;
         if dx_beta == 0.0 {
             dx.data[..rows * in_d].fill(0.0);
         } else if (dx_beta - 1.0).abs() > 1e-8 {

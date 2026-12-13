@@ -188,7 +188,7 @@ struct Bf16WCacheEntry {
 
 static constexpr int    WCACHE_MAX_ENTRIES     = 1024;
 static constexpr size_t WCACHE_MAX_BYTES       = 1536ULL * 1024ULL * 1024ULL;
-static constexpr size_t WCACHE_VRAM_HIGH_WATER = 8200ULL * 1024ULL * 1024ULL;
+static constexpr size_t WCACHE_VRAM_HIGH_WATER = 7500ULL * 1024ULL * 1024ULL;
 static constexpr size_t WCACHE_MIN_ELEMS       = 1024ULL;
 
 static Bf16WCacheEntry g_wcache[WCACHE_MAX_ENTRIES];

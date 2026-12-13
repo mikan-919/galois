@@ -2108,18 +2108,35 @@ __global__ void k_multi_grad_norm2_f32(const MultiNormDesc* __restrict__ descs, 
     int base = (blk - d.start_blk) * MNORM_CHUNK;
     int end = base + MNORM_CHUNK;
     if (end > d.n) end = d.n;
-    const float* ptr = d.ptr;
     float acc = 0.0f;
-    if (((uintptr_t)ptr & 15ULL) == 0) {
-        int vec_end = end & ~3;
-        for (int i = base + (tid << 2); i < vec_end; i += 1024) {
-            float4 v = *reinterpret_cast<const float4*>(ptr + i);
-            acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    if (d._pad != 0) {
+        const __nv_bfloat16* p16 = reinterpret_cast<const __nv_bfloat16*>(d.ptr);
+        if (((uintptr_t)p16 & 7ULL) == 0) {
+            int vec_end = end & ~3;
+            for (int i = base + (tid << 2); i < vec_end; i += 1024) {
+                uint2 u = *reinterpret_cast<const uint2*>(p16 + i);
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                acc += f01.x * f01.x + f01.y * f01.y + f23.x * f23.x + f23.y * f23.y;
+            }
+            int tail = vec_end + tid;
+            if (tail < end) { float v = __bfloat162float(p16[tail]); acc += v * v; }
+        } else {
+            for (int i = base + tid; i < end; i += 256) { float v = __bfloat162float(p16[i]); acc += v * v; }
         }
-        int tail = vec_end + tid;
-        if (tail < end) { float v = ptr[tail]; acc += v * v; }
     } else {
-        for (int i = base + tid; i < end; i += 256) { float v = ptr[i]; acc += v * v; }
+        const float* ptr = d.ptr;
+        if (((uintptr_t)ptr & 15ULL) == 0) {
+            int vec_end = end & ~3;
+            for (int i = base + (tid << 2); i < vec_end; i += 1024) {
+                float4 v = *reinterpret_cast<const float4*>(ptr + i);
+                acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+            int tail = vec_end + tid;
+            if (tail < end) { float v = ptr[tail]; acc += v * v; }
+        } else {
+            for (int i = base + tid; i < end; i += 256) { float v = ptr[i]; acc += v * v; }
+        }
     }
     float bsum = block_reduce_sum(acc);
     if (tid == 0 && bsum != 0.0f) atomicAdd(&out_two_sq[d.is_aux], bsum);
@@ -2213,33 +2230,61 @@ __global__ void k_multi_adamw_f32(
     }
 }
 
-__global__ void k_muon_nesterov_norm_batched_vec_f32(
-    const float* const* __restrict__ g_ptrs, float* const* __restrict__ m_ptrs,
+template <bool G_BF16, bool M_BF16>
+__global__ void k_muon_nesterov_norm_batched_vec_ex(
+    const void* const* __restrict__ g_ptrs, void* const* __restrict__ m_ptrs,
     float* __restrict__ x_all, float* __restrict__ norm_sq_arr, int n, float beta1,
     const float* __restrict__ global_norm_sq_dev, float grad_scale, float max_grad_norm)
 {
     int b = blockIdx.y;
-    const float* g = g_ptrs[b]; float* m = m_ptrs[b]; float* x = x_all + (size_t)b * n;
+    const void* g_raw = g_ptrs[b]; void* m_raw = m_ptrs[b]; float* x = x_all + (size_t)b * n;
     const float gscale = compute_clipped_gscale(global_norm_sq_dev, grad_scale, max_grad_norm);
     const float ob1 = 1.0f - beta1;
     float acc = 0.0f;
-    if ((n & 3) == 0 && (((uintptr_t)g & 15ULL) == 0) && (((uintptr_t)m & 15ULL) == 0) && (((uintptr_t)x & 15ULL) == 0)) {
+    uintptr_t g_mask = G_BF16 ? 7ULL : 15ULL;
+    uintptr_t m_mask = M_BF16 ? 7ULL : 15ULL;
+    if ((n & 3) == 0 && (((uintptr_t)g_raw & g_mask) == 0) && (((uintptr_t)m_raw & m_mask) == 0) && (((uintptr_t)x & 15ULL) == 0)) {
         int n4 = n >> 2;
-        const float4* g4 = reinterpret_cast<const float4*>(g);
-        float4* m4 = reinterpret_cast<float4*>(m);
         float4* x4 = reinterpret_cast<float4*>(x);
         for (int i4 = blockIdx.x * blockDim.x + threadIdx.x; i4 < n4; i4 += gridDim.x * blockDim.x) {
-            float4 gv = g4[i4], mv = m4[i4], xv;
+            float4 gv, mv, xv;
+            if constexpr (G_BF16) {
+                uint2 u = reinterpret_cast<const uint2*>(g_raw)[i4];
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                gv = make_float4(f01.x, f01.y, f23.x, f23.y);
+            } else {
+                gv = reinterpret_cast<const float4*>(g_raw)[i4];
+            }
+            if constexpr (M_BF16) {
+                uint2 u = reinterpret_cast<const uint2*>(m_raw)[i4];
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                mv = make_float4(f01.x, f01.y, f23.x, f23.y);
+            } else {
+                mv = reinterpret_cast<const float4*>(m_raw)[i4];
+            }
             #define MN(L) do { float gi = gv.L * gscale; float mi = beta1 * mv.L + ob1 * gi; \
                 mv.L = mi; float xi = beta1 * mi + ob1 * gi; xv.L = xi; acc += xi * xi; } while (0)
             MN(x); MN(y); MN(z); MN(w);
             #undef MN
-            m4[i4] = mv; x4[i4] = xv;
+            if constexpr (M_BF16) {
+                __nv_bfloat162 b01 = __floats2bfloat162_rn(mv.x, mv.y);
+                __nv_bfloat162 b23 = __floats2bfloat162_rn(mv.z, mv.w);
+                reinterpret_cast<uint2*>(m_raw)[i4] = {*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23)};
+            } else {
+                reinterpret_cast<float4*>(m_raw)[i4] = mv;
+            }
+            x4[i4] = xv;
         }
     } else {
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-            float gi = g[i] * gscale, mi = beta1 * m[i] + ob1 * gi;
-            m[i] = mi; float xi = beta1 * mi + ob1 * gi; x[i] = xi; acc += xi * xi;
+            float gi = (G_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(g_raw)[i]) : reinterpret_cast<const float*>(g_raw)[i]) * gscale;
+            float mp = M_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m_raw)[i]) : reinterpret_cast<const float*>(m_raw)[i];
+            float mi = beta1 * mp + ob1 * gi;
+            if constexpr (M_BF16) reinterpret_cast<__nv_bfloat16*>(m_raw)[i] = __float2bfloat16_rn(mi);
+            else reinterpret_cast<float*>(m_raw)[i] = mi;
+            float xi = beta1 * mi + ob1 * gi; x[i] = xi; acc += xi * xi;
         }
     }
     float sum = block_reduce_sum(acc);
@@ -2336,23 +2381,28 @@ __global__ void k_normuon_apply_bf16_batched_vec(
     }
 }
 
-__global__ void k_normuon_small_rows_batched_f32(
-    float* const* __restrict__ p_ptrs, const float* const* __restrict__ g_ptrs,
-    float* const* __restrict__ m_ptrs, float* const* __restrict__ v_ptrs,
+__global__ void k_normuon_small_rows_batched_ex(
+    float* const* __restrict__ p_ptrs, const void* const* __restrict__ g_ptrs,
+    void* const* __restrict__ m_ptrs, float* const* __restrict__ v_ptrs,
     __nv_bfloat16* const* __restrict__ bf16_w_ptrs,
     int rows, int cols, float lr_eff, float beta1, float beta2, float wd, float bc2,
-    const float* __restrict__ global_norm_sq_dev, float grad_scale, float max_grad_norm)
+    const float* __restrict__ global_norm_sq_dev, float grad_scale, float max_grad_norm,
+    int g_is_bf16, int m_is_bf16)
 {
     int b = blockIdx.x, tid = threadIdx.x, n = rows * cols;
-    float* p = p_ptrs[b]; const float* g = g_ptrs[b]; float* m = m_ptrs[b]; float* v_row = v_ptrs[b];
+    float* p = p_ptrs[b]; const void* g_raw = g_ptrs[b]; void* m_raw = m_ptrs[b]; float* v_row = v_ptrs[b];
     __nv_bfloat16* bf_w = bf16_w_ptrs ? bf16_w_ptrs[b] : nullptr;
     __shared__ float s_X[8192], s_A[256], s_B[256], s_rscale[16], s_inv_n;
 
     const float gscale = compute_clipped_gscale(global_norm_sq_dev, grad_scale, max_grad_norm);
     float sq = 0.0f;
     for (int idx = tid; idx < n; idx += 256) {
-        float gi = g[idx] * gscale, mi = beta1 * m[idx] + (1.0f - beta1) * gi;
-        m[idx] = mi; float ui = beta1 * mi + (1.0f - beta1) * gi; s_X[idx] = ui; sq += ui * ui;
+        float gi = (g_is_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(g_raw)[idx]) : reinterpret_cast<const float*>(g_raw)[idx]) * gscale;
+        float mp = m_is_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m_raw)[idx]) : reinterpret_cast<const float*>(m_raw)[idx];
+        float mi = beta1 * mp + (1.0f - beta1) * gi;
+        if (m_is_bf16) reinterpret_cast<__nv_bfloat16*>(m_raw)[idx] = __float2bfloat16_rn(mi);
+        else reinterpret_cast<float*>(m_raw)[idx] = mi;
+        float ui = beta1 * mi + (1.0f - beta1) * gi; s_X[idx] = ui; sq += ui * ui;
     }
     float tot_sq = block_reduce_sum(sq);
     if (tid == 0) s_inv_n = 1.0f / (sqrtf(tot_sq) + 1e-7f);
@@ -2471,14 +2521,18 @@ void galois_cuda_multi_grad_norm2_f32(
     MultiNormDesc* h = static_cast<MultiNormDesc*>(get_pinned_scratch((size_t)max_c * sizeof(MultiNormDesc)));
     int vc = 0, blks = 0;
     for (int i = 0; i < main_cnt; ++i) {
-        if (!main_ptrs[i] || main_lens[i] <= 0) continue;
-        h[vc++] = {main_ptrs[i], main_lens[i], blks, 0, 0};
-        blks += (main_lens[i] + MNORM_CHUNK - 1) / MNORM_CHUNK;
+        if (!main_ptrs[i] || main_lens[i] == 0) continue;
+        int is_bf16 = (main_lens[i] < 0) ? 1 : 0;
+        int len = is_bf16 ? (-main_lens[i]) : main_lens[i];
+        h[vc++] = {main_ptrs[i], len, blks, 0, is_bf16};
+        blks += (len + MNORM_CHUNK - 1) / MNORM_CHUNK;
     }
     for (int i = 0; i < aux_cnt; ++i) {
-        if (!aux_ptrs[i] || aux_lens[i] <= 0) continue;
-        h[vc++] = {aux_ptrs[i], aux_lens[i], blks, 1, 0};
-        blks += (aux_lens[i] + MNORM_CHUNK - 1) / MNORM_CHUNK;
+        if (!aux_ptrs[i] || aux_lens[i] == 0) continue;
+        int is_bf16 = (aux_lens[i] < 0) ? 1 : 0;
+        int len = is_bf16 ? (-aux_lens[i]) : aux_lens[i];
+        h[vc++] = {aux_ptrs[i], len, blks, 1, is_bf16};
+        blks += (len + MNORM_CHUNK - 1) / MNORM_CHUNK;
     }
     if (vc == 0) return;
     MultiNormDesc* d = ensure_buf(g_mnorm_dev, g_mnorm_cap, (size_t)vc);
@@ -2520,22 +2574,24 @@ void galois_cuda_multi_adamw_f32(
                                      1.0f / bc1, 1.0f / bc2, grad_scale, max_grad_norm, aux_weight, aux_max_norm);
 }
 
-void galois_cuda_normuon_batched_clipped_f32(
-    float* const* p_ptrs_host, const float* const* g_ptrs_host,
-    float* const* m_ptrs_host, float* const* v_ptrs_host,
+void galois_cuda_normuon_batched_clipped_ex(
+    float* const* p_ptrs_host, const void* const* g_ptrs_host,
+    void* const* m_ptrs_host, float* const* v_ptrs_host,
     int count, int rows, int cols, float lr, float beta1, float beta2, float wd, float bc2,
-    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm)
+    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm,
+    int g_is_bf16, int m_is_bf16)
 {
     if (count <= 0) return;
-    const size_t max_batch_elems = 36ULL << 20; // cap sub-batch workspace at ~315 MiB (saves 1.9 GiB VRAM on 1B+ FFN stacks)
+    const size_t max_batch_elems = 24ULL << 20; // cap sub-batch workspace at ~210 MiB (saves 2.0 GiB VRAM on 1B+ FFN stacks)
     if (g_use_fast_gemm && !(rows <= 16 && (size_t)rows * cols <= 8192) && count > 1 && (size_t)count * rows * cols > max_batch_elems) {
         int step_c = (int)(max_batch_elems / ((size_t)rows * cols));
         if (step_c < 1) step_c = 1;
         for (int off = 0; off < count; off += step_c) {
             int sub = (off + step_c <= count) ? step_c : (count - off);
-            galois_cuda_normuon_batched_clipped_f32(
+            galois_cuda_normuon_batched_clipped_ex(
                 p_ptrs_host + off, g_ptrs_host + off, m_ptrs_host + off, v_ptrs_host + off,
-                sub, rows, cols, lr, beta1, beta2, wd, bc2, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+                sub, rows, cols, lr, beta1, beta2, wd, bc2, norm_sq_dev_ptr, grad_scale, max_grad_norm,
+                g_is_bf16, m_is_bf16);
         }
         return;
     }
@@ -2544,7 +2600,7 @@ void galois_cuda_normuon_batched_clipped_f32(
     float lr_eff = lr * sqrtf(fmaxf(1.0f, (float)rows / (float)cols));
     const float a_c = 3.4445f, b_c = -4.7750f, c_c = 2.0315f;
 
-    if (!g_use_fast_gemm && !(rows <= 16 && n <= 8192)) {
+    if (!g_use_fast_gemm && !(rows <= 16 && n <= 8192) && !g_is_bf16 && !m_is_bf16) {
         int s = (rows <= cols) ? rows : cols;
         float* x = ensure_buf(g_muon_x, g_muon_x_cap, (size_t)n);
         float* am = ensure_buf(g_muon_a, g_muon_a_cap, (size_t)s * s);
@@ -2556,7 +2612,8 @@ void galois_cuda_normuon_batched_clipped_f32(
             invalidate_w_bf16(p_ptrs_host[i]);
             cudaMemsetAsync(g_norm_sq_dev, 0, sizeof(float), 0);
             k_muon_nesterov_norm_clipped_f32<<<nb, 256>>>(
-                g_ptrs_host[i], m_ptrs_host[i], x, g_norm_sq_dev, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+                static_cast<const float*>(g_ptrs_host[i]), static_cast<float*>(m_ptrs_host[i]),
+                x, g_norm_sq_dev, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
             k_scale_inplace_by_dev_sq_f32<<<(n + 255) / 256, 256>>>(x, n, g_norm_sq_dev);
             for (int it = 0; it < 5; ++it) {
                 if (rows <= cols) {
@@ -2580,8 +2637,8 @@ void galois_cuda_normuon_batched_clipped_f32(
     size_t p_bytes = (size_t)count * 5 * sizeof(void*), sq_bytes = (size_t)count * sizeof(float);
     char* hm = static_cast<char*>(get_pinned_scratch(p_bytes + sq_bytes));
     auto* hp = reinterpret_cast<float**>(hm);
-    auto* hg = reinterpret_cast<const float**>(hm + (size_t)count * sizeof(void*));
-    auto* hm_p = reinterpret_cast<float**>(hm + (size_t)count * 2 * sizeof(void*));
+    auto* hg = reinterpret_cast<const void**>(hm + (size_t)count * sizeof(void*));
+    auto* hm_p = reinterpret_cast<void**>(hm + (size_t)count * 2 * sizeof(void*));
     auto* hv = reinterpret_cast<float**>(hm + (size_t)count * 3 * sizeof(void*));
     auto* hw = reinterpret_cast<__nv_bfloat16**>(hm + (size_t)count * 4 * sizeof(void*));
     memset(hm + p_bytes, 0, sq_bytes);
@@ -2592,16 +2649,16 @@ void galois_cuda_normuon_batched_clipped_f32(
     char* dm = ensure_buf(g_muon_meta_dev, g_muon_meta_cap, p_bytes + sq_bytes);
     cudaMemcpyAsync(dm, hm, p_bytes + sq_bytes, cudaMemcpyHostToDevice, 0);
     auto* pd = reinterpret_cast<float**>(dm);
-    auto* gd = reinterpret_cast<const float**>(dm + (size_t)count * sizeof(void*));
-    auto* md = reinterpret_cast<float**>(dm + (size_t)count * 2 * sizeof(void*));
+    auto* gd = reinterpret_cast<const void**>(dm + (size_t)count * sizeof(void*));
+    auto* md = reinterpret_cast<void**>(dm + (size_t)count * 2 * sizeof(void*));
     auto* vd = reinterpret_cast<float**>(dm + (size_t)count * 3 * sizeof(void*));
     auto* wd_bf = reinterpret_cast<__nv_bfloat16**>(dm + (size_t)count * 4 * sizeof(void*));
     auto* nsq = reinterpret_cast<float*>(dm + p_bytes);
 
     if (rows <= 16 && n <= 8192) {
-        k_normuon_small_rows_batched_f32<<<count, 256>>>(
+        k_normuon_small_rows_batched_ex<<<count, 256>>>(
             pd, gd, md, vd, wd_bf, rows, cols, lr_eff, beta1, beta2, wd, bc2,
-            norm_sq_dev_ptr, grad_scale, max_grad_norm);
+            norm_sq_dev_ptr, grad_scale, max_grad_norm, g_is_bf16, m_is_bf16);
         return;
     }
 
@@ -2610,8 +2667,13 @@ void galois_cuda_normuon_batched_clipped_f32(
     float* x_all = ensure_buf(g_muon_x, g_muon_x_cap, tot_n);
     int n_units = ((n & 3) == 0) ? (n >> 2) : n;
     int nb = (n_units + 255) / 256; if (nb < 1) nb = 1; if (nb > 64) nb = 64;
-    k_muon_nesterov_norm_batched_vec_f32<<<dim3(nb, count), 256>>>(
-        gd, md, x_all, nsq, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+    if (g_is_bf16) {
+        if (m_is_bf16) k_muon_nesterov_norm_batched_vec_ex<true, true><<<dim3(nb, count), 256>>>(gd, md, x_all, nsq, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+        else           k_muon_nesterov_norm_batched_vec_ex<true, false><<<dim3(nb, count), 256>>>(gd, md, x_all, nsq, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+    } else {
+        if (m_is_bf16) k_muon_nesterov_norm_batched_vec_ex<false, true><<<dim3(nb, count), 256>>>(gd, md, x_all, nsq, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+        else           k_muon_nesterov_norm_batched_vec_ex<false, false><<<dim3(nb, count), 256>>>(gd, md, x_all, nsq, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+    }
 
     __nv_bfloat16* x_bf  = ensure_buf(g_muon_xbf,  g_muon_xbf_cap,  tot_n);
     __nv_bfloat16* a_bf  = ensure_buf(g_muon_abf,  g_muon_abf_cap,  tot_s2);
@@ -2636,6 +2698,18 @@ void galois_cuda_normuon_batched_clipped_f32(
     }
     k_normuon_apply_bf16_batched_vec<<<dim3(rows, count), (cols < 256) ? 64 : 256>>>(
         pd, x_bf, vd, wd_bf, rows, cols, lr_eff, beta2, wd, bc2);
+}
+
+void galois_cuda_normuon_batched_clipped_f32(
+    float* const* p_ptrs_host, const float* const* g_ptrs_host,
+    float* const* m_ptrs_host, float* const* v_ptrs_host,
+    int count, int rows, int cols, float lr, float beta1, float beta2, float wd, float bc2,
+    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm)
+{
+    galois_cuda_normuon_batched_clipped_ex(
+        p_ptrs_host, reinterpret_cast<const void* const*>(g_ptrs_host),
+        reinterpret_cast<void* const*>(m_ptrs_host), v_ptrs_host,
+        count, rows, cols, lr, beta1, beta2, wd, bc2, norm_sq_dev_ptr, grad_scale, max_grad_norm, 0, 0);
 }
 
 void galois_cuda_normuon_batched_f32(
