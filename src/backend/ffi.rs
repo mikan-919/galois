@@ -754,4 +754,42 @@
             dq_kv_inout: *mut f32, dk_kv_inout: *mut f32, dq1_tpr_inout: *mut f32,
             rows: i32, d_kv: i32, h_kv: i32, d_tpr: i32,
         );
+        pub fn galois_cuda_flagship_axpby_f32(
+            dst: *mut f32, src: *const f32, alpha: f32, beta: f32, n: i32,
+        );
+        pub fn galois_cuda_flagship_dechunk_pos_prep_f32(
+            x_enc: *const f32, dechunk_slots: *const f32, coarse_scale: *const f32, chunk_pos_emb: *const f32,
+            x_dec_out: *mut f32, pos_host: *const i32, rows: i32, dl: i32, ks: i32,
+        );
+        pub fn galois_cuda_flagship_local_prep_ring_f32(
+            h1: *const f32, canon_w: *const f32, q_n: *const f32, k_n: *const f32, v_in: *const f32, ks_logit: *const f32,
+            canon_ring: *mut f32, prev_qn_ring: *mut f32, k_ring: *mut f32, v_ring: *mut f32,
+            c4_out: *mut f32, q_rope_out: *mut f32,
+            start_pos: i32, rows: i32, dim: i32, n_heads: i32, head_dim: i32, ring_cap: i32,
+        );
+        pub fn galois_cuda_flagship_trunk_ring_write_f32(
+            q_in: *const f32, k_in: *const f32, v_in: *const f32,
+            q_out: *mut f32, k_ring: *mut f32, v_ring: *mut f32,
+            m_pos: i32, dim: i32, head_dim: i32, ring_cap: i32, use_rope: i32,
+        );
+        pub fn galois_cuda_flagship_ring_sdpa_f32(
+            q: *const f32, k_ring: *const f32, v_ring: *const f32,
+            out: *mut f32, lse_out: *mut f32,
+            start_pos: i32, rows: i32, n_heads: i32, head_dim: i32, swa_win: i32, ring_cap: i32,
+        );
+        pub fn galois_cuda_flagship_mes_bank_step_f32(
+            q_norm: *const f32, k_norm: *const f32, v_pre: *const f32, beta_routed: *const f32,
+            bk: *mut f32, bv: *mut f32, bk16: *mut f32, bv16: *mut f32,
+            bmass: *mut f32, butil: *mut f32, udelta: *mut f32,
+            bpos: *mut i32, act_arr: *mut i32,
+            pend_k: *mut f32, pend_v: *mut f32, pend_beta: *mut f32,
+            o_lm_out: *mut f32, lse_lm_out: *mut f32,
+            m_pos: i32, h_kv: i32, hd_kv: i32, chunk_kv: i32, cap_kv: i32, tau_kv: f32,
+        );
+        pub fn galois_cuda_flagship_qaks_tpr_step_f32(
+            r1_in: *const f32, r2_in: *const f32, q1_in: *const f32, q2_in: *const f32,
+            f_in: *const f32, gam_in: *const f32, bet_in: *const f32, gv_qaks: *const f32,
+            prev_q1: *mut f32, tpr_s: *mut f32, y_tpr_out: *mut f32,
+            m_pos: i32, h_tpr: i32,
+        );
     }

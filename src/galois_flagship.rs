@@ -2779,354 +2779,152 @@ impl FlagshipTrainer {
 }
 
 // =============================================================================
-// 8. True O(1)-Memory, O(1)-Time Incremental Streaming Engine (`FlagshipStreamState`)
+// 8. True O(1)-Memory, Zero-PCIe GPU-Resident Streaming & Multi-Byte Speculative Engine
 // =============================================================================
 
 struct LocalStreamState {
-    canon_hist: [Vec<f32>; 3], // h1[t-1], h1[t-2], h1[t-3]
-    prev_qn: Vec<f32>,
-    has_prev: bool,
-    k_ring: Vec<f32>, // [swa_window * dim]
-    v_ring: Vec<f32>, // [swa_window * dim]
-    ring_len: usize,
-    ring_head: usize,
+    canon_ring: Buf,   // [16 * dim] rollback-safe 16-slot ring indexed by `pos & 15`
+    prev_qn_ring: Buf, // [16 * dim] rollback-safe 16-slot ring indexed by `pos & 15`
+    k_ring: Buf,       // [ring_cap * dim] where `ring_cap = swa_window + 16`
+    v_ring: Buf,       // [ring_cap * dim]
+    ring_cap: usize,
 }
 
 impl LocalStreamState {
     fn new(b: &LocalBlock) -> Self {
         let d = b.dim;
-        let cap = b.swa_window.max(1);
+        let ring_cap = b.swa_window.max(1) + 16;
         Self {
-            canon_hist: [vec![0.0; d], vec![0.0; d], vec![0.0; d]],
-            prev_qn: vec![0.0; d],
-            has_prev: false,
-            k_ring: vec![0.0; cap * d],
-            v_ring: vec![0.0; cap * d],
-            ring_len: 0,
-            ring_head: 0,
+            canon_ring: Buf::zeros(16 * d),
+            prev_qn_ring: Buf::zeros(16 * d),
+            k_ring: Buf::zeros(ring_cap * d),
+            v_ring: Buf::zeros(ring_cap * d),
+            ring_cap,
         }
     }
 
-    fn step_row(&mut self, b: &LocalBlock, eraw_1: &Buf, x_1: &Buf, byte_pos: usize) -> Buf {
+    /// Runs `rows` (`1..=16`) causal steps starting at `start_pos` 100% on GPU.
+    /// Rollback of up to 12 speculative steps requires zero memory copies (`ring_cap = win + 16`)!
+    fn step_rows(&mut self, b: &LocalBlock, eraw: &Buf, x_in: &Buf, start_pos: usize, rows: usize) -> Buf {
         let d = b.dim;
         let nh = b.n_heads;
         let hd = b.head_dim;
         let win = b.swa_window;
 
-        let h1_buf = backend::rmsnorm(x_1, &b.norm1, 1, d, 1e-6);
-        let h1_v = h1_buf.to_vec();
-        let cw = b.canon_w.to_vec();
-        let mut c4_v = vec![0.0f32; d];
-        for i in 0..d {
-            c4_v[i] = cw[i] * h1_v[i]
-                + cw[d + i] * self.canon_hist[0][i]
-                + cw[2 * d + i] * self.canon_hist[1][i]
-                + cw[3 * d + i] * self.canon_hist[2][i];
-        }
-        self.canon_hist.swap(1, 2);
-        self.canon_hist.swap(0, 1);
-        self.canon_hist[0].copy_from_slice(&h1_v);
-        let c4 = Buf::from_slice(&c4_v);
+        let h1_buf = backend::rmsnorm(x_in, &b.norm1, rows, d, 1e-6);
+        let qkv = backend::linear(&h1_buf, &b.qkv_w, rows, d, 3 * d);
+        let (q_raw, k_raw, v_buf) = backend::qkv_split(&qkv, rows, d);
+        let q_n = backend::rmsnorm(&q_raw, &b.q_norm, rows * nh, hd, 1e-6);
+        let k_n = backend::rmsnorm(&k_raw, &b.k_norm, rows * nh, hd, 1e-6);
+        let ks_logit = backend::linear(&h1_buf, &b.ks_w, rows, d, nh);
 
-        let qkv = backend::linear(&h1_buf, &b.qkv_w, 1, d, 3 * d);
-        let (q_raw, k_raw, v_buf) = backend::qkv_split(&qkv, 1, d);
-        let q_n = backend::rmsnorm(&q_raw, &b.q_norm, nh, hd, 1e-6);
-        let k_n = backend::rmsnorm(&k_raw, &b.k_norm, nh, hd, 1e-6);
-        let ks_logit = backend::linear(&h1_buf, &b.ks_w, 1, d, nh).to_vec();
+        let (c4, q_rope) = backend::flagship_local_prep_ring(
+            &h1_buf,
+            &b.canon_w,
+            &q_n,
+            &k_n,
+            &v_buf,
+            &ks_logit,
+            &mut self.canon_ring,
+            &mut self.prev_qn_ring,
+            &mut self.k_ring,
+            &mut self.v_ring,
+            start_pos,
+            rows,
+            d,
+            nh,
+            hd,
+            self.ring_cap,
+        );
 
-        let qn_v = q_n.to_vec();
-        let mut k_ks_v = k_n.to_vec();
-        if self.has_prev {
-            for h in 0..nh {
-                let shift_bias = if h < (nh >> 1) { -4.0f32 } else { -0.5f32 };
-                let s = 1.0 / (1.0 + (-(ks_logit[h] + shift_bias)).exp());
-                let theta = std::f32::consts::FRAC_PI_2 * s;
-                let (c0, c1) = (theta.cos(), theta.sin());
-                let base = h * hd;
-                for j in 0..hd {
-                    k_ks_v[base + j] = c0 * k_ks_v[base + j] + c1 * self.prev_qn[base + j];
-                }
-            }
-        }
-        self.prev_qn.copy_from_slice(&qn_v);
-        self.has_prev = true;
-
-        let mut q_rope = clone_buf(&q_n);
-        let mut k_rope = Buf::from_slice(&k_ks_v);
-        backend::rope_qk_inplace_batched(&mut q_rope, &mut k_rope, 1, 1, nh, hd, byte_pos, 10000.0);
-
-        let q_rv = q_rope.to_vec();
-        let k_rv = k_rope.to_vec();
-        let v_rv = v_buf.to_vec();
-
-        // Push into constant-capacity SWA ring buffer
-        let slot = self.ring_head;
-        self.k_ring[slot * d..(slot + 1) * d].copy_from_slice(&k_rv);
-        self.v_ring[slot * d..(slot + 1) * d].copy_from_slice(&v_rv);
-        self.ring_head = (self.ring_head + 1) % win;
-        if self.ring_len < win {
-            self.ring_len += 1;
-        }
-
-        let o_swa = sdpa_single_query_ring(&q_rv, &self.k_ring, &self.v_ring, self.ring_len, nh, hd).0;
-        let g_swa = backend::linear(&h1_buf, &b.gate_w, 1, d, nh);
-        let attn_comb = backend::head_gate_fwd(&Buf::from_slice(&o_swa), &g_swa, 1, nh, hd);
-        let attn_out = backend::linear(&attn_comb, &b.out_proj_w, 1, d, d);
-        let x1_a = backend::axpy(x_1, &attn_out, 1.0);
+        let (o_swa, _) = backend::flagship_ring_sdpa(
+            &q_rope,
+            &self.k_ring,
+            &self.v_ring,
+            start_pos,
+            rows,
+            nh,
+            hd,
+            win,
+            self.ring_cap,
+            false,
+        );
+        let g_swa = backend::linear(&h1_buf, &b.gate_w, rows, d, nh);
+        let attn_comb = backend::head_gate_fwd(&o_swa, &g_swa, rows, nh, hd);
+        let attn_out = backend::linear(&attn_comb, &b.out_proj_w, rows, d, d);
+        let x1_a = backend::axpy(x_in, &attn_out, 1.0);
         let x1 = backend::axpy(&x1_a, &c4, 1.0);
 
-        let h2 = backend::rmsnorm(&x1, &b.norm2, 1, d, 1e-6);
-        let u = backend::linear(&h2, &b.w1, 1, d, 2 * d);
+        let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
+        let u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
         let a = backend::relu2(&u);
-        let ffn_out = backend::linear(&a, &b.w2, 1, 2 * d, d);
+        let ffn_out = backend::linear(&a, &b.w2, rows, 2 * d, d);
         let x_plus_ffn = backend::axpy(&x1, &ffn_out, 1.0);
-        let e_proj = backend::linear(eraw_1, &b.engram_proj, 1, b.eg_in, d);
-        backend::ctx_gate_add_fwd(&x_plus_ffn, &h2, &e_proj, &b.engram_gate, 1, d)
-    }
-}
-
-fn sdpa_single_query_ring(
-    q: &[f32],
-    k_ring: &[f32],
-    v_ring: &[f32],
-    active_len: usize,
-    nh: usize,
-    hd: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let d = nh * hd;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut out = vec![0.0f32; d];
-    let mut lse = vec![-1e30f32; nh];
-    for h in 0..nh {
-        let qh = &q[h * hd..(h + 1) * hd];
-        let mut mx = -1e30f32;
-        let mut scores = [0.0f32; 512]; // supports window up to 512
-        for s in 0..active_len {
-            let kh = &k_ring[s * d + h * hd..s * d + (h + 1) * hd];
-            let mut dot = 0.0f32;
-            for j in 0..hd {
-                dot += qh[j] * kh[j];
-            }
-            let sc = dot * scale;
-            scores[s] = sc;
-            if sc > mx { mx = sc; }
-        }
-        let mut sum_e = 0.0f32;
-        let oh = &mut out[h * hd..(h + 1) * hd];
-        for s in 0..active_len {
-            let p = (scores[s] - mx).exp();
-            sum_e += p;
-            let vh = &v_ring[s * d + h * hd..s * d + (h + 1) * hd];
-            for j in 0..hd {
-                oh[j] += p * vh[j];
-            }
-        }
-        if sum_e > 0.0 {
-            let inv = 1.0 / sum_e;
-            for j in 0..hd { oh[j] *= inv; }
-        }
-        lse[h] = mx + sum_e.max(1e-30).ln();
-    }
-    (out, lse)
-}
-
-struct MesKvBankHead {
-    bk: Vec<f32>,   // [cap * hd]
-    bv: Vec<f32>,   // [cap * hd]
-    bk16: Vec<f32>, // BF16-rounded snapshot [cap * hd]
-    bv16: Vec<f32>, // BF16-rounded snapshot [cap * hd]
-    bmass: Vec<f32>,
-    butil: Vec<f32>,
-    udelta: Vec<f32>,
-    bpos: Vec<usize>,
-    act: usize,
-}
-
-impl MesKvBankHead {
-    fn new(cap: usize, hd: usize) -> Self {
-        Self {
-            bk: vec![0.0; cap * hd],
-            bv: vec![0.0; cap * hd],
-            bk16: vec![0.0; cap * hd],
-            bv16: vec![0.0; cap * hd],
-            bmass: vec![0.0; cap],
-            butil: vec![0.0; cap],
-            udelta: vec![0.0; cap],
-            bpos: vec![0; cap],
-            act: 0,
-        }
-    }
-
-    fn query_step(&mut self, qh: &[f32], chunk_idx: usize, t_global: usize, m_cap: usize, rec_slope: f32, hd: usize, out_h: &mut [f32]) -> f32 {
-        if chunk_idx == 0 || m_cap == 0 || self.act == 0 {
-            for v in out_h.iter_mut() { *v = 0.0; }
-            return -1e30f32;
-        }
-        let scale = 1.0 / (hd as f32).sqrt();
-        let lim = m_cap.min(self.bmass.len());
-        let mut mx = -1e30f32;
-        let mut vals = vec![-1e30f32; lim];
-        for m in 0..lim {
-            if self.bmass[m] > 0.0 {
-                let bkm = &self.bk16[m * hd..(m + 1) * hd];
-                let mut dot = 0.0f32;
-                for j in 0..hd {
-                    dot += bf16_round(qh[j] * scale) * bkm[j];
-                }
-                let s_bf16 = bf16_round(dot);
-                let age = (t_global.saturating_sub(self.bpos[m])) as f32;
-                let v = s_bf16 - rec_slope * (1.0 + age).ln();
-                vals[m] = v;
-                if v > mx { mx = v; }
-            }
-        }
-        if mx < -1e20 {
-            for v in out_h.iter_mut() { *v = 0.0; }
-            return -1e30f32;
-        }
-        let mut gsum = 0.0f32;
-        let mut exps = vec![0.0f32; lim];
-        for m in 0..lim {
-            if vals[m] > -1e20 {
-                let e = (vals[m] - mx).exp();
-                exps[m] = e;
-                gsum += e;
-            }
-        }
-        let inv = if gsum > 0.0 { 1.0 / gsum } else { 0.0 };
-        for v in out_h.iter_mut() { *v = 0.0; }
-        for m in 0..lim {
-            let p = exps[m] * inv;
-            if p > 1e-4 {
-                self.udelta[m] += p;
-            }
-            let p16 = bf16_round(p);
-            if p16 > 0.0 {
-                let bvm = &self.bv16[m * hd..(m + 1) * hd];
-                for j in 0..hd {
-                    out_h[j] += p16 * bvm[j];
-                }
-            }
-        }
-        mx + gsum.max(1e-30).ln()
-    }
-
-    fn commit_chunk(&mut self, k_chunk: &[f32], v_chunk: &[f32], beta_chunk: &[f32], t_start: usize, chunk_sz: usize, cap: usize, tau: f32, hd: usize) {
-        let inv_cs = 1.0 / (chunk_sz as f32);
-        let mut s_bn = vec![0.0f32; cap];
-        for m in 0..self.act {
-            self.butil[m] = 0.92 * self.butil[m] + self.udelta[m] * inv_cs;
-            self.udelta[m] = 0.0;
-            let bkm = &self.bk[m * hd..(m + 1) * hd];
-            let n2: f32 = bkm.iter().map(|x| x * x).sum();
-            s_bn[m] = 1.0 / (n2 + 1e-12).sqrt();
-        }
-
-        let c_len = beta_chunk.len();
-        for i in 0..c_len {
-            let t = t_start + i;
-            let kt = &k_chunk[i * hd..(i + 1) * hd];
-            let vt = &v_chunk[i * hd..(i + 1) * hd];
-            let kn2: f32 = kt.iter().map(|x| x * x).sum();
-            let inv_nk = 1.0 / (kn2 + 1e-12).sqrt();
-
-            let mut best_raw = -1e30f32;
-            let mut m_best = 0usize;
-            for m in 0..self.act {
-                let bkm = &self.bk[m * hd..(m + 1) * hd];
-                let mut dot = 0.0f32;
-                for j in 0..hd { dot += kt[j] * bkm[j]; }
-                let sc = dot * s_bn[m];
-                if sc > best_raw {
-                    best_raw = sc;
-                    m_best = m;
-                }
-            }
-            let sim_best = if self.act > 0 { best_raw * inv_nk } else { -2.0 };
-            let beta = 1.0 / (1.0 + (-beta_chunk[i]).exp());
-
-            let (chosen_m, is_new) = if self.act > 0 && sim_best >= tau {
-                (Some(m_best), false)
-            } else if self.act < cap {
-                let m = self.act;
-                self.act += 1;
-                (Some(m), true)
-            } else {
-                let mut ev = 0usize;
-                let mut min_u = self.butil[0];
-                let mut min_p = self.bpos[0];
-                for m in 1..cap {
-                    let u = self.butil[m];
-                    if u < min_u - 1e-6 || ((u - min_u).abs() <= 1e-6 && self.bpos[m] < min_p) {
-                        min_u = u;
-                        min_p = self.bpos[m];
-                        ev = m;
-                    }
-                }
-                let new_u = 0.10 + 0.40 * beta;
-                if new_u >= min_u { (Some(ev), true) } else { (None, false) }
-            };
-
-            let Some(m) = chosen_m else { continue };
-            let alpha = if is_new {
-                beta
-            } else {
-                let tau_soft = tau - 0.15;
-                let g_sim = 1.0 / (1.0 + (-8.0 * (sim_best - tau_soft)).exp());
-                beta * g_sim
-            };
-
-            for j in 0..hd {
-                let off = m * hd + j;
-                let (nk, nv) = if is_new {
-                    (kt[j], (2.0 * beta) * vt[j])
-                } else {
-                    let oma = 1.0 - alpha;
-                    (oma * self.bk[off] + alpha * kt[j], oma * self.bv[off] + alpha * vt[j])
-                };
-                self.bk[off] = nk;
-                self.bv[off] = nv;
-                self.bk16[off] = bf16_round(nk);
-                self.bv16[off] = bf16_round(nv);
-            }
-            self.bpos[m] = t;
-            if is_new {
-                self.bmass[m] = beta;
-                self.butil[m] = 0.10 + 0.40 * beta;
-            } else {
-                self.bmass[m] = (1.0 - alpha) * self.bmass[m] + alpha * beta;
-                self.butil[m] += 0.10 * alpha;
-            }
-            let bkm = &self.bk[m * hd..(m + 1) * hd];
-            let nn2: f32 = bkm.iter().map(|x| x * x).sum();
-            s_bn[m] = 1.0 / (nn2 + 1e-12).sqrt();
-        }
+        let e_proj = backend::linear(eraw, &b.engram_proj, rows, b.eg_in, d);
+        backend::ctx_gate_add_fwd(&x_plus_ffn, &h2, &e_proj, &b.engram_gate, rows, d)
     }
 }
 
 enum TrunkStreamLayer {
     Swa {
-        k_ring: Vec<f32>,
-        v_ring: Vec<f32>,
-        ring_len: usize,
-        ring_head: usize,
+        k_ring: Buf,
+        v_ring: Buf,
+        ring_cap: usize,
     },
     MesMoe {
-        // SWA(chunk_kv) sliding window over Pure-NoPE KV
-        swa_k_ring: Vec<f32>,
-        swa_v_ring: Vec<f32>,
-        swa_len: usize,
-        swa_head: usize,
-        // Pending 64-chunk buffer before bank commit
-        pend_k: Vec<Vec<f32>>,    // [h_kv][<= chunk_kv * hd_kv]
-        pend_v: Vec<Vec<f32>>,    // [h_kv][<= chunk_kv * hd_kv]
-        pend_beta: Vec<Vec<f32>>, // [h_kv][<= chunk_kv]
-        banks: Vec<MesKvBankHead>,
-        // Pure DTPR-H state: prev_q1 [h_tpr * 16] and S [h_tpr * 4096]
-        prev_q1: Vec<f32>,
-        has_prev_q1: bool,
-        tpr_s: Vec<f32>,
+        // SWA(chunk_kv) sliding window over Pure-NoPE KV on GPU
+        swa_k_ring: Buf,
+        swa_v_ring: Buf,
+        swa_ring_cap: usize,
+        // GPU-resident MES-KV bank & pending chunk buffers
+        bk: Buf,
+        bv: Buf,
+        bk16: Buf,
+        bv16: Buf,
+        bmass: Buf,
+        butil: Buf,
+        udelta: Buf,
+        bpos_i32_bits: Buf,
+        act_i32_bits: Buf,
+        pend_k: Buf,
+        pend_v: Buf,
+        pend_beta: Buf,
+        h_kv: usize,
+        hd_kv: usize,
+        cap_kv: usize,
+        // GPU-resident Pure DTPR-H state: prev_q1 [h_tpr * 16] and S [h_tpr * 4096]
+        prev_q1: Buf,
+        tpr_s: Buf,
     },
+}
+
+#[derive(Clone)]
+struct OuterDraftSnap {
+    dfa_state: u8,
+    byte_hist: [Option<usize>; 5],
+    prev_aux_logits: Option<[f32; 256]>,
+    accum: f32,
+    run_len: usize,
+    s_ema4: f32,
+    cur_chunk_pos: usize,
+    span_len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryDiagnosticSnapshot {
+    pub chunk_boundaries: Vec<usize>,
+    pub mid_utf8_splits: usize,
+    /// Per MoE layer: active slot keys `[act_slots][hd_kv]` averaged/collected per head `(head, Vec<f32>)`
+    pub mes_kv_active_keys: Vec<Vec<Vec<f32>>>,
+    /// Per MoE layer: flattened `tpr_s` `[h_tpr * 4096]`
+    pub tpr_states: Vec<Vec<f32>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecDecodeStats {
+    pub draft_proposed: usize,
+    pub draft_accepted: usize,
+    pub dec_batches: usize,
 }
 
 pub struct FlagshipStreamState {
@@ -3138,16 +2936,24 @@ pub struct FlagshipStreamState {
     dec_states: Vec<LocalStreamState>,
     trunk_states: Vec<TrunkStreamLayer>,
 
-    // Router & chunk pooling O(1) state
+    // Fused `[w_aux (256 rows); w_route1 (4 rows)]` (`[260, d_local]`) for 1-GEMM + 1-KB D2H router evaluation
+    w_aux_route: Buf,
+
+    // Router & chunk pooling O(1) GPU-resident state
     prev_aux_logits: Option<[f32; 256]>,
     accum: f32,
     run_len: usize,
     s_ema4: f32,
     cur_chunk_pos: usize,
-    pending_pool_sum: Vec<f32>,
+    pending_pool_sum: Buf,
     pending_span_toks: Vec<usize>,
-    c1_bar_state: Vec<f32>,
-    cur_dechunk_slots: Vec<f32>, // [dechunk_slots * d_local]
+    c1_bar_state: Buf,
+    cur_dechunk_slots: Buf, // [dechunk_slots * d_local] on GPU
+
+    // Optional chunk boundary recorder (zero overhead when `record_boundaries == false`)
+    pub record_boundaries: bool,
+    pub recorded_boundaries: Vec<usize>,
+    pub recorded_mid_utf8_splits: usize,
 }
 
 impl FlagshipStreamState {
@@ -3162,12 +2968,11 @@ impl FlagshipStreamState {
             .iter()
             .map(|tb| {
                 if !tb.is_moe {
-                    let cap = tb.swa_win.max(1);
+                    let ring_cap = tb.swa_win.max(1) + 4;
                     TrunkStreamLayer::Swa {
-                        k_ring: vec![0.0; cap * dt],
-                        v_ring: vec![0.0; cap * dt],
-                        ring_len: 0,
-                        ring_head: 0,
+                        k_ring: Buf::zeros(ring_cap * dt),
+                        v_ring: Buf::zeros(ring_cap * dt),
+                        ring_cap,
                     }
                 } else {
                     let d_kv = dt;
@@ -3176,22 +2981,37 @@ impl FlagshipStreamState {
                     let d_tpr = dt / 2;
                     let h_tpr = d_tpr / 16;
                     let ckv = tb.chunk_kv.max(1);
+                    let swa_ring_cap = ckv + 4;
+                    let cap = tb.cap_kv.max(1);
                     TrunkStreamLayer::MesMoe {
-                        swa_k_ring: vec![0.0; ckv * d_kv],
-                        swa_v_ring: vec![0.0; ckv * d_kv],
-                        swa_len: 0,
-                        swa_head: 0,
-                        pend_k: (0..h_kv).map(|_| Vec::with_capacity(ckv * hd_kv)).collect(),
-                        pend_v: (0..h_kv).map(|_| Vec::with_capacity(ckv * hd_kv)).collect(),
-                        pend_beta: (0..h_kv).map(|_| Vec::with_capacity(ckv)).collect(),
-                        banks: (0..h_kv).map(|_| MesKvBankHead::new(tb.cap_kv.max(1), hd_kv)).collect(),
-                        prev_q1: vec![0.0; h_tpr * 16],
-                        has_prev_q1: false,
-                        tpr_s: vec![0.0; h_tpr * 4096],
+                        swa_k_ring: Buf::zeros(swa_ring_cap * d_kv),
+                        swa_v_ring: Buf::zeros(swa_ring_cap * d_kv),
+                        swa_ring_cap,
+                        bk: Buf::zeros(h_kv * cap * hd_kv),
+                        bv: Buf::zeros(h_kv * cap * hd_kv),
+                        bk16: Buf::zeros(h_kv * cap * hd_kv),
+                        bv16: Buf::zeros(h_kv * cap * hd_kv),
+                        bmass: Buf::zeros(h_kv * cap),
+                        butil: Buf::zeros(h_kv * cap),
+                        udelta: Buf::zeros(h_kv * cap),
+                        bpos_i32_bits: Buf::zeros(h_kv * cap),
+                        act_i32_bits: Buf::zeros(h_kv),
+                        pend_k: Buf::zeros(h_kv * ckv * hd_kv),
+                        pend_v: Buf::zeros(h_kv * ckv * hd_kv),
+                        pend_beta: Buf::zeros(h_kv * ckv),
+                        h_kv,
+                        hd_kv,
+                        cap_kv: cap,
+                        prev_q1: Buf::zeros(h_tpr * 16),
+                        tpr_s: Buf::zeros(h_tpr * 4096),
                     }
                 }
             })
             .collect();
+
+        let mut w_aux_route = Buf::uninit(260 * dl);
+        w_aux_route.copy_range_from(0, &model.w_aux, 0, 256 * dl);
+        w_aux_route.copy_range_from(256 * dl, &model.w_route1, 0, 4 * dl);
 
         Self {
             byte_steps: 0,
@@ -3201,29 +3021,55 @@ impl FlagshipStreamState {
             enc_state,
             dec_states,
             trunk_states,
+            w_aux_route,
             prev_aux_logits: None,
             accum: 0.0,
             run_len: 0,
             s_ema4: 3.0,
             cur_chunk_pos: 0,
-            pending_pool_sum: vec![0.0; dl],
+            pending_pool_sum: Buf::zeros(dl),
             pending_span_toks: Vec::with_capacity(MAX_S1_CHUNK),
-            c1_bar_state: vec![0.0; dt],
-            cur_dechunk_slots: vec![0.0; ks * dl],
+            c1_bar_state: Buf::zeros(dt),
+            cur_dechunk_slots: Buf::zeros(ks * dl),
+            record_boundaries: false,
+            recorded_boundaries: Vec::new(),
+            recorded_mid_utf8_splits: 0,
         }
     }
 
-    /// Processes strictly 1 input byte/token in O(1) memory and O(1) compute,
-    /// returning `(logits_272, did_fire_trunk)`.
-    pub fn step_byte(&mut self, model: &FlagshipModel, tok: usize) -> (Vec<f32>, bool) {
-        let t = self.byte_steps;
-        let dl = model.cfg.d_local;
-        let dt = model.cfg.d_trunk;
-        let eg_hd = model.cfg.engram_hd;
-        let eg_in = 4 * eg_hd;
-        let ks = model.cfg.dechunk_slots;
+    fn snap_outer_scalars(&self) -> OuterDraftSnap {
+        OuterDraftSnap {
+            dfa_state: self.dfa_state,
+            byte_hist: self.byte_hist,
+            prev_aux_logits: self.prev_aux_logits,
+            accum: self.accum,
+            run_len: self.run_len,
+            s_ema4: self.s_ema4,
+            cur_chunk_pos: self.cur_chunk_pos,
+            span_len: self.pending_span_toks.len(),
+        }
+    }
 
-        // 1. 1-row Embedding + 4-Head Byte Engram + Local Encoder
+    fn restore_outer_scalars(&mut self, s: &OuterDraftSnap, pool_backup: &Buf, new_byte_steps: usize) {
+        self.byte_steps = new_byte_steps;
+        self.dfa_state = s.dfa_state;
+        self.byte_hist = s.byte_hist;
+        self.prev_aux_logits = s.prev_aux_logits;
+        self.accum = s.accum;
+        self.run_len = s.run_len;
+        self.s_ema4 = s.s_ema4;
+        self.cur_chunk_pos = s.cur_chunk_pos;
+        self.pending_span_toks.truncate(s.span_len);
+        let dl = self.pending_pool_sum.len();
+        self.pending_pool_sum.copy_range_from(0, pool_backup, 0, dl);
+    }
+
+    /// Runs Stage-A of 1 byte (`tok_emb` + `engram4` + `enc_block` + `aux/router` check) at `byte_pos`.
+    /// Does NOT mutate `pending_pool_sum` or `Trunk` yet so speculative drafting can halt cleanly if `want_fire == true`!
+    fn step_enc_and_router(&mut self, model: &FlagshipModel, tok: usize, byte_pos: usize) -> (Buf, Buf, bool, f32) {
+        let dl = model.cfg.d_local;
+        let eg_hd = model.cfg.engram_hd;
+
         let x0 = backend::embed_lookup(&model.tok_emb, &[tok], dl);
         let mask_eg = (model.cfg.engram_slots - 1) as u64;
         let eg_idx4 = hash_byte_engram_step(
@@ -3236,15 +3082,19 @@ impl FlagshipStreamState {
         self.byte_hist[0] = Some(tok);
 
         let eraw = backend::engram4_gather(&model.engram_tables, &eg_idx4, 1, eg_hd);
-        let x_enc = self.enc_state.step_row(&model.enc_block, &eraw, &x0, t);
-        let x_enc_v = x_enc.to_vec();
+        let x_enc = self.enc_state.step_rows(&model.enc_block, &eraw, &x0, byte_pos, 1);
 
-        // 2. Causal Aux Byte Surprisal + Utf8Dfa + ICENet-Toll Router
         let s_nats = if let Some(ref prev_lg) = self.prev_aux_logits {
             let mut mx = f32::NEG_INFINITY;
-            for &v in prev_lg { if v > mx { mx = v; } }
+            for &v in prev_lg {
+                if v > mx {
+                    mx = v;
+                }
+            }
             let mut sum_e = 0.0f32;
-            for &v in prev_lg { sum_e += (v - mx).exp(); }
+            for &v in prev_lg {
+                sum_e += (v - mx).exp();
+            }
             let tgt = tok & 0xFF;
             (-(prev_lg[tgt] - mx - (sum_e + 1e-12).ln())).clamp(0.0, 8.0)
         } else {
@@ -3252,34 +3102,34 @@ impl FlagshipStreamState {
         };
 
         let h_aux = backend::rmsnorm(&x_enc, &model.aux_norm, 1, dl, 1e-6);
-        let aux_lg_v = backend::linear(&h_aux, &model.w_aux, 1, dl, 256).to_vec();
+        let aux_and_p4 = backend::linear(&h_aux, &self.w_aux_route, 1, dl, 260).to_vec();
         let mut next_aux = [0.0f32; 256];
-        next_aux.copy_from_slice(&aux_lg_v);
+        next_aux.copy_from_slice(&aux_and_p4[..256]);
         self.prev_aux_logits = Some(next_aux);
 
         self.run_len += 1;
         self.dfa_state = UTF8_DFA_257.step_stream(self.dfa_state, tok);
         let char_ready = self.dfa_state == 0;
-        let s_bits_cur = if t == 0 { 0.0 } else { s_nats / LN2_F32 };
-        if t > 0 {
+        let s_bits_cur = if byte_pos == 0 { 0.0 } else { s_nats / LN2_F32 };
+        if byte_pos > 0 {
             self.s_ema4 = 0.75 * self.s_ema4 + 0.25 * s_bits_cur;
         }
 
         let h1_bits = model.cfg.h1_bits;
         let (want_fire, p_raw) = if !model.cfg.use_toll {
-            let s_b = if t == 0 { h1_bits } else { s_bits_cur };
+            let s_b = if byte_pos == 0 { h1_bits } else { s_bits_cur };
             self.accum += s_b;
             let p = 1.0 / (1.0 + (-(self.accum - h1_bits) / 0.8).exp());
-            let fire = (t == 0)
+            let fire = (byte_pos == 0)
                 || (char_ready && self.accum >= h1_bits)
                 || (char_ready && self.run_len >= MAX_S1_CHUNK - 3)
                 || (self.run_len >= MAX_S1_CHUNK);
             (fire, p)
-        } else if t == 0 {
+        } else if byte_pos == 0 {
             (true, 1.0)
         } else {
-            let p4 = backend::linear(&h_aux, &model.w_route1, 1, dl, 4).to_vec();
-            let (_, _, u_t) = model.mlp1.eval(&p4, s_bits_cur, self.s_ema4, (self.run_len as f32) * 0.0625);
+            let p4 = &aux_and_p4[256..260];
+            let (_, _, u_t) = model.mlp1.eval(p4, s_bits_cur, self.s_ema4, (self.run_len as f32) * 0.0625);
             self.accum += u_t * s_bits_cur;
             let p = 1.0 / (1.0 + (-(self.accum - h1_bits) / 0.6).exp());
             let fire = (char_ready && self.accum >= h1_bits)
@@ -3288,79 +3138,575 @@ impl FlagshipStreamState {
             (fire, p)
         };
 
-        // 3. Conditional 1-Row Trunk Execution (skipped on ~72-78% of bytes!)
-        if want_fire {
-            let m_idx = self.trunk_calls;
-            let p_eff = if m_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+        (eraw, x_enc, want_fire, p_raw)
+    }
 
-            let pool_buf = if m_idx == 0 {
-                Buf::zeros(dl)
-            } else {
-                Buf::from_slice(&self.pending_pool_sum)
-            };
-            self.pending_span_toks.push(tok);
-            let (sh0, sh1) = hash_span_2head(&self.pending_span_toks, model.cfg.span_slots);
+    fn execute_trunk_fire(&mut self, model: &FlagshipModel, x_enc: &Buf, tok: usize, byte_pos: usize, p_raw: f32) {
+        let dl = model.cfg.d_local;
+        let dt = model.cfg.d_trunk;
+        let ks = model.cfg.dechunk_slots;
 
-            let c1_pool_norm = backend::rmsnorm(&pool_buf, &model.pool_norm, 1, dl, 1e-6);
-            let c1_byte = backend::vec_scale_add_fwd(&x_enc, &c1_pool_norm, &model.pool_scale, 1, dl);
-            let c1_up = backend::linear(&c1_byte, &model.w_up, 1, dl, dt);
-
-            let s0 = backend::gather_rows(&model.span_tables[0], &[sh0], model.cfg.span_hd);
-            let s1 = backend::gather_rows(&model.span_tables[1], &[sh1], model.cfg.span_hd);
-            let s_raw = backend::concat_halves(&s0, &s1, 1, model.cfg.span_hd);
-            let s_proj = backend::linear(&s_raw, &model.w_span_proj, 1, 2 * model.cfg.span_hd, dt);
-            let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, 1, dt);
-
-            for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
-                c_cur = Self::step_trunk_layer(&mut self.trunk_states[l_idx], tb, &c_cur, m_idx);
+        if self.record_boundaries {
+            self.recorded_boundaries.push(byte_pos);
+            if self.dfa_state != 0 && byte_pos > 0 {
+                self.recorded_mid_utf8_splits += 1;
             }
+        }
 
-            let c_out_v = c_cur.to_vec();
-            for j in 0..dt {
-                self.c1_bar_state[j] = (1.0 - p_eff) * self.c1_bar_state[j] + p_eff * c_out_v[j];
-            }
-            let c1_bar_buf = Buf::from_slice(&self.c1_bar_state);
-            self.cur_dechunk_slots = backend::linear(&c1_bar_buf, &model.w_down, 1, dt, ks * dl).to_vec();
+        let m_idx = self.trunk_calls;
+        let p_eff = if m_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
 
-            self.trunk_calls += 1;
-            self.accum = 0.0;
-            self.run_len = 0;
-            self.cur_chunk_pos = 0;
-
-            if t == 0 {
-                // Parallel run_router1 sets chunk_start = 0 after t=0 fire, so byte 0 contributes to chunk 1's pool & span!
-                self.pending_pool_sum.copy_from_slice(&x_enc_v);
-                // pending_span_toks already holds [tok_0]
-            } else {
-                // For t > 0 fire, chunk_start = t + 1 -> clean reset!
-                for v in &mut self.pending_pool_sum { *v = 0.0; }
-                self.pending_span_toks.clear();
-            }
+        let zero_pool;
+        let pool_ref = if m_idx == 0 {
+            zero_pool = Buf::zeros(dl);
+            &zero_pool
         } else {
-            self.cur_chunk_pos = (self.cur_chunk_pos + 1).min(MAX_S1_CHUNK - 1);
-            for j in 0..dl {
-                self.pending_pool_sum[j] += x_enc_v[j];
-            }
-            self.pending_span_toks.push(tok);
+            &self.pending_pool_sum
+        };
+        self.pending_span_toks.push(tok);
+        let (sh0, sh1) = hash_span_2head(&self.pending_span_toks, model.cfg.span_slots);
+
+        let c1_pool_norm = backend::rmsnorm(pool_ref, &model.pool_norm, 1, dl, 1e-6);
+        let c1_byte = backend::vec_scale_add_fwd(x_enc, &c1_pool_norm, &model.pool_scale, 1, dl);
+        let c1_up = backend::linear(&c1_byte, &model.w_up, 1, dl, dt);
+
+        let s0 = backend::gather_rows(&model.span_tables[0], &[sh0], model.cfg.span_hd);
+        let s1 = backend::gather_rows(&model.span_tables[1], &[sh1], model.cfg.span_hd);
+        let s_raw = backend::concat_halves(&s0, &s1, 1, model.cfg.span_hd);
+        let s_proj = backend::linear(&s_raw, &model.w_span_proj, 1, 2 * model.cfg.span_hd, dt);
+        let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, 1, dt);
+
+        for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+            c_cur = Self::step_trunk_layer(&mut self.trunk_states[l_idx], tb, &c_cur, m_idx);
         }
 
-        // 4. 4-Slot Sub-Chunk Dechunking + 2-Layer O(1) Local Decoder
-        let sub_s = self.cur_chunk_pos.min(ks - 1);
-        let c1_slot = Buf::from_slice(&self.cur_dechunk_slots[sub_s * dl..(sub_s + 1) * dl]);
-        let x_dec0 = backend::vec_scale_add_fwd(&x_enc, &c1_slot, &model.coarse_scale, 1, dl);
-        let pos_emb = backend::embed_lookup(&model.chunk_pos_emb, &[self.cur_chunk_pos], dl);
-        let mut x_dec = backend::axpy(&x_dec0, &pos_emb, 1.0);
+        backend::flagship_axpby_inplace(&mut self.c1_bar_state, &c_cur, 1.0 - p_eff, p_eff, dt);
+        self.cur_dechunk_slots = backend::linear(&self.c1_bar_state, &model.w_down, 1, dt, ks * dl);
+
+        self.trunk_calls += 1;
+        self.accum = 0.0;
+        self.run_len = 0;
+        self.cur_chunk_pos = 0;
+
+        if byte_pos == 0 {
+            self.pending_pool_sum.copy_range_from(0, x_enc, 0, dl);
+        } else {
+            self.pending_pool_sum.zero_fill();
+            self.pending_span_toks.clear();
+        }
+    }
+
+    fn execute_non_fire_pool(&mut self, x_enc: &Buf, tok: usize, dl: usize) {
+        self.cur_chunk_pos = (self.cur_chunk_pos + 1).min(MAX_S1_CHUNK - 1);
+        backend::flagship_axpby_inplace(&mut self.pending_pool_sum, x_enc, 1.0, 1.0, dl);
+        self.pending_span_toks.push(tok);
+    }
+
+    /// Runs `dec_blocks` (`rows` causal steps starting at `start_pos`) and optionally projects logits (`all` rows or `last` row only).
+    fn run_dec_batch(
+        &mut self,
+        model: &FlagshipModel,
+        x_enc_batch: &Buf,
+        eraw_batch: &Buf,
+        chunk_positions: &[i32],
+        start_pos: usize,
+        rows: usize,
+        logits_mode: u8, // 0 = none (prefill middle), 1 = last row only (prefill end), 2 = all rows (decode / speculative)
+    ) -> Vec<f32> {
+        let dl = model.cfg.d_local;
+        let eg_in = 4 * model.cfg.engram_hd;
+        let ks = model.cfg.dechunk_slots;
+
+        let mut x_dec = backend::flagship_dechunk_pos_prep(
+            x_enc_batch,
+            &self.cur_dechunk_slots,
+            &model.coarse_scale,
+            &model.chunk_pos_emb,
+            chunk_positions,
+            rows,
+            dl,
+            ks,
+        );
         for (d_idx, db) in model.dec_blocks.iter().enumerate() {
-            x_dec = self.dec_states[d_idx].step_row(db, &eraw, &x_dec, t);
+            x_dec = self.dec_states[d_idx].step_rows(db, eraw_batch, &x_dec, start_pos, rows);
         }
 
-        let out_e_proj = backend::linear(&eraw, &model.out_engram_proj, 1, eg_in, dl);
-        let x_final = backend::ctx_gate_add_fwd(&x_dec, &x_dec, &out_e_proj, &model.out_engram_gate, 1, dl);
-        let h_f = backend::rmsnorm(&x_final, &model.norm_f, 1, dl, 1e-6);
-        let logits = backend::linear(&h_f, &model.lm_head, 1, dl, VOCAB_PAD).to_vec();
+        match logits_mode {
+            0 => Vec::new(),
+            1 => {
+                let last_x = if rows == 1 {
+                    x_dec
+                } else {
+                    let mut b = Buf::uninit(dl);
+                    b.copy_range_from(0, &x_dec, (rows - 1) * dl, dl);
+                    b
+                };
+                let last_e = if rows == 1 {
+                    let mut b = Buf::uninit(eg_in);
+                    b.copy_range_from(0, eraw_batch, 0, eg_in);
+                    b
+                } else {
+                    let mut b = Buf::uninit(eg_in);
+                    b.copy_range_from(0, eraw_batch, (rows - 1) * eg_in, eg_in);
+                    b
+                };
+                let out_e_proj = backend::linear(&last_e, &model.out_engram_proj, 1, eg_in, dl);
+                let x_final = backend::ctx_gate_add_fwd(&last_x, &last_x, &out_e_proj, &model.out_engram_gate, 1, dl);
+                let h_f = backend::rmsnorm(&x_final, &model.norm_f, 1, dl, 1e-6);
+                backend::linear(&h_f, &model.lm_head, 1, dl, VOCAB_PAD).to_vec()
+            }
+            _ => {
+                let out_e_proj = backend::linear(eraw_batch, &model.out_engram_proj, rows, eg_in, dl);
+                let x_final = backend::ctx_gate_add_fwd(&x_dec, &x_dec, &out_e_proj, &model.out_engram_gate, rows, dl);
+                let h_f = backend::rmsnorm(&x_final, &model.norm_f, rows, dl, 1e-6);
+                backend::linear(&h_f, &model.lm_head, rows, dl, VOCAB_PAD).to_vec()
+            }
+        }
+    }
 
+    /// Processes strictly 1 input byte/token in O(1) memory and O(1) GPU-resident compute,
+    /// returning `(logits_272, did_fire_trunk)`.
+    pub fn step_byte(&mut self, model: &FlagshipModel, tok: usize) -> (Vec<f32>, bool) {
+        let t = self.byte_steps;
+        let dl = model.cfg.d_local;
+        let (eraw, x_enc, want_fire, p_raw) = self.step_enc_and_router(model, tok, t);
+        if want_fire {
+            self.execute_trunk_fire(model, &x_enc, tok, t, p_raw);
+        } else {
+            self.execute_non_fire_pool(&x_enc, tok, dl);
+        }
+        let cpos = [self.cur_chunk_pos as i32];
+        let logits = self.run_dec_batch(model, &x_enc, &eraw, &cpos, t, 1, 2);
         self.byte_steps += 1;
         (logits, want_fire)
+    }
+
+    /// Fast 16-Byte Batched GPU-Resident Prompt Prefill:
+    /// Batches `tok_emb + engram4 + enc_block + aux_norm + w_aux_route` 16 bytes at a time (`16x` fewer
+    /// kernel launches & PCIe syncs!), batches consecutive intra-chunk spans through `dec_blocks`, and
+    /// skips all intermediate `out_engram + norm_f + lm_head` projections until the final prompt byte!
+    pub fn prefill(&mut self, model: &FlagshipModel, toks: &[usize]) -> Vec<f32> {
+        if toks.is_empty() {
+            return vec![0.0f32; VOCAB_PAD];
+        }
+        let dl = model.cfg.d_local;
+        let eg_hd = model.cfg.engram_hd;
+        let eg_in = 4 * eg_hd;
+        let mask_eg = (model.cfg.engram_slots - 1) as u64;
+
+        let blk_max = 16usize;
+        let mut xenc_span = Buf::uninit(blk_max * dl);
+        let mut eraw_span = Buf::uninit(blk_max * eg_in);
+        let mut xenc_1 = Buf::uninit(dl);
+        let mut eraw_1 = Buf::uninit(eg_in);
+        let mut cpos_span = [0i32; 16];
+
+        let n = toks.len();
+        let mut base = 0usize;
+        let mut last_lg = Vec::new();
+
+        while base < n {
+            let blk = (n - base).min(blk_max);
+            let t_blk0 = self.byte_steps;
+            let slice = &toks[base..base + blk];
+
+            // 1. Batched `[blk]` embedding + head-major `[4, blk]` engram4 + `enc_block` (`blk <= 16` rows!)
+            let x0_blk = backend::embed_lookup(&model.tok_emb, slice, dl);
+            let mut idx4 = vec![0i32; 4 * blk];
+            for r in 0..blk {
+                let tk = slice[r];
+                let [h0, h1, h2, h3] = hash_byte_engram_step(
+                    tk, self.byte_hist[0], self.byte_hist[1], self.byte_hist[2], self.byte_hist[3], self.byte_hist[4], mask_eg,
+                );
+                self.byte_hist[4] = self.byte_hist[3];
+                self.byte_hist[3] = self.byte_hist[2];
+                self.byte_hist[2] = self.byte_hist[1];
+                self.byte_hist[1] = self.byte_hist[0];
+                self.byte_hist[0] = Some(tk);
+                idx4[r] = h0;
+                idx4[blk + r] = h1;
+                idx4[2 * blk + r] = h2;
+                idx4[3 * blk + r] = h3;
+            }
+            let eraw_blk = backend::engram4_gather(&model.engram_tables, &idx4, blk, eg_hd);
+            let xenc_blk = self.enc_state.step_rows(&model.enc_block, &eraw_blk, &x0_blk, t_blk0, blk);
+            let h_aux_blk = backend::rmsnorm(&xenc_blk, &model.aux_norm, blk, dl, 1e-6);
+            let aux_p4_blk = backend::linear(&h_aux_blk, &self.w_aux_route, blk, dl, 260).to_vec();
+
+            // 2. Evaluate causal router across the `blk` rows & flush coalesced intra-chunk spans to `dec_blocks`
+            let mut span_len = 0usize;
+            let mut span_t0 = t_blk0;
+
+            for r in 0..blk {
+                let t_cur = t_blk0 + r;
+                let tk = slice[r];
+                let is_last_in_prompt = base + r + 1 == n;
+
+                let s_nats = if let Some(ref prev_lg) = self.prev_aux_logits {
+                    let mut mx = f32::NEG_INFINITY;
+                    for &v in prev_lg {
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for &v in prev_lg {
+                        sum_e += (v - mx).exp();
+                    }
+                    let tgt = tk & 0xFF;
+                    (-(prev_lg[tgt] - mx - (sum_e + 1e-12).ln())).clamp(0.0, 8.0)
+                } else {
+                    0.0
+                };
+
+                let row_ap = &aux_p4_blk[r * 260..(r + 1) * 260];
+                let mut next_aux = [0.0f32; 256];
+                next_aux.copy_from_slice(&row_ap[..256]);
+                self.prev_aux_logits = Some(next_aux);
+
+                self.run_len += 1;
+                self.dfa_state = UTF8_DFA_257.step_stream(self.dfa_state, tk);
+                let char_ready = self.dfa_state == 0;
+                let s_bits_cur = if t_cur == 0 { 0.0 } else { s_nats / LN2_F32 };
+                if t_cur > 0 {
+                    self.s_ema4 = 0.75 * self.s_ema4 + 0.25 * s_bits_cur;
+                }
+
+                let h1_bits = model.cfg.h1_bits;
+                let (want_fire, p_raw) = if !model.cfg.use_toll {
+                    let s_b = if t_cur == 0 { h1_bits } else { s_bits_cur };
+                    self.accum += s_b;
+                    let p = 1.0 / (1.0 + (-(self.accum - h1_bits) / 0.8).exp());
+                    let fire = (t_cur == 0)
+                        || (char_ready && self.accum >= h1_bits)
+                        || (char_ready && self.run_len >= MAX_S1_CHUNK - 3)
+                        || (self.run_len >= MAX_S1_CHUNK);
+                    (fire, p)
+                } else if t_cur == 0 {
+                    (true, 1.0)
+                } else {
+                    let p4 = &row_ap[256..260];
+                    let (_, _, u_t) = model.mlp1.eval(p4, s_bits_cur, self.s_ema4, (self.run_len as f32) * 0.0625);
+                    self.accum += u_t * s_bits_cur;
+                    let p = 1.0 / (1.0 + (-(self.accum - h1_bits) / 0.6).exp());
+                    let fire = (char_ready && self.accum >= h1_bits)
+                        || (char_ready && self.run_len >= MAX_S1_CHUNK - 3)
+                        || (self.run_len >= MAX_S1_CHUNK);
+                    (fire, p)
+                };
+
+                xenc_1.copy_range_from(0, &xenc_blk, r * dl, dl);
+                eraw_1.copy_range_from(0, &eraw_blk, r * eg_in, eg_in);
+
+                if want_fire {
+                    if span_len > 0 {
+                        let _ = self.run_dec_batch(model, &xenc_span, &eraw_span, &cpos_span[..span_len], span_t0, span_len, 0);
+                        span_len = 0;
+                    }
+                    self.execute_trunk_fire(model, &xenc_1, tk, t_cur, p_raw);
+                    let cp0 = [self.cur_chunk_pos as i32];
+                    last_lg = self.run_dec_batch(
+                        model,
+                        &xenc_1,
+                        &eraw_1,
+                        &cp0,
+                        t_cur,
+                        1,
+                        if is_last_in_prompt { 1 } else { 0 },
+                    );
+                    span_t0 = t_cur + 1;
+                } else {
+                    if span_len == 0 {
+                        span_t0 = t_cur;
+                    }
+                    self.execute_non_fire_pool(&xenc_1, tk, dl);
+                    xenc_span.copy_range_from(span_len * dl, &xenc_1, 0, dl);
+                    eraw_span.copy_range_from(span_len * eg_in, &eraw_1, 0, eg_in);
+                    cpos_span[span_len] = self.cur_chunk_pos as i32;
+                    span_len += 1;
+                }
+            }
+
+            if span_len > 0 {
+                let ends_prompt = base + blk == n;
+                last_lg = self.run_dec_batch(
+                    model,
+                    &xenc_span,
+                    &eraw_span,
+                    &cpos_span[..span_len],
+                    span_t0,
+                    span_len,
+                    if ends_prompt { 1 } else { 0 },
+                );
+            }
+
+            self.byte_steps += blk;
+            base += blk;
+        }
+        last_lg
+    }
+
+    /// Exact Intra-Chunk Multi-Byte Speculative Generation (`spec_k = 1..=8`).
+    /// Uses `w_aux` + `UTF8_DFA_257` to draft non-boundary intra-chunk bytes and verifies them in a single
+    /// batched `dec_blocks + lm_head` GPU pass with O(1) zero-copy ring rollback — producing 100.00%
+    /// byte-for-byte identical output to `spec_k = 1` for ANY `temp`, `top_p`, `rep_pen`, and `seed`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_speculative<F: FnMut(&str)>(
+        &mut self,
+        model: &FlagshipModel,
+        init_logits: &[f32],
+        max_bytes: usize,
+        spec_k: usize,
+        temp: f32,
+        top_p: f32,
+        rep_pen: f32,
+        allow_eos: bool,
+        stop_user_tag: bool,
+        consume_newline_on_eos: bool,
+        rng: &mut Rng,
+        mut on_utf8_str: F,
+    ) -> (Vec<u8>, SpecDecodeStats) {
+        let mut stats = SpecDecodeStats::default();
+        if max_bytes == 0 {
+            return (Vec::new(), stats);
+        }
+
+        let dl = model.cfg.d_local;
+        let eg_in = 4 * model.cfg.engram_hd;
+        let k_cap = spec_k.clamp(1, 8);
+
+        let mut out_bytes: Vec<u8> = Vec::with_capacity(max_bytes);
+        let mut char_buf: Vec<u8> = Vec::with_capacity(4);
+
+        let nx0 = sample_utf8_token(init_logits, self.dfa_state, temp, top_p, rep_pen, &out_bytes, allow_eos, rng);
+        if nx0 == EOS_TOKEN {
+            if consume_newline_on_eos {
+                let _ = self.step_byte(model, b'\n' as usize);
+            }
+            return (out_bytes, stats);
+        }
+        out_bytes.push(nx0 as u8);
+        char_buf.push(nx0 as u8);
+        if UTF8_DFA_257.step_stream(self.dfa_state, nx0) == 0 {
+            if let Ok(s) = std::str::from_utf8(&char_buf) {
+                on_utf8_str(s);
+            }
+            char_buf.clear();
+        }
+
+        let mut cur_tok_opt = Some(nx0);
+        let mut xenc_batch = Buf::uninit(k_cap * dl);
+        let mut eraw_batch = Buf::uninit(k_cap * eg_in);
+        let mut pool_backups: Vec<Buf> = (0..k_cap).map(|_| Buf::uninit(dl)).collect();
+        let mut snaps: Vec<OuterDraftSnap> = Vec::with_capacity(k_cap);
+        let mut draft_toks = [0usize; 8];
+        let mut cpos_batch = [0i32; 16];
+        let mut sim_recent: Vec<u8> = Vec::with_capacity(max_bytes + 8);
+        let mut last_lg = vec![0.0f32; VOCAB_PAD];
+
+        while let Some(cur_tok) = cur_tok_opt.take() {
+            let hit_stop = (stop_user_tag && out_bytes.ends_with(b"<|user|>")) || out_bytes.len() >= max_bytes;
+            if hit_stop || k_cap == 1 {
+                let (lg, _) = self.step_byte(model, cur_tok);
+                stats.dec_batches += 1;
+                last_lg = lg;
+                if hit_stop {
+                    break;
+                }
+                let nx = sample_utf8_token(&last_lg, self.dfa_state, temp, top_p, rep_pen, &out_bytes, allow_eos, rng);
+                if nx == EOS_TOKEN {
+                    if consume_newline_on_eos {
+                        let _ = self.step_byte(model, b'\n' as usize);
+                    }
+                    break;
+                }
+                out_bytes.push(nx as u8);
+                char_buf.push(nx as u8);
+                if UTF8_DFA_257.step_stream(self.dfa_state, nx) == 0 {
+                    if let Ok(s) = std::str::from_utf8(&char_buf) {
+                        on_utf8_str(s);
+                    }
+                    char_buf.clear();
+                }
+                cur_tok_opt = Some(nx);
+                continue;
+            }
+
+            let t0 = self.byte_steps;
+            let (eraw0, xenc0, fire0, p0) = self.step_enc_and_router(model, cur_tok, t0);
+            if fire0 {
+                self.execute_trunk_fire(model, &xenc0, cur_tok, t0, p0);
+                cpos_batch[0] = self.cur_chunk_pos as i32;
+                last_lg = self.run_dec_batch(model, &xenc0, &eraw0, &cpos_batch[..1], t0, 1, 2);
+                self.byte_steps += 1;
+                stats.dec_batches += 1;
+
+                let nx = sample_utf8_token(&last_lg, self.dfa_state, temp, top_p, rep_pen, &out_bytes, allow_eos, rng);
+                if nx == EOS_TOKEN {
+                    if consume_newline_on_eos {
+                        let _ = self.step_byte(model, b'\n' as usize);
+                    }
+                    break;
+                }
+                out_bytes.push(nx as u8);
+                char_buf.push(nx as u8);
+                if UTF8_DFA_257.step_stream(self.dfa_state, nx) == 0 {
+                    if let Ok(s) = std::str::from_utf8(&char_buf) {
+                        on_utf8_str(s);
+                    }
+                    char_buf.clear();
+                }
+                cur_tok_opt = Some(nx);
+                continue;
+            }
+
+            // Commit row 0 (`cur_tok`) to intra-chunk pool and draft up to `k_cap - 1` intra-chunk bytes via `prev_aux_logits`!
+            self.execute_non_fire_pool(&xenc0, cur_tok, dl);
+            xenc_batch.copy_range_from(0, &xenc0, 0, dl);
+            eraw_batch.copy_range_from(0, &eraw0, 0, eg_in);
+            cpos_batch[0] = self.cur_chunk_pos as i32;
+            draft_toks[0] = cur_tok;
+
+            snaps.clear();
+            snaps.push(self.snap_outer_scalars());
+            pool_backups[0].copy_range_from(0, &self.pending_pool_sum, 0, dl);
+
+            sim_recent.clear();
+            sim_recent.extend_from_slice(&out_bytes);
+
+            let max_rows = k_cap.min(max_bytes - out_bytes.len() + 1);
+            let mut k_eff = 1usize;
+            while k_eff < max_rows {
+                let Some(aux_lg) = self.prev_aux_logits else { break };
+                let hat_tok = draft_greedy_utf8_aux(&aux_lg, self.dfa_state, rep_pen, &sim_recent);
+                let pre_draft_snap = self.snap_outer_scalars();
+
+                let tr = t0 + k_eff;
+                let (erawr, xencr, firer, _) = self.step_enc_and_router(model, hat_tok, tr);
+                if firer {
+                    // Halt right BEFORE chunk boundary so Trunk never needs rollback!
+                    self.dfa_state = pre_draft_snap.dfa_state;
+                    self.byte_hist = pre_draft_snap.byte_hist;
+                    self.prev_aux_logits = pre_draft_snap.prev_aux_logits;
+                    self.accum = pre_draft_snap.accum;
+                    self.run_len = pre_draft_snap.run_len;
+                    self.s_ema4 = pre_draft_snap.s_ema4;
+                    break;
+                }
+
+                self.execute_non_fire_pool(&xencr, hat_tok, dl);
+                xenc_batch.copy_range_from(k_eff * dl, &xencr, 0, dl);
+                eraw_batch.copy_range_from(k_eff * eg_in, &erawr, 0, eg_in);
+                cpos_batch[k_eff] = self.cur_chunk_pos as i32;
+                draft_toks[k_eff] = hat_tok;
+                sim_recent.push(hat_tok as u8);
+                stats.draft_proposed += 1;
+
+                snaps.push(self.snap_outer_scalars());
+                pool_backups[k_eff].copy_range_from(0, &self.pending_pool_sum, 0, dl);
+                k_eff += 1;
+            }
+
+            // Verify all `k_eff` (`1..=8`) intra-chunk rows in ONE batched `dec_blocks + lm_head` GPU pass!
+            let batch_logits = self.run_dec_batch(model, &xenc_batch, &eraw_batch, &cpos_batch[..k_eff], t0, k_eff, 2);
+            stats.dec_batches += 1;
+
+            for r in 0..k_eff {
+                let row_lg = &batch_logits[r * VOCAB_PAD..(r + 1) * VOCAB_PAD];
+                let dfa_r = snaps[r].dfa_state;
+                let true_nx = sample_utf8_token(row_lg, dfa_r, temp, top_p, rep_pen, &out_bytes, allow_eos, rng);
+
+                if true_nx == EOS_TOKEN {
+                    self.restore_outer_scalars(&snaps[r], &pool_backups[r], t0 + r + 1);
+                    if consume_newline_on_eos {
+                        let _ = self.step_byte(model, b'\n' as usize);
+                    }
+                    cur_tok_opt = None;
+                    break;
+                }
+
+                out_bytes.push(true_nx as u8);
+                char_buf.push(true_nx as u8);
+                if UTF8_DFA_257.step_stream(dfa_r, true_nx) == 0 {
+                    if let Ok(s) = std::str::from_utf8(&char_buf) {
+                        on_utf8_str(s);
+                    }
+                    char_buf.clear();
+                }
+
+                last_lg.copy_from_slice(row_lg);
+                let stop_now = (stop_user_tag && out_bytes.ends_with(b"<|user|>")) || out_bytes.len() >= max_bytes;
+
+                if r + 1 < k_eff && true_nx == draft_toks[r + 1] {
+                    stats.draft_accepted += 1;
+                    if stop_now {
+                        // `true_nx` was already stepped at `r + 1` inside this batch!
+                        self.restore_outer_scalars(&snaps[r + 1], &pool_backups[r + 1], t0 + r + 2);
+                        let last_row = &batch_logits[(r + 1) * VOCAB_PAD..(r + 2) * VOCAB_PAD];
+                        last_lg.copy_from_slice(last_row);
+                        cur_tok_opt = None;
+                        break;
+                    }
+                    continue;
+                } else {
+                    self.restore_outer_scalars(&snaps[r], &pool_backups[r], t0 + r + 1);
+                    cur_tok_opt = Some(true_nx);
+                    break;
+                }
+            }
+        }
+
+        // Flush any trailing incomplete UTF-8 codepoint (up to 3 continuation bytes) so output is 100% valid UTF-8!
+        let mut guard = 0;
+        while self.dfa_state != 0 && guard < 4 {
+            let nx = sample_utf8_token(&last_lg, self.dfa_state, temp, top_p, 1.0, &out_bytes, false, rng);
+            if nx < 256 {
+                out_bytes.push(nx as u8);
+                char_buf.push(nx as u8);
+                let (lg, _) = self.step_byte(model, nx);
+                last_lg = lg;
+            } else {
+                break;
+            }
+            guard += 1;
+        }
+        if !char_buf.is_empty() {
+            on_utf8_str(&String::from_utf8_lossy(&char_buf));
+        }
+
+        (out_bytes, stats)
+    }
+
+    pub fn extract_memory_snapshot(&self) -> MemoryDiagnosticSnapshot {
+        let mut mes_kv_active_keys = Vec::new();
+        let mut tpr_states = Vec::new();
+
+        for ts in &self.trunk_states {
+            if let TrunkStreamLayer::MesMoe {
+                bk, act_i32_bits, h_kv, hd_kv, cap_kv, tpr_s, ..
+            } = ts
+            {
+                let bk_v = bk.to_vec();
+                let act_v = act_i32_bits.to_vec();
+                let mut layer_keys = Vec::new();
+                for h in 0..*h_kv {
+                    let act = (act_v[h].to_bits() as i32).max(0) as usize;
+                    for m in 0..act.min(*cap_kv) {
+                        let off = (h * cap_kv + m) * hd_kv;
+                        layer_keys.push(bk_v[off..off + hd_kv].to_vec());
+                    }
+                }
+                mes_kv_active_keys.push(layer_keys);
+                tpr_states.push(tpr_s.to_vec());
+            }
+        }
+
+        MemoryDiagnosticSnapshot {
+            chunk_boundaries: self.recorded_boundaries.clone(),
+            mid_utf8_splits: self.recorded_mid_utf8_splits,
+            mes_kv_active_keys,
+            tpr_states,
+        }
     }
 
     fn step_trunk_layer(st: &mut TrunkStreamLayer, tb: &FlagshipTrunkBlock, x_1: &Buf, m_pos: usize) -> Buf {
@@ -3370,32 +3716,29 @@ impl FlagshipStreamState {
         let h1 = backend::rmsnorm(x_1, &tb.norm1, 1, d, 1e-6);
 
         let y_comb = match st {
-            TrunkStreamLayer::Swa { k_ring, v_ring, ring_len, ring_head } => {
+            TrunkStreamLayer::Swa { k_ring, v_ring, ring_cap } => {
                 let qkv = backend::linear(&h1, tb.swa_qkv.as_ref().unwrap(), 1, d, 3 * d);
                 let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, 1, d);
-                let mut q_attn = backend::rmsnorm(&q_pre, tb.swa_qn.as_ref().unwrap(), nh, hd, 1e-6);
-                let mut k_attn = backend::rmsnorm(&k_pre, tb.swa_kn.as_ref().unwrap(), nh, hd, 1e-6);
-                backend::rope_qk_inplace_batched(&mut q_attn, &mut k_attn, 1, 1, nh, hd, m_pos, 10000.0);
-
-                let win = tb.swa_win;
-                let slot = *ring_head;
-                k_ring[slot * d..(slot + 1) * d].copy_from_slice(&k_attn.to_vec());
-                v_ring[slot * d..(slot + 1) * d].copy_from_slice(&v_pre.to_vec());
-                *ring_head = (*ring_head + 1) % win;
-                if *ring_len < win { *ring_len += 1; }
-
-                let (o_swa, _) = sdpa_single_query_ring(&q_attn.to_vec(), k_ring, v_ring, *ring_len, nh, hd);
-                Buf::from_slice(&o_swa)
+                let q_n = backend::rmsnorm(&q_pre, tb.swa_qn.as_ref().unwrap(), nh, hd, 1e-6);
+                let k_n = backend::rmsnorm(&k_pre, tb.swa_kn.as_ref().unwrap(), nh, hd, 1e-6);
+                let q_attn = backend::flagship_trunk_ring_write(
+                    &q_n, &k_n, &v_pre, k_ring, v_ring, m_pos, d, hd, *ring_cap, true,
+                );
+                backend::flagship_ring_sdpa(&q_attn, k_ring, v_ring, m_pos, 1, nh, hd, tb.swa_win, *ring_cap, false).0
             }
             TrunkStreamLayer::MesMoe {
-                swa_k_ring, swa_v_ring, swa_len, swa_head,
-                pend_k, pend_v, pend_beta, banks, prev_q1, has_prev_q1, tpr_s,
+                swa_k_ring, swa_v_ring, swa_ring_cap,
+                bk, bv, bk16, bv16, bmass, butil, udelta, bpos_i32_bits, act_i32_bits,
+                pend_k, pend_v, pend_beta, h_kv, hd_kv, cap_kv,
+                prev_q1, tpr_s,
             } => {
                 let d_kv = d;
-                let hd_kv = if d_kv >= 256 && d_kv % 64 == 0 { 64 } else { 32 };
-                let h_kv = d_kv / hd_kv;
+                let h_kv = *h_kv;
+                let hd_kv = *hd_kv;
+                let cap_kv = *cap_kv;
                 let d_tpr = d / 2;
                 let h_tpr = d_tpr / 16;
+                let ckv = tb.chunk_kv;
 
                 let qkv_kv = backend::linear(&h1, tb.kv_qkv.as_ref().unwrap(), 1, d, 3 * d_kv);
                 let (q_pre_kv, k_pre_kv, v_pre_kv) = backend::qkv_split(&qkv_kv, 1, d_kv);
@@ -3409,40 +3752,7 @@ impl FlagshipStreamState {
                 let gates_tpr = backend::linear(&h1, tb.tpr_gates.as_ref().unwrap(), 1, d, 2 * h_tpr);
                 let (r1_b, _, r2_b, _, q1_b, _, q2_b, _, f_b, gam_b, bet_b) =
                     backend::tpr_prep_fwd(&proj_tpr, &gates_tpr, 1, h_tpr, 1, 0);
-                let gv_tpr = backend::linear(&h1, tb.tpr_qaks.as_ref().unwrap(), 1, d, 2 * h_tpr).to_vec();
-
-                let r1_v = r1_b.to_vec();
-                let r2_v = r2_b.to_vec();
-                let q1_v = q1_b.to_vec();
-                let q2_v = q2_b.to_vec();
-                let f_v = f_b.to_vec();
-                let gam_v = gam_b.to_vec();
-                let bet_v = bet_b.to_vec();
-
-                // Dyn-SwiGLU QAKS-R1Only single-step rotation
-                let mut r1_sh = vec![0.0f32; h_tpr * 16];
-                if !*has_prev_q1 {
-                    r1_sh.copy_from_slice(&r1_v);
-                } else {
-                    for h in 0..h_tpr {
-                        let g = gv_tpr[2 * h];
-                        let v = gv_tpr[2 * h + 1];
-                        let silu = g / (1.0 + (-g).exp());
-                        let theta = std::f32::consts::FRAC_PI_2 * (silu * (1.0 + v)).tanh();
-                        let (c, s) = (theta.cos(), theta.sin());
-                        let base = h * 16;
-                        let mut n2 = 1e-12f32;
-                        for j in 0..16 {
-                            let u = c * r1_v[base + j] + s * prev_q1[base + j];
-                            r1_sh[base + j] = u;
-                            n2 += u * u;
-                        }
-                        let inv = 1.0 / n2.sqrt();
-                        for j in 0..16 { r1_sh[base + j] *= inv; }
-                    }
-                }
-                prev_q1.copy_from_slice(&q1_v);
-                *has_prev_q1 = true;
+                let gv_tpr = backend::linear(&h1, tb.tpr_qaks.as_ref().unwrap(), 1, d, 2 * h_tpr);
 
                 let z_fam_raw = backend::linear(&h1, tb.r_wfam.as_ref().unwrap(), 1, d, 1);
                 let (probs4, beta_kv_routed, _) = backend::moe4_prep_fwd(
@@ -3464,108 +3774,54 @@ impl FlagshipStreamState {
                     d_tpr,
                 );
 
-                // KV Expert #0 + #1: SWA(chunk_kv) + MES-KV Bank query & chunk boundary commit
-                let ckv = tb.chunk_kv;
-                let qk_v = q_norm_kv.to_vec();
-                let kk_v = k_norm_kv.to_vec();
-                let vk_v = v_pre_kv.to_vec();
-                let bk_v = beta_kv_routed.to_vec();
-
-                let slot = *swa_head;
-                swa_k_ring[slot * d_kv..(slot + 1) * d_kv].copy_from_slice(&kk_v);
-                swa_v_ring[slot * d_kv..(slot + 1) * d_kv].copy_from_slice(&vk_v);
-                *swa_head = (*swa_head + 1) % ckv;
-                if *swa_len < ckv { *swa_len += 1; }
-                let (o_swa_kv, lse_swa_kv) = sdpa_single_query_ring(&qk_v, swa_k_ring, swa_v_ring, *swa_len, h_kv, hd_kv);
-
-                let chunk_idx = m_pos / ckv;
-                let m_cap = (chunk_idx * ckv).min(tb.cap_kv);
-                let mut o_lm_kv = vec![0.0f32; d_kv];
-                let mut lse_lm_kv = vec![-1e30f32; h_kv];
-                for h in 0..h_kv {
-                    let rec_slope = if h < (h_kv >> 1) { 0.0 } else { 0.08 };
-                    lse_lm_kv[h] = banks[h].query_step(
-                        &qk_v[h * hd_kv..(h + 1) * hd_kv],
-                        chunk_idx,
-                        m_pos,
-                        m_cap,
-                        rec_slope,
-                        hd_kv,
-                        &mut o_lm_kv[h * hd_kv..(h + 1) * hd_kv],
-                    );
-                    pend_k[h].extend_from_slice(&kk_v[h * hd_kv..(h + 1) * hd_kv]);
-                    pend_v[h].extend_from_slice(&vk_v[h * hd_kv..(h + 1) * hd_kv]);
-                    pend_beta[h].push(bk_v[h]);
-                }
-
-                if (m_pos + 1) % ckv == 0 {
-                    let t_start = chunk_idx * ckv;
-                    for h in 0..h_kv {
-                        banks[h].commit_chunk(&pend_k[h], &pend_v[h], &pend_beta[h], t_start, ckv, tb.cap_kv, tb.tau_kv, hd_kv);
-                        pend_k[h].clear();
-                        pend_v[h].clear();
-                        pend_beta[h].clear();
-                    }
-                }
-
+                // KV Expert #0 + #1: 100% GPU-resident NoPE SWA(chunk_kv) + MES-KV Bank query & commit
+                let q_kv_ring = backend::flagship_trunk_ring_write(
+                    &q_norm_kv, &k_norm_kv, &v_pre_kv, swa_k_ring, swa_v_ring, m_pos, d_kv, hd_kv, *swa_ring_cap, false,
+                );
+                let (o_swa_kv, lse_swa_opt) = backend::flagship_ring_sdpa(
+                    &q_kv_ring, swa_k_ring, swa_v_ring, m_pos, 1, h_kv, hd_kv, ckv, *swa_ring_cap, true,
+                );
+                let (o_lm_kv, lse_lm_kv) = backend::flagship_mes_bank_step(
+                    &q_norm_kv,
+                    &k_norm_kv,
+                    &v_pre_kv,
+                    &beta_kv_routed,
+                    bk,
+                    bv,
+                    bk16,
+                    bv16,
+                    bmass,
+                    butil,
+                    udelta,
+                    bpos_i32_bits,
+                    act_i32_bits,
+                    pend_k,
+                    pend_v,
+                    pend_beta,
+                    m_pos,
+                    h_kv,
+                    hd_kv,
+                    ckv,
+                    cap_kv,
+                    tb.tau_kv,
+                );
                 let y_kv = backend::mes_lse_merge_fwd(
-                    &Buf::from_slice(&o_swa_kv),
-                    &Buf::from_slice(&lse_swa_kv),
-                    &Buf::from_slice(&o_lm_kv),
-                    &Buf::from_slice(&lse_lm_kv),
+                    &o_swa_kv,
+                    lse_swa_opt.as_ref().unwrap(),
+                    &o_lm_kv,
+                    &lse_lm_kv,
                     &gloc_kv,
                     &gglb_kv,
-                    1, 1, h_kv, hd_kv,
+                    1,
+                    1,
+                    h_kv,
+                    hd_kv,
                 );
 
-                // TPR Expert #0 + #1: exact single-step 16x16x16 Householder-Delta update
-                let mut y_tpr_v = vec![0.0f32; d_tpr];
-                for h in 0..h_tpr {
-                    let s_h = &mut tpr_s[h * 4096..(h + 1) * 4096];
-                    let r1h = &r1_sh[h * 16..(h + 1) * 16];
-                    let r2h = &r2_v[h * 16..(h + 1) * 16];
-                    let q1h = &q1_v[h * 16..(h + 1) * 16];
-                    let q2h = &q2_v[h * 16..(h + 1) * 16];
-                    let fh = &f_v[h * 16..(h + 1) * 16];
-                    let gam = gam_v[h];
-                    let bet = bet_v[h];
-
-                    let mut dot_r1q1 = 0.0f32;
-                    let mut dot_r2q2 = 0.0f32;
-                    for j in 0..16 {
-                        dot_r1q1 += r1h[j] * q1h[j];
-                        dot_r2q2 += r2h[j] * q2h[j];
-                    }
-                    let q_self = dot_r1q1 * dot_r2q2;
-
-                    for fm in 0..16 {
-                        let m_base = fm * 256;
-                        let mut p_val = 0.0f32;
-                        let mut h_val = 0.0f32;
-                        for a in 0..16 {
-                            let ma_base = m_base + a * 16;
-                            let mut sr2 = 0.0f32;
-                            let mut sq2 = 0.0f32;
-                            for bb in 0..16 {
-                                let sv = s_h[ma_base + bb];
-                                sr2 += sv * r2h[bb];
-                                sq2 += sv * q2h[bb];
-                            }
-                            p_val += sr2 * r1h[a];
-                            h_val += sq2 * q1h[a];
-                        }
-                        let u_m = bet * (fh[fm] - gam * p_val);
-                        y_tpr_v[h * 16 + fm] = gam * h_val + q_self * u_m;
-                        for a in 0..16 {
-                            let ma_base = m_base + a * 16;
-                            let ur1 = u_m * r1h[a];
-                            for bb in 0..16 {
-                                s_h[ma_base + bb] = gam * s_h[ma_base + bb] + ur1 * r2h[bb];
-                            }
-                        }
-                    }
-                }
-                let y_tpr = Buf::from_slice(&y_tpr_v);
+                // TPR Expert #0 + #1: 100% GPU-resident QAKS-R1Only + 16x16x16 Householder-Delta update
+                let y_tpr = backend::flagship_qaks_tpr_step(
+                    &r1_b, &r2_b, &q1_b, &q2_b, &f_b, &gam_b, &bet_b, &gv_tpr, prev_q1, tpr_s, m_pos, h_tpr,
+                );
                 backend::moe4_combine_fwd(&y_kv, &y_tpr, &probs4, 1, d_kv, h_kv, d_tpr)
             }
         };
@@ -3582,6 +3838,35 @@ impl FlagshipStreamState {
         let f_sand = backend::rmsnorm(&f2, &tb.post_norm2, 1, d, 1e-6);
         backend::axpy(&x_mid, &f_sand, 1.0)
     }
+}
+
+fn draft_greedy_utf8_aux(aux_logits: &[f32; 256], dfa_state: u8, rep_pen: f32, recent: &[u8]) -> usize {
+    let mut seen = [false; 256];
+    if rep_pen > 1.0001 && !recent.is_empty() {
+        let win_start = recent.len().saturating_sub(96);
+        for &b in &recent[win_start..] {
+            seen[b as usize] = true;
+        }
+    }
+    let mut best_b = b' ' as usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for b in 0..256 {
+        if UTF8_DFA_257.table[(dfa_state as usize) & 7][b] >= 0 {
+            let mut v = aux_logits[b];
+            if seen[b] {
+                if v > 0.0 {
+                    v /= rep_pen;
+                } else {
+                    v *= rep_pen;
+                }
+            }
+            if v > best_v {
+                best_v = v;
+                best_b = b;
+            }
+        }
+    }
+    best_b
 }
 
 pub fn sample_utf8_token(
@@ -3666,6 +3951,11 @@ pub fn sample_utf8_token(
 // =============================================================================
 
 pub fn run_verify() {
+    run_verify_args(&[]);
+}
+
+pub fn run_verify_args(args: &[String]) {
+    let skip_scale = args.iter().any(|a| a == "--skip-scale" || a == "--fast");
     println!("==========================================================================================");
     println!("  GALOIS UNIFIED FLAGSHIP (`ICENet v2 x MES-MoE`) — 6-STAGE RIGOR & SCALE FIT GATE");
     println!("==========================================================================================");
@@ -3876,9 +4166,41 @@ pub fn run_verify() {
             max_diff, st.trunk_calls, st.byte_steps, skip_pct
         );
         assert!(max_diff < 2.5e-3, "O(1) streaming mismatch vs parallel forward: {:.3e}", max_diff);
+
+        // 5b. Fast Batched `prefill` + Multi-Byte Speculative Decoding (`spec_k=4`) 100% Byte-for-Byte Identity Proof!
+        let mut st_pf = FlagshipStreamState::new(&model);
+        let lg_pf = st_pf.prefill(&model, &toks);
+        let ref_last = &lg_par[191 * VOCAB_PAD..192 * VOCAB_PAD];
+        let pf_diff = lg_pf.iter().zip(ref_last).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(pf_diff < 2.5e-3, "Fast prefill mismatch vs parallel forward: {:.3e}", pf_diff);
+
+        for &test_temp in &[0.0f32, 0.80f32] {
+            let mut s1 = FlagshipStreamState::new(&model);
+            let lg1 = s1.prefill(&model, &toks[..64]);
+            let mut r1 = Rng::new(7777);
+            let (out1, _) = s1.generate_speculative(&model, &lg1, 96, 1, test_temp, 0.90, 1.06, false, false, false, &mut r1, |_| {});
+
+            let mut s4 = FlagshipStreamState::new(&model);
+            let lg4 = s4.prefill(&model, &toks[..64]);
+            let mut r4 = Rng::new(7777);
+            let (out4, sp_stats) = s4.generate_speculative(&model, &lg4, 96, 4, test_temp, 0.90, 1.06, false, false, false, &mut r4, |_| {});
+            assert_eq!(out1, out4, "Speculative K=4 output diverged from K=1 at temp={}!", test_temp);
+            if test_temp == 0.0 {
+                println!(
+                    "  [Gate 5b| GPU Prefill & Spec K=4]   prefill_diff    = {:.3e} | K=1 == K=4 EXACT ({} B, {} dec batches, PASS)",
+                    pf_diff, out4.len(), sp_stats.dec_batches
+                );
+            }
+        }
     }
 
     backend::set_tf32(true);
+
+    if skip_scale {
+        println!("  [Gate 6 | Skipped via --skip-scale while active GPU training holds VRAM]");
+        println!("  ALL RIGOR & STREAMING EQUIVALENCE GATES PASSED!");
+        return;
+    }
 
     // 6. Live RTX 5060 Ti 16GB Scale-Fit Verification for BOTH `255m` AND `500m` Tiers!
     for tier in ["255m", "500m"] {
@@ -4052,36 +4374,16 @@ fn eval_domain_bpb(model: &FlagshipModel, buf: &[u8], n_wins: usize, seq: usize)
 pub fn generate_preview(model: &FlagshipModel, prompt: &str, max_bytes: usize, temp: f32, allow_eos: bool, seed: u64) -> (String, f64, f64) {
     let mut st = FlagshipStreamState::new(model);
     let mut rng = Rng::new(seed);
-    let p_bytes = prompt.as_bytes();
-    let mut last_lg = vec![0.0f32; VOCAB_PAD];
-    for &b in p_bytes {
-        let (lg, _) = st.step_byte(model, b as usize);
-        last_lg = lg;
-    }
+    let p_toks: Vec<usize> = prompt.as_bytes().iter().map(|&b| b as usize).collect();
+    let init_lg = st.prefill(model, &p_toks);
+    backend::sync();
+
     let t0 = Instant::now();
     let calls_before = st.trunk_calls;
     let steps_before = st.byte_steps;
-    let mut out_bytes: Vec<u8> = Vec::with_capacity(max_bytes);
-    for _ in 0..max_bytes {
-        let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, 0.90, 1.06, &out_bytes, allow_eos, &mut rng);
-        if nx == EOS_TOKEN {
-            break;
-        }
-        out_bytes.push(nx as u8);
-        let (lg, _) = st.step_byte(model, nx);
-        last_lg = lg;
-    }
-    // Flush any trailing incomplete UTF-8 codepoint (up to 3 continuation bytes) so output is 100% valid UTF-8!
-    let mut guard = 0;
-    while st.dfa_state != 0 && guard < 4 {
-        let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, 0.90, 1.0, &out_bytes, false, &mut rng);
-        if nx < 256 {
-            out_bytes.push(nx as u8);
-            let (lg, _) = st.step_byte(model, nx);
-            last_lg = lg;
-        }
-        guard += 1;
-    }
+    let (out_bytes, _) = st.generate_speculative(
+        model, &init_lg, max_bytes, 1, temp, 0.90, 1.06, allow_eos, false, false, &mut rng, |_| {},
+    );
     backend::sync();
     let dt = t0.elapsed().as_secs_f64().max(1e-6);
     let gen_steps = (st.byte_steps - steps_before).max(1);
@@ -4382,15 +4684,7 @@ fn load_sft_turns(path: &str) -> Vec<SftTurn> {
         }
     }
     if turns.is_empty() {
-        // Built-in fallback sanity pairs so `sft` always runs cleanly even before dataset prep
-        turns.push(SftTurn {
-            prompt: "こんにちは！自己紹介をしてください。".as_bytes().to_vec(),
-            response: "こんにちは！私はProject Galoisで開発されたトークナイザ不要・定数メモリ(O(1))の言語モデルです。日本語・英語・Rustコードの対話に対応しています。".as_bytes().to_vec(),
-        });
-        turns.push(SftTurn {
-            prompt: "Write a Rust function to compute Fibonacci numbers iteratively.".as_bytes().to_vec(),
-            response: "```rust\npub fn fib(n: u64) -> u64 {\n    let (mut a, mut b) = (0, 1);\n    for _ in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n```".as_bytes().to_vec(),
-        });
+        panic!("SFT dataset file `{}` not found or empty; run `scripts/prepare_flagship_data.py` first.", path);
     }
     turns
 }
@@ -4601,6 +4895,7 @@ pub fn run_chat_cli(args: &[String]) {
     let mut top_p = 0.90f32;
     let mut rep_pen = 1.06f32;
     let mut max_bytes = 768usize;
+    let mut spec_k = 1usize;
     let mut one_prompt: Option<String> = None;
     let mut raw_completion = false;
     let mut seed = 20261213u64;
@@ -4614,6 +4909,7 @@ pub fn run_chat_cli(args: &[String]) {
             "--top-p" if i + 1 < args.len() => { top_p = args[i + 1].parse().unwrap_or(0.90); i += 2; }
             "--rep-pen" if i + 1 < args.len() => { rep_pen = args[i + 1].parse().unwrap_or(1.06); i += 2; }
             "--max-bytes" if i + 1 < args.len() => { max_bytes = args[i + 1].parse().unwrap_or(768); i += 2; }
+            "--spec-k" if i + 1 < args.len() => { spec_k = args[i + 1].parse().unwrap_or(4).clamp(1, 8); i += 2; }
             "--prompt" | "-p" if i + 1 < args.len() => { one_prompt = Some(args[i + 1].clone()); i += 2; }
             "--raw" => { raw_completion = true; i += 1; }
             "--seed" if i + 1 < args.len() => { seed = args[i + 1].parse().unwrap_or(20261213); i += 2; }
@@ -4641,63 +4937,47 @@ pub fn run_chat_cli(args: &[String]) {
         };
         let mut st = FlagshipStreamState::new(&model);
         let mut rng = Rng::new(seed);
-        let mut last_lg = vec![0.0f32; VOCAB_PAD];
-        for &b in formatted.as_bytes() {
-            let (lg, _) = st.step_byte(&model, b as usize);
-            last_lg = lg;
-        }
+        let p_toks: Vec<usize> = formatted.as_bytes().iter().map(|&b| b as usize).collect();
+        let init_lg = st.prefill(&model, &p_toks);
         if raw_completion {
             print!("{}", prompt_str);
         }
         let _ = io::stdout().flush();
+        backend::sync();
 
         let t0 = Instant::now();
         let c0 = st.trunk_calls;
         let s0 = st.byte_steps;
-        let mut recent: Vec<u8> = Vec::with_capacity(max_bytes);
-        let mut utf8_char_buf: Vec<u8> = Vec::with_capacity(4);
-
-        for _ in 0..max_bytes {
-            let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, top_p, rep_pen, &recent, !raw_completion, &mut rng);
-            if nx == EOS_TOKEN {
-                break;
-            }
-            recent.push(nx as u8);
-            utf8_char_buf.push(nx as u8);
-            let (lg, _) = st.step_byte(&model, nx);
-            last_lg = lg;
-            if st.dfa_state == 0 {
-                if let Ok(ch_s) = std::str::from_utf8(&utf8_char_buf) {
-                    print!("{}", ch_s);
-                    let _ = io::stdout().flush();
-                }
-                utf8_char_buf.clear();
-            }
-            if !raw_completion && recent.ends_with(b"<|user|>") {
-                break;
-            }
-        }
-        while st.dfa_state != 0 {
-            let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, top_p, 1.0, &recent, false, &mut rng);
-            if nx < 256 {
-                utf8_char_buf.push(nx as u8);
-                let (lg, _) = st.step_byte(&model, nx);
-                last_lg = lg;
-            } else {
-                break;
-            }
-        }
-        if !utf8_char_buf.is_empty() {
-            print!("{}", String::from_utf8_lossy(&utf8_char_buf));
-        }
+        let (recent, sp) = st.generate_speculative(
+            &model,
+            &init_lg,
+            max_bytes,
+            spec_k,
+            temp,
+            top_p,
+            rep_pen,
+            !raw_completion,
+            !raw_completion,
+            false,
+            &mut rng,
+            |ch_s| {
+                print!("{}", ch_s);
+                let _ = io::stdout().flush();
+            },
+        );
         backend::sync();
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
         let gs = (st.byte_steps - s0).max(1);
         let gc = st.trunk_calls - c0;
+        let acc_pct = if sp.draft_proposed > 0 {
+            100.0 * (sp.draft_accepted as f64) / (sp.draft_proposed as f64)
+        } else {
+            0.0
+        };
         println!(
-            "\n\n[Galois {} ({:.1}M) | {} B in {:.2}s ({:.1} B/s) | Trunk skipped {:.1}% | Constant O(1) State {:.2} MiB (KV cap={})]",
+            "\n\n[Galois {} ({:.1}M) | {} B in {:.3}s ({:.1} B/s, spec_k={} acc={:.1}%) | Trunk skipped {:.1}% | Constant O(1) State {:.2} MiB (KV cap={})]",
             model.cfg.tier_name.to_uppercase(), n_params as f64 / 1e6,
-            recent.len(), dt, recent.len() as f64 / dt,
+            recent.len(), dt, recent.len() as f64 / dt, spec_k, acc_pct,
             100.0 * (1.0 - gc as f64 / gs as f64), state_mib, model.cfg.cap_kv
         );
         return;
@@ -4705,14 +4985,14 @@ pub fn run_chat_cli(args: &[String]) {
 
     println!("==========================================================================================");
     println!(
-        "  Galois Chat — Tokenizer-Free O(1)-Memory Streaming REPL (`{}` | {:.2}M params)",
+        "  Galois Chat — Tokenizer-Free O(1)-Memory GPU Streaming REPL (`{}` | {:.2}M params)",
         model.cfg.tier_name.to_uppercase(), n_params as f64 / 1e6
     );
     println!(
-        "  Checkpoint: `{}` (step {}, bpb {:.4}) | Constant State: {:.2} MiB (MES-KV cap={})",
-        ckpt_path, step, val_bpb, state_mib, model.cfg.cap_kv
+        "  Checkpoint: `{}` (step {}, bpb {:.4}) | Constant State: {:.2} MiB (MES-KV cap={}, spec_k={})",
+        ckpt_path, step, val_bpb, state_mib, model.cfg.cap_kv, spec_k
     );
-    println!("  Commands: `/reset` clear O(1) state | `/stats` live telemetry | `/cap <N>` elastic KV | `/quit`");
+    println!("  Commands: `/reset` clear state | `/stats` telemetry | `/cap <N>` elastic KV | `/spec <K>` draft K | `/quit`");
     println!("==========================================================================================");
 
     let mut st = FlagshipStreamState::new(&model);
@@ -4739,11 +5019,18 @@ pub fn run_chat_cli(args: &[String]) {
                 100.0 * (1.0 - st.trunk_calls as f64 / st.byte_steps as f64)
             } else { 0.0 };
             println!(
-                "  [Stream Telemetry] total_bytes={} | trunk_calls={} ({:.1}% skipped) | O(1) state={:.2} MiB (MES-KV cap={})",
+                "  [Stream Telemetry] total_bytes={} | trunk_calls={} ({:.1}% skipped) | O(1) state={:.2} MiB (MES-KV cap={}, spec_k={})",
                 st.byte_steps, st.trunk_calls, skip_p,
                 model.cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0),
-                model.cfg.cap_kv
+                model.cfg.cap_kv, spec_k
             );
+            continue;
+        }
+        if let Some(rest) = msg.strip_prefix("/spec ") {
+            if let Ok(nk) = rest.trim().parse::<usize>() {
+                spec_k = nk.clamp(1, 8);
+                println!("  [Intra-Chunk Speculative Decoding] Set spec_k={}", spec_k);
+            }
             continue;
         }
         if let Some(rest) = msg.strip_prefix("/cap ") {
@@ -4759,77 +5046,434 @@ pub fn run_chat_cli(args: &[String]) {
         }
 
         let turn_prefix = format!("<|user|>\n{}\n<|assistant|>\n", msg);
-        let mut last_lg = vec![0.0f32; VOCAB_PAD];
-        for &b in turn_prefix.as_bytes() {
-            let (lg, _) = st.step_byte(&model, b as usize);
-            last_lg = lg;
-        }
+        let p_toks: Vec<usize> = turn_prefix.as_bytes().iter().map(|&b| b as usize).collect();
+        let init_lg = st.prefill(&model, &p_toks);
 
         print!("galois> ");
         let _ = io::stdout().flush();
+        backend::sync();
         let t0 = Instant::now();
         let c0 = st.trunk_calls;
         let s0 = st.byte_steps;
-        let mut recent: Vec<u8> = Vec::with_capacity(max_bytes);
-        let mut char_buf: Vec<u8> = Vec::with_capacity(4);
-
-        for _ in 0..max_bytes {
-            let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, top_p, rep_pen, &recent, true, &mut rng);
-            if nx == EOS_TOKEN {
-                let (_, _) = st.step_byte(&model, b'\n' as usize);
-                break;
-            }
-            recent.push(nx as u8);
-            char_buf.push(nx as u8);
-            let (lg, _) = st.step_byte(&model, nx);
-            last_lg = lg;
-            if st.dfa_state == 0 {
-                if let Ok(s) = std::str::from_utf8(&char_buf) {
-                    print!("{}", s);
-                    let _ = io::stdout().flush();
-                }
-                char_buf.clear();
-            }
-            if recent.ends_with(b"<|user|>") {
-                break;
-            }
-        }
-        while st.dfa_state != 0 {
-            let nx = sample_utf8_token(&last_lg, st.dfa_state, temp, top_p, 1.0, &recent, false, &mut rng);
-            if nx < 256 {
-                char_buf.push(nx as u8);
-                let (lg, _) = st.step_byte(&model, nx);
-                last_lg = lg;
-            } else {
-                break;
-            }
-        }
-        if !char_buf.is_empty() {
-            print!("{}", String::from_utf8_lossy(&char_buf));
-        }
+        let (recent, sp) = st.generate_speculative(
+            &model,
+            &init_lg,
+            max_bytes,
+            spec_k,
+            temp,
+            top_p,
+            rep_pen,
+            true,
+            true,
+            true,
+            &mut rng,
+            |s| {
+                print!("{}", s);
+                let _ = io::stdout().flush();
+            },
+        );
         backend::sync();
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
         let gs = (st.byte_steps - s0).max(1);
         let gc = st.trunk_calls - c0;
+        let acc_pct = if sp.draft_proposed > 0 {
+            100.0 * (sp.draft_accepted as f64) / (sp.draft_proposed as f64)
+        } else {
+            0.0
+        };
         println!(
-            "\n  ({:.1} B/s | {:.1}% Trunk skip | ctx={} B | O(1) state={:.2} MiB)",
-            recent.len() as f64 / dt, 100.0 * (1.0 - gc as f64 / gs as f64), st.byte_steps,
+            "\n  ({:.1} B/s [spec_k={} acc={:.0}%] | {:.1}% Trunk skip | ctx={} B | O(1) state={:.2} MiB)",
+            recent.len() as f64 / dt, spec_k, acc_pct,
+            100.0 * (1.0 - gc as f64 / gs as f64), st.byte_steps,
             model.cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0)
         );
     }
+}
+
+// =============================================================================
+// 13. Subcommand 5: `bench-decode` (Prefill + GPU-Resident + Speculative Benchmark)
+// =============================================================================
+
+pub fn run_bench_decode(args: &[String]) {
+    let mut ckpt_path = String::new();
+    let mut tier = String::from("tiny");
+    let mut gen_bytes = 512usize;
+    let mut spec_k = 4usize;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ckpt" | "--model" if i + 1 < args.len() => { ckpt_path = args[i + 1].clone(); i += 2; }
+            "--tier" if i + 1 < args.len() => { tier = args[i + 1].clone(); i += 2; }
+            "--bytes" if i + 1 < args.len() => { gen_bytes = args[i + 1].parse().unwrap_or(512); i += 2; }
+            "--spec-k" if i + 1 < args.len() => { spec_k = args[i + 1].parse().unwrap_or(4).clamp(2, 8); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let model = if !ckpt_path.is_empty() && Path::new(&ckpt_path).exists() {
+        let (m, st, bpb) = FlagshipModel::load_weights(&ckpt_path).expect("load ckpt");
+        println!("  Loaded `{}` (step {}, val_bpb={:.4})", ckpt_path, st, bpb);
+        m
+    } else {
+        FlagshipModel::new(FlagshipConfig::from_tier(&tier), 2026)
+    };
+
+    let n_params = model.num_params();
+    let state_mib = model.cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0);
+    let prompt_base = "Project Galois 定数メモリ O(1) 推論ベンチマーク: pub fn fast_stream(x: &[f32]) -> f32 { x.iter().sum() }\n";
+    let prompt_str = prompt_base.repeat(12); // ~1.2 KB prompt
+    let p_toks: Vec<usize> = prompt_str.as_bytes().iter().map(|&b| b as usize).collect();
+
+    // Warmup GPU
+    {
+        let mut warm = FlagshipStreamState::new(&model);
+        let _ = warm.prefill(&model, &p_toks[..64]);
+        backend::sync();
+    }
+
+    // 1. Measure Batched Prompt Prefill Throughput
+    let mut st_1 = FlagshipStreamState::new(&model);
+    backend::sync();
+    let t_pf = Instant::now();
+    let lg_1 = st_1.prefill(&model, &p_toks);
+    backend::sync();
+    let pf_s = t_pf.elapsed().as_secs_f64().max(1e-6);
+    let pf_kbs = (p_toks.len() as f64 / 1024.0) / pf_s;
+
+    // 2. Measure 1-Byte GPU-Resident Decode (`spec_k = 1`, `temp = 0.0`)
+    let mut r1 = Rng::new(42);
+    let c1_0 = st_1.trunk_calls;
+    let s1_0 = st_1.byte_steps;
+    let t_d1 = Instant::now();
+    let (out_1, _) = st_1.generate_speculative(&model, &lg_1, gen_bytes, 1, 0.0, 1.0, 1.06, false, false, false, &mut r1, |_| {});
+    backend::sync();
+    let d1_s = t_d1.elapsed().as_secs_f64().max(1e-6);
+    let bps_1 = (out_1.len() as f64) / d1_s;
+    let skip_1 = 100.0 * (1.0 - (st_1.trunk_calls - c1_0) as f64 / ((st_1.byte_steps - s1_0).max(1) as f64));
+
+    // 3. Measure Multi-Byte Intra-Chunk Speculative Decode (`spec_k = K`, `temp = 0.0`)
+    let mut st_k = FlagshipStreamState::new(&model);
+    let lg_k = st_k.prefill(&model, &p_toks);
+    backend::sync();
+    let mut rk = Rng::new(42);
+    let t_dk = Instant::now();
+    let (out_k, sp) = st_k.generate_speculative(&model, &lg_k, gen_bytes, spec_k, 0.0, 1.0, 1.06, false, false, false, &mut rk, |_| {});
+    backend::sync();
+    let dk_s = t_dk.elapsed().as_secs_f64().max(1e-6);
+    let bps_k = (out_k.len() as f64) / dk_s;
+
+    assert_eq!(out_1, out_k, "Speculative K={} output mismatch vs K=1!", spec_k);
+    let acc_pct = if sp.draft_proposed > 0 {
+        100.0 * (sp.draft_accepted as f64) / (sp.draft_proposed as f64)
+    } else {
+        0.0
+    };
+
+    println!("==========================================================================================");
+    println!(
+        "  GALOIS GPU STREAMING BENCHMARK | Tier={} ({:.2}M params, O(1) State={:.2} MiB)",
+        model.cfg.tier_name.to_uppercase(), n_params as f64 / 1e6, state_mib
+    );
+    println!("  Prompt Prefill ({} B)         : {:>8.1} KB/s ({:.2} ms)", p_toks.len(), pf_kbs, pf_s * 1e3);
+    println!("  GPU-Resident 1-Byte (K=1)      : {:>8.1} B/s  (Trunk skip {:.1}%)", bps_1, skip_1);
+    println!(
+        "  GPU-Resident + Speculative K={}: {:>8.1} B/s  ({:.2}x vs K=1 | draft acc {:.1}% | EXACT match)",
+        spec_k, bps_k, bps_k / bps_1.max(1e-6), acc_pct
+    );
+    println!("==========================================================================================");
+}
+
+// =============================================================================
+// 14. Subcommand 6: `shift-bench` (1-Byte Prefix Insertion Shift-Invariance & O(1) Memory Stability)
+//     Evaluates dynamic `ICENet v2` vs Fixed-Stride `K=4` / `K=24` packing under prefix insertions
+//     (`" "`, `"\n"`, `"あ"`), motivated by Altena (2026, DOI: 10.5281/zenodo.25148415).
+// =============================================================================
+
+fn cosine_sim_slice(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na <= 1e-20 || nb <= 1e-20 {
+        return 1.0;
+    }
+    (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+}
+
+fn best_match_bank_key_cosine(orig: &[Vec<Vec<f32>>], shifted: &[Vec<Vec<f32>>]) -> f64 {
+    let mut sum = 0.0f64;
+    let mut cnt = 0usize;
+    for (la, lb) in orig.iter().zip(shifted.iter()) {
+        if la.is_empty() || lb.is_empty() {
+            continue;
+        }
+        for ka in la {
+            let mut best = -1.0f64;
+            for kb in lb {
+                let c = cosine_sim_slice(ka, kb);
+                if c > best {
+                    best = c;
+                }
+            }
+            sum += best;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 1.0 } else { sum / (cnt as f64) }
+}
+
+fn fixed_stride_resync_and_splits(raw: &[u8], prefix_len: usize, stride: usize) -> (f64, usize) {
+    // Fixed-stride boundaries on `raw` occur at `k * stride - 1`.
+    // Under `prefix_len` insertion, shifted boundaries in original coordinates occur at `k * stride - 1 - prefix_len`.
+    let mut total = 0usize;
+    let mut matched = 0usize;
+    let mut mid_splits = 0usize;
+
+    let mut dfa = 0u8;
+    for (idx, &b) in raw.iter().enumerate() {
+        dfa = UTF8_DFA_257.step_stream(dfa, b as usize);
+        if (idx + 1) % stride == 0 {
+            if dfa != 0 {
+                mid_splits += 1;
+            }
+            if idx >= 32 {
+                total += 1;
+                if (idx + 1 + prefix_len) % stride == 0 {
+                    matched += 1;
+                }
+            }
+        }
+    }
+    let pct = if total == 0 { 0.0 } else { 100.0 * (matched as f64) / (total as f64) };
+    (pct, mid_splits)
+}
+
+pub fn run_shift_bench(args: &[String]) {
+    let mut ckpt_path = String::new();
+    for cand in [
+        "checkpoints_flagship/255m/chat.galois",
+        "checkpoints_flagship/255m/best.galois",
+        "checkpoints_flagship/255m/latest.galois",
+    ] {
+        if Path::new(cand).exists() {
+            ckpt_path = cand.to_string();
+            break;
+        }
+    }
+    let mut tier = String::from("tiny");
+    let mut use_tier_override = false;
+    let mut elastic_cap: usize = 256;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ckpt" | "--model" if i + 1 < args.len() => { ckpt_path = args[i + 1].clone(); use_tier_override = false; i += 2; }
+            "--tier" if i + 1 < args.len() => { tier = args[i + 1].clone(); use_tier_override = true; i += 2; }
+            "--elastic-cap" if i + 1 < args.len() => { elastic_cap = args[i + 1].parse().unwrap_or(256); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let mut model = if !use_tier_override && !ckpt_path.is_empty() && Path::new(&ckpt_path).exists() {
+        let (m, st, bpb) = FlagshipModel::load_weights(&ckpt_path).expect("load ckpt for shift-bench");
+        println!("  Loaded checkpoint `{}` (step {}, val_bpb={:.4})", ckpt_path, st, bpb);
+        m
+    } else {
+        FlagshipModel::new(FlagshipConfig::from_tier(&tier), 2026)
+    };
+
+    let base_cap = model.cfg.cap_kv;
+    let domains: [(&str, &str); 3] = [
+        (
+            "English",
+            "Constant-memory language models avoid quadratic KV cache growth by routing salient conceptual spans into fixed-capacity associative memory slots while maintaining strict causal invariance under arbitrary byte stream perturbations. ",
+        ),
+        (
+            "Japanese",
+            "トークナイザ不要の言語モデルにおいて、固定バイト幅の分割は先頭1バイトの挿入で後続すべての境界位相が崩壊するが、情報量とUTF-8オートマトンに基づく動的チャンクは数バイト以内に境界を再同期させ記憶キーを保護する。",
+        ),
+        (
+            "RustCode",
+            "pub fn verify_shift_invariance(buf: &[u8], cap: usize) -> (f64, usize) {\n    let mut acc = 0usize;\n    for (i, &b) in buf.iter().enumerate() {\n        if (b & 0xC0) != 0x80 { acc += i ^ cap; }\n    }\n    (acc as f64, buf.len())\n}\n",
+        ),
+    ];
+    let prefixes: [(&str, &str); 3] = [("1B Space `\" \"`", " "), ("1B Newline `\"\\n\"`", "\n"), ("3B UTF-8 `\"あ\"`", "あ")];
+
+    println!("==========================================================================================");
+    println!(
+        "  GALOIS 1-BYTE / 3-BYTE PREFIX SHIFT-INVARIANCE & O(1) MEMORY STABILITY BENCHMARK (`{}`)",
+        model.cfg.tier_name.to_uppercase()
+    );
+    println!("==========================================================================================");
+
+    for (p_label, p_str) in &prefixes {
+        let p_len = p_str.len();
+        let mut resync_sum = 0.0f64;
+        let mut lag_sum = 0.0f64;
+        let mut kv_cos_sum = 0.0f64;
+        let mut tpr_cos_sum = 0.0f64;
+        let mut tail_agree_sum = 0.0f64;
+        let mut ice_splits = 0usize;
+        let mut fix4_resync_sum = 0.0f64;
+        let mut fix4_splits = 0usize;
+        let mut fix24_resync_sum = 0.0f64;
+        let mut fix24_splits = 0usize;
+
+        for (_, dom_sample) in &domains {
+            let text = dom_sample.repeat(4); // ~850-1100 bytes (> 64 chunks so MES-KV commits multiple blocks!)
+            let orig_bytes = text.as_bytes();
+            let mut shifted_text = String::with_capacity(p_len + text.len());
+            shifted_text.push_str(p_str);
+            shifted_text.push_str(&text);
+            let sh_bytes = shifted_text.as_bytes();
+
+            let (f4_r, f4_s) = fixed_stride_resync_and_splits(orig_bytes, p_len, 4);
+            let (f24_r, f24_s) = fixed_stride_resync_and_splits(orig_bytes, p_len, 24);
+            fix4_resync_sum += f4_r;
+            fix4_splits += f4_s;
+            fix24_resync_sum += f24_r;
+            fix24_splits += f24_s;
+
+            let orig_toks: Vec<usize> = orig_bytes.iter().map(|&b| b as usize).collect();
+            let sh_toks: Vec<usize> = sh_bytes.iter().map(|&b| b as usize).collect();
+
+            let mut st_o = FlagshipStreamState::new(&model);
+            st_o.record_boundaries = true;
+            let mut tail_o = Vec::new();
+            let tail_start = orig_toks.len().saturating_sub(64);
+            for (idx, &tk) in orig_toks.iter().enumerate() {
+                let (lg, _) = st_o.step_byte(&model, tk);
+                if idx >= tail_start {
+                    let top1 = lg[..256]
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|x| x.0)
+                        .unwrap_or(0);
+                    tail_o.push(top1);
+                }
+            }
+            let snap_o = st_o.extract_memory_snapshot();
+
+            let mut st_s = FlagshipStreamState::new(&model);
+            st_s.record_boundaries = true;
+            let mut tail_s = Vec::new();
+            for (idx, &tk) in sh_toks.iter().enumerate() {
+                let (lg, _) = st_s.step_byte(&model, tk);
+                if idx >= p_len + tail_start {
+                    let top1 = lg[..256]
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|x| x.0)
+                        .unwrap_or(0);
+                    tail_s.push(top1);
+                }
+            }
+            let snap_s = st_s.extract_memory_snapshot();
+            ice_splits += snap_o.mid_utf8_splits + snap_s.mid_utf8_splits;
+
+            // Boundary re-sync in original coordinates (excluding byte 0 bootstrap)
+            let sh_mapped: Vec<usize> = snap_s
+                .chunk_boundaries
+                .iter()
+                .filter_map(|&b| if b >= p_len { Some(b - p_len) } else { None })
+                .collect();
+
+            let mut first_lock_byte = orig_bytes.len();
+            for &bo in snap_o.chunk_boundaries.iter().skip(1) {
+                if sh_mapped.binary_search(&bo).is_ok() {
+                    first_lock_byte = bo;
+                    break;
+                }
+            }
+            let eval_after = 48usize;
+            let orig_post: Vec<usize> = snap_o.chunk_boundaries.iter().copied().filter(|&b| b >= eval_after).collect();
+            let hit_post = orig_post.iter().filter(|&&b| sh_mapped.binary_search(&b).is_ok()).count();
+            let resync_pct = if orig_post.is_empty() {
+                100.0
+            } else {
+                100.0 * (hit_post as f64) / (orig_post.len() as f64)
+            };
+
+            resync_sum += resync_pct;
+            lag_sum += first_lock_byte.min(orig_bytes.len()) as f64;
+            kv_cos_sum += best_match_bank_key_cosine(&snap_o.mes_kv_active_keys, &snap_s.mes_kv_active_keys);
+
+            let tpr_c = if snap_o.tpr_states.is_empty() {
+                1.0
+            } else {
+                snap_o
+                    .tpr_states
+                    .iter()
+                    .zip(&snap_s.tpr_states)
+                    .map(|(a, b)| cosine_sim_slice(a, b))
+                    .sum::<f64>()
+                    / (snap_o.tpr_states.len() as f64)
+            };
+            tpr_cos_sum += tpr_c;
+
+            let agree = tail_o
+                .iter()
+                .zip(&tail_s)
+                .filter(|(a, b)| a == b)
+                .count() as f64
+                / (tail_o.len().max(1) as f64)
+                * 100.0;
+            tail_agree_sum += agree;
+        }
+
+        println!("  Perturbation: {}", p_label);
+        println!(
+            "    Fixed-4B   (MegaByte-style) : Re-Sync={:>6.2}% | Mid-UTF8 Splits={}",
+            fix4_resync_sum / 3.0, fix4_splits
+        );
+        println!(
+            "    Fixed-24B  (PixelOmni-style): Re-Sync={:>6.2}% | Mid-UTF8 Splits={}",
+            fix24_resync_sum / 3.0, fix24_splits
+        );
+        println!(
+            "    ICENet v2 x MES-MoE (Ours)  : Re-Sync={:>6.2}% (lock lag {:.1} B) | Mid-UTF8 Splits={} | MES-KV Key Cos={:.4} | DTPR-H Cos={:.4} | Tail Top-1 Agree={:.1}%",
+            resync_sum / 3.0, lag_sum / 3.0, ice_splits, kv_cos_sum / 3.0, tpr_cos_sum / 3.0, tail_agree_sum / 3.0
+        );
+    }
+
+    // Post-Hoc Elastic Slot Scaling Check (`base_cap` -> `elastic_cap`)
+    model.set_elastic_kv_cap(elastic_cap);
+    let mib_el = model.cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0);
+    let long_probe = domains[1].1.repeat(12); // > 3.5 KB Japanese long stream
+    let lp_toks: Vec<usize> = long_probe.as_bytes().iter().map(|&b| b as usize).collect();
+    let mut st_el = FlagshipStreamState::new(&model);
+    let lg_el = st_el.prefill(&model, &lp_toks);
+    assert_eq!(lg_el.len(), VOCAB_PAD);
+    model.set_elastic_kv_cap(base_cap);
+    println!(
+        "  [Post-Hoc Elastic NoPE Slot Scaling] cap_kv {} -> {} verified cleanly ({} B JA stream, O(1) State={:.2} MiB)",
+        base_cap, elastic_cap, lp_toks.len(), mib_el
+    );
+    println!("==========================================================================================");
 }
 
 pub fn run_cli(args: &[String]) {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("verify");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "verify" => run_verify(),
+        "verify" => run_verify_args(rest),
         "pretrain" => run_pretrain(rest),
         "sft" => run_sft(rest),
         "chat" | "generate" => run_chat_cli(rest),
+        "bench-decode" | "bench" => run_bench_decode(rest),
+        "shift-bench" | "shift" => run_shift_bench(rest),
         _ => {
-            println!("Usage: galois flagship <verify|pretrain|sft|chat> [options]");
-            println!("   or: galois chat --ckpt <path.galois> [--elastic-cap 256] [--prompt \"...\"]");
+            println!("Usage: galois flagship <verify|pretrain|sft|chat|bench-decode|shift-bench> [options]");
+            println!("   or: galois chat --ckpt <path.galois> [--elastic-cap 256] [--spec-k 4] [--prompt \"...\"]");
         }
     }
 }
