@@ -20,16 +20,21 @@ cublasHandle_t get_cublas() {
 static std::unordered_map<size_t, std::vector<void*>> g_free_pool;
 static std::unordered_map<void*, size_t> g_alloc_sizes;
 size_t g_live_pool_bytes = 0;
+size_t g_free_pool_bytes = 0;
 
 static inline size_t round_up_pool(size_t bytes) {
     if (bytes <= 256) return 256;
-    if (bytes >= (4ULL << 20)) {
-        // >= 4 MiB: 256 KiB alignment eliminates multi-GiB slab padding on 1B+ parameters
+    if (bytes >= (16ULL << 20)) {
+        // >= 16 MiB: 256 KiB alignment eliminates multi-GiB slab padding on 1B+ parameters
         return (bytes + 262143ULL) & ~size_t(262143ULL);
+    }
+    if (bytes >= (1ULL << 20)) {
+        // [1 MiB, 16 MiB): 1 MiB buckets maximize reuse across dynamic Router-1/Router-2 m_step shapes
+        return (bytes + 1048575ULL) & ~size_t(1048575ULL);
     }
     int msb = 63 - __builtin_clzll((unsigned long long)(bytes - 1));
     if (msb < 10) return (bytes + 255) & ~size_t(255);
-    size_t step = (bytes >= (1ULL << 20)) ? (size_t(1) << (msb - 1)) : (size_t(1) << (msb - 2));
+    size_t step = size_t(1) << (msb - 2);
     return (bytes + step - 1) & ~(step - 1);
 }
 
@@ -43,15 +48,26 @@ void pool_clear() {
         }
         kv.second.clear();
     }
+    g_free_pool_bytes = 0;
 }
 
 void* pool_alloc(size_t bytes) {
     size_t key = round_up_pool(bytes);
-    auto& vec = g_free_pool[key];
-    if (!vec.empty()) {
-        void* ptr = vec.back();
-        vec.pop_back();
-        return ptr;
+    {
+        auto& vec = g_free_pool[key];
+        if (!vec.empty()) {
+            void* ptr = vec.back();
+            vec.pop_back();
+            if (g_free_pool_bytes >= key) g_free_pool_bytes -= key;
+            else g_free_pool_bytes = 0;
+            return ptr;
+        }
+    }
+    // WSL2 WDDM silently spills cudaMalloc > 15 GiB into host PCIe RAM without returning cudaErrorMemoryAllocation!
+    // Reclaim idle wrong-shape dynamic buckets proactively whenever free slack > 1.5 GiB or pool nears 12.5 GiB.
+    if (g_free_pool_bytes > (1536ULL << 20)
+        || (g_free_pool_bytes > 0 && g_live_pool_bytes + key > (12500ULL << 20))) {
+        pool_clear();
     }
     void* ptr = nullptr;
     cudaError_t err = cudaMalloc(&ptr, key);
@@ -76,6 +92,7 @@ void pool_free(void* ptr) {
     auto it = g_alloc_sizes.find(ptr);
     if (it != g_alloc_sizes.end()) {
         g_free_pool[it->second].push_back(ptr);
+        g_free_pool_bytes += it->second;
     } else {
         cudaFree(ptr);
     }

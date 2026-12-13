@@ -351,6 +351,50 @@ impl FlagshipConfig {
                     use_toll: true,
                 }
             }
+            "255m_2s" | "255m-2s" | "260m" | "2s" | "2stage" => {
+                // Iso-Parameter Asymmetric 2-Stage Multiscale `255m_2s` (`~254.5M` params vs 1-Stage `255m` `252.73M`):
+                // Stage 0 (100% bytes, d=384): 1 Enc + 3 Thick Dec LocalBlocks (4-Slot Dechunk1 -> ~3.8B chunks)
+                // Stage 1 (~26% bytes, d=512): 2 Mid-Enc SWA(128) + 3 Thick Mid-Dec (2 SWA + 1 MesMoe, 4-Slot Dechunk2)
+                // Stage 2 (~6.5% bytes, d=1024): 18 Core Trunk blocks (13 SWA(256) + 5 MesMoe) -> 4x4=16 hierarchical slots!
+                let mut is_moe = vec![false; 18];
+                for &idx in &[2usize, 6, 10, 14, 17] {
+                    is_moe[idx] = true;
+                }
+                Self {
+                    tier_name: "255m_2s".into(),
+                    d_local: 384,
+                    local_heads: 6,
+                    enc_swa: 64,
+                    dec_swa: 64,
+                    n_dec: 3,
+                    dechunk_slots: 4,
+                    engram_slots: 65536,
+                    engram_hd: 32,
+                    span_slots: 65536,
+                    span_hd: 64,
+                    d_mid: 512,
+                    mid_heads: 8,
+                    mid_ffn_d: 1536,
+                    mid_swa_win: 128,
+                    mid_chunk_kv: 32,
+                    dechunk2_slots: 4,
+                    mid_enc_is_moe: vec![false, false],
+                    mid_dec_is_moe: vec![false, true, false],
+                    h2_bits: 4.8,
+                    toll2_bits: 0.30,
+                    d_trunk: 1024,
+                    trunk_heads: 16,
+                    ffn_d: 3072,
+                    swa_trunk_win: 256,
+                    chunk_kv: 16,
+                    cap_kv: 64,
+                    tau_kv: 0.85,
+                    layer_is_moe: is_moe,
+                    h1_bits: 3.4,
+                    toll_bits: 0.24,
+                    use_toll: true,
+                }
+            }
             "500m" | "510m" => {
                 // 19 Trunk layers @ d_trk = 1536 (14 SWA + 5 MesMoe, 22 layers total w/ Shell) -> ~500.5M params
                 let mut is_moe = vec![false; 19];
@@ -6652,13 +6696,14 @@ pub fn run_verify_args(args: &[String]) {
         return;
     }
 
-    // 6. Live RTX 5060 Ti 16GB Scale-Fit Verification for `255m`, `500m`, AND 2-Stage Multiscale `1b` (~1.01B)!
-    for tier in ["255m", "500m", "1b"] {
+    // 6. Live RTX 5060 Ti 16GB Scale-Fit Verification for `255m`, `255m_2s`, `500m`, AND 2-Stage Multiscale `1b`!
+    for tier in ["255m", "255m_2s", "500m", "1b"] {
         backend::clear_pool();
         let cfg = FlagshipConfig::from_tier(tier);
+        let use_ckpt = cfg.d_trunk >= 1536;
         let state_mib = cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0);
         let t0 = Instant::now();
-        let mut tr = FlagshipTrainer::new(FlagshipModel::new(cfg, 42), true, true);
+        let mut tr = FlagshipTrainer::new(FlagshipModel::new(cfg, 42), true, use_ckpt);
         let n_params = tr.model.num_params();
         let trunk_pct = 100.0 * (tr.model.trunk_params() as f64) / (n_params as f64);
 
@@ -6956,7 +7001,7 @@ pub fn run_pretrain(args: &[String]) {
         (FlagshipModel::new(FlagshipConfig::from_tier(&tier), 42), 0, 99.0)
     };
 
-    let is_large = model.cfg.d_trunk >= 1536 || model.cfg.is_multiscale();
+    let is_large = model.cfg.d_trunk >= 1536;
     let use_ckpt = if args.iter().any(|a| a == "--no-grad-ckpt") {
         false
     } else if args.iter().any(|a| a == "--grad-ckpt") {
