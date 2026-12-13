@@ -19,12 +19,16 @@ cublasHandle_t get_cublas() {
 
 static std::unordered_map<size_t, std::vector<void*>> g_free_pool;
 static std::unordered_map<void*, size_t> g_alloc_sizes;
+size_t g_live_pool_bytes = 0;
 
 static inline size_t round_up_pool(size_t bytes) {
     if (bytes <= 256) return 256;
+    if (bytes >= (4ULL << 20)) {
+        // >= 4 MiB: 256 KiB alignment eliminates multi-GiB slab padding on 1B+ parameters
+        return (bytes + 262143ULL) & ~size_t(262143ULL);
+    }
     int msb = 63 - __builtin_clzll((unsigned long long)(bytes - 1));
     if (msb < 10) return (bytes + 255) & ~size_t(255);
-    // >= 1 MiB uses 1/2-power-of-two buckets so dynamic m1_step slabs hit ~100% without fragmenting VRAM
     size_t step = (bytes >= (1ULL << 20)) ? (size_t(1) << (msb - 1)) : (size_t(1) << (msb - 2));
     return (bytes + step - 1) & ~(step - 1);
 }
@@ -32,6 +36,8 @@ static inline size_t round_up_pool(size_t bytes) {
 void pool_clear() {
     for (auto& kv : g_free_pool) {
         for (void* p : kv.second) {
+            if (g_live_pool_bytes >= kv.first) g_live_pool_bytes -= kv.first;
+            else g_live_pool_bytes = 0;
             g_alloc_sizes.erase(p);
             cudaFree(p);
         }
@@ -55,12 +61,13 @@ void* pool_alloc(size_t bytes) {
         err = cudaMalloc(&ptr, key);
     }
     if (err != cudaSuccess || ptr == nullptr) {
-        fprintf(stderr, "\n[CUDA FATAL] pool_alloc failed for %zu bytes: %s (%d)\n",
-                key, cudaGetErrorString(err), (int)err);
+        fprintf(stderr, "\n[CUDA FATAL] pool_alloc failed for %zu bytes (live=%zu MiB): %s (%d)\n",
+                key, g_live_pool_bytes >> 20, cudaGetErrorString(err), (int)err);
         fflush(stderr);
         abort();
     }
     g_alloc_sizes[ptr] = key;
+    g_live_pool_bytes += key;
     return ptr;
 }
 
@@ -179,16 +186,37 @@ struct Bf16WCacheEntry {
     int valid;
 };
 
-static constexpr int    WCACHE_MAX_ENTRIES = 1024;
-static constexpr size_t WCACHE_MAX_BYTES   = 1536ULL * 1024ULL * 1024ULL;
-static constexpr size_t WCACHE_MIN_ELEMS   = 1024ULL;
+static constexpr int    WCACHE_MAX_ENTRIES     = 1024;
+static constexpr size_t WCACHE_MAX_BYTES       = 1536ULL * 1024ULL * 1024ULL;
+static constexpr size_t WCACHE_VRAM_HIGH_WATER = 8200ULL * 1024ULL * 1024ULL;
+static constexpr size_t WCACHE_MIN_ELEMS       = 1024ULL;
 
 static Bf16WCacheEntry g_wcache[WCACHE_MAX_ENTRIES];
 static int g_wcache_len = 0;
 static size_t g_wcache_bytes = 0;
 static std::unordered_map<const float*, int> g_wcache_map;
-static __nv_bfloat16* g_bf16_w_tmp = nullptr;
-static size_t g_bf16_w_tmp_cap = 0;
+static __nv_bfloat16* g_bf16_w_tmp[4] = {nullptr, nullptr, nullptr, nullptr};
+static size_t g_bf16_w_tmp_cap[4] = {0, 0, 0, 0};
+static int g_bf16_w_tmp_ring = 0;
+
+void clear_all_w_bf16_allocs() {
+    ++g_wcache_epoch;
+    g_bf16_w_valid = 0;
+    g_bf16_w_src = nullptr;
+    for (int i = 0; i < g_wcache_len; ++i) {
+        if (g_wcache[i].bf16) pool_free(g_wcache[i].bf16);
+    }
+    g_wcache_len = 0;
+    g_wcache_bytes = 0;
+    g_wcache_map.clear();
+    for (int s = 0; s < 4; ++s) {
+        if (g_bf16_w_tmp[s]) {
+            cudaFree(g_bf16_w_tmp[s]);
+            g_bf16_w_tmp[s] = nullptr;
+            g_bf16_w_tmp_cap[s] = 0;
+        }
+    }
+}
 
 void evict_w_bf16(const void* p) {
     if (p == nullptr) return;
@@ -227,7 +255,9 @@ __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
             evict_w_bf16(w);
         }
         size_t need_bytes = n * sizeof(__nv_bfloat16);
-        if (g_wcache_len < WCACHE_MAX_ENTRIES && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES) {
+        if (g_wcache_len < WCACHE_MAX_ENTRIES
+            && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES
+            && g_live_pool_bytes + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
             __nv_bfloat16* ptr = static_cast<__nv_bfloat16*>(pool_alloc(need_bytes));
             cast_f32_to_bf16(w, ptr, n);
             int idx = g_wcache_len++;
@@ -237,7 +267,9 @@ __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
             return ptr;
         }
     }
-    __nv_bfloat16* bf_w = ensure_buf(g_bf16_w_tmp, g_bf16_w_tmp_cap, n);
+    int slot = g_bf16_w_tmp_ring;
+    g_bf16_w_tmp_ring = (slot + 1) & 3;
+    __nv_bfloat16* bf_w = ensure_buf(g_bf16_w_tmp[slot], g_bf16_w_tmp_cap[slot], n);
     cast_f32_to_bf16(w, bf_w, n);
     return bf_w;
 }
@@ -273,7 +305,9 @@ __nv_bfloat16* peek_valid_or_alloc_w_bf16_slot(const float* w, size_t n) {
         evict_w_bf16(w);
     }
     size_t need_bytes = n * sizeof(__nv_bfloat16);
-    if (g_wcache_len < WCACHE_MAX_ENTRIES && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES) {
+    if (g_wcache_len < WCACHE_MAX_ENTRIES
+        && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES
+        && g_live_pool_bytes + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
         __nv_bfloat16* ptr = static_cast<__nv_bfloat16*>(pool_alloc(need_bytes));
         int idx = g_wcache_len++;
         g_wcache[idx] = {w, ptr, n, 1};
@@ -312,7 +346,13 @@ extern "C" {
 
 void* galois_cuda_malloc(size_t bytes) { return pool_alloc(bytes); }
 void  galois_cuda_free(void* ptr) { evict_w_bf16(ptr); pool_free(ptr); }
-void  galois_cuda_pool_clear() { cudaDeviceSynchronize(); reset_pinned_scratch(); invalidate_all_w_bf16(); pool_clear(); }
+void  galois_cuda_pool_clear() {
+    cudaDeviceSynchronize();
+    reset_pinned_scratch();
+    clear_all_w_bf16_allocs();
+    galois_cuda_fast_train_clear_cache();
+    pool_clear();
+}
 void  galois_cuda_memset_zero(void* ptr, size_t bytes) { cudaMemsetAsync(ptr, 0, bytes, 0); }
 void  galois_cuda_h2d(void* dst, const void* src, size_t bytes) {
     invalidate_w_bf16((const float*)dst);

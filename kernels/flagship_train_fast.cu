@@ -186,9 +186,10 @@ static __nv_bfloat16* get_or_pack_multi_w_bf16(
     *out_nt = nt; *out_np = np;
 
     ++s_cache_clock;
+    int active_cap = (g_live_pool_bytes > (8200ULL << 20)) ? 2 : MULTI_W_CACHE_CAP;
     int slot_idx = -1, lru = 0;
     uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < MULTI_W_CACHE_CAP; ++i) {
+    for (int i = 0; i < active_cap; ++i) {
         MultiWCacheEntry& e = s_multi_w_cache[i];
         if (e.num_weights == nw && e.in_d == in_d && e.n_tot == nt) {
             bool ok = true;
@@ -638,6 +639,29 @@ void galois_cuda_invalidate_multi_w_cache(void) {
     s_has_cached_lm  = false;
 }
 
+void galois_cuda_fast_train_clear_cache(void) {
+    ++g_wcache_epoch;
+    s_has_cached_aux = false;
+    s_has_cached_lm  = false;
+    for (int i = 0; i < MULTI_W_CACHE_CAP; ++i) {
+        if (s_multi_w_cache[i].bf16_cat) {
+            cudaFree(s_multi_w_cache[i].bf16_cat);
+            s_multi_w_cache[i].bf16_cat = nullptr;
+        }
+        s_multi_w_cache[i] = {};
+    }
+    auto free_ws = [](auto** p, size_t* c) {
+        if (*p) { cudaFree(*p); *p = nullptr; }
+        *c = 0;
+    };
+    free_ws(&s_bf16_ws_a, &s_bf16_cap_a);
+    free_ws(&s_bf16_ws_b, &s_bf16_cap_b);
+    free_ws(&s_bf16_ws_c, &s_bf16_cap_c);
+    free_ws(&s_f32_ws_a, &s_f32_cap_a);
+    free_ws(&s_cached_aux_logits, &s_cached_aux_cap);
+    free_ws(&s_cached_lm_logits, &s_cached_lm_cap);
+}
+
 void galois_cuda_ffn_relu2_nores_fwd_bf16(
     const float* h2, const float* w1, const float* w2,
     float* f2_out, void* u_bf16_out, int rows, int d, int w
@@ -660,12 +684,13 @@ void galois_cuda_ffn_relu2_nores_bwd_bf16(
     if (rows <= 0 || d <= 0 || w <= 0) return;
     size_t hd = (size_t)rows * d, hw = (size_t)rows * w, wd = (size_t)w * d;
     bf16 *bdf = wsa(hd), *bdu = wsb(hw), *ba = wsc(hw);
-    bf16 *bw1 = get_or_cast_w_bf16(w1, wd), *bw2 = get_or_cast_w_bf16(w2, wd);
     launch_f32_to_bf16(df2, bdf, hd);
+    bf16 *bw2 = get_or_cast_w_bf16(w2, wd);
     gemm_rm_nn_bf16(bdf, bw2, bdu, CUDA_R_16BF, rows, d, w, 1.0f, 0.0f);
     unsigned blks = (unsigned)((((hw + 1) >> 1) + 255) / 256);
     k_relu2_bwd_act_du_bf16<<<blks ? blks : 1u, 256>>>((const bf16*)u_bf16, bdu, ba, hw);
     gemm_rm_tn_bf16_f32out(bdf, ba, gw2, rows, d, w, 1.0f, 1.0f);
+    bf16 *bw1 = get_or_cast_w_bf16(w1, wd);
     gemm_rm_nn_bf16(bdu, bw1, dh2_out, CUDA_R_32F, rows, w, d, 1.0f, 0.0f);
     launch_f32_to_bf16(h2, bdf, hd);
     gemm_rm_tn_bf16_f32out(bdu, bdf, gw1, rows, w, d, 1.0f, 1.0f);

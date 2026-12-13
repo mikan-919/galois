@@ -461,11 +461,15 @@ __global__ void k_flagship_moe_unpack_norm_f32(const float* __restrict__ pm, con
 
 __global__ void k_flagship_mes_bank_steps_f32(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vp, const float* __restrict__ br, float* __restrict__ bk, float* __restrict__ bv, float* __restrict__ bk16, float* __restrict__ bv16, float* __restrict__ bm, float* __restrict__ bu, float* __restrict__ ud, int* __restrict__ bp, int* __restrict__ act_a, float* __restrict__ pk, float* __restrict__ pv, float* __restrict__ pb, float* __restrict__ olm, float* __restrict__ lse, int ms, int ns, int hkv, int hdkv, int ckv, int cap, float tau) {
     int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, dkv = hkv * hdkv;
-    __shared__ float sw[2], sv[1024], sbn[1024], sc[4]; __shared__ int si[4];
+    __shared__ __nv_bfloat16 s_ubk[256 * 64];
+    __shared__ float sw[2], sv[1024], sbn[1024], sc[4], s_alp[128], s_kn[128];
+    __shared__ int si[4], s_mch[128], s_new[128], s_snm[16], s_sni[16];
     float *bkh = bk + (size_t)h * cap * hdkv, *bvh = bv + (size_t)h * cap * hdkv, *k16 = bk16 + (size_t)h * cap * hdkv, *v16 = bv16 + (size_t)h * cap * hdkv;
     float *bmh = bm + (size_t)h * cap, *buh = bu + (size_t)h * cap, *udh = ud + (size_t)h * cap; int* bph = bp + (size_t)h * cap;
     float *pkh = pk + (size_t)h * ckv * hdkv, *pvh = pv + (size_t)h * ckv * hdkv, *pbh = pb + (size_t)h * ckv;
     int act = act_a[h]; float scl = rsqrtf((float)hdkv), rsl = (h < (hkv >> 1)) ? 0.0f : 0.08f;
+    const bool flash64 = (hdkv == 64 && cap <= 256);
+    const bool smem64  = (hdkv == 64 && cap <= 256 && ckv <= 128);
     for (int st = 0; st < ns; ++st) {
         int mp = ms + st, ci = mp / ckv, mc = (ci * ckv > cap) ? cap : (ci * ckv);
         const float *qh = qn + (size_t)st * dkv + h * hdkv, *kh = kn + (size_t)st * dkv + h * hdkv, *vh = vp + (size_t)st * dkv + h * hdkv;
@@ -477,7 +481,11 @@ __global__ void k_flagship_mes_bank_steps_f32(const float* __restrict__ qn, cons
                 if (bmh[m] > 0.0f) {
                     float ws = fs_warp_sum((tid < hdkv) ? (q16 * k16[m * hdkv + tid]) : 0.0f);
                     if (lane == 0) sw[wid] = ws; __syncthreads();
-                    if (tid == 0) { int p0 = bph[m]; sv[m] = bf16_round_dev(sw[0] + sw[1]) - rsl * logf(1.0f + ((mp > p0) ? (float)(mp - p0) : 0.0f)); }
+                    if (tid == 0) {
+                        int p0 = bph[m];
+                        float dec = rsl * logf(1.0f + ((mp > p0) ? (float)(mp - p0) : 0.0f));
+                        sv[m] = flash64 ? bf16_round_dev((sw[0] + sw[1]) - dec) : (bf16_round_dev(sw[0] + sw[1]) - dec);
+                    }
                     __syncthreads();
                 } else { if (tid == 0) sv[m] = -1e30f; __syncthreads(); }
             }
@@ -497,50 +505,162 @@ __global__ void k_flagship_mes_bank_steps_f32(const float* __restrict__ qn, cons
         __syncthreads();
         if ((mp + 1) % ckv == 0) {
             int t0 = ci * ckv; float ics = 1.0f / (float)ckv;
-            for (int m = 0; m < act; ++m) {
-                float bkv = (tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f, nw = fs_warp_sum(bkv * bkv);
-                if (lane == 0) sw[wid] = nw; __syncthreads();
-                if (tid == 0) { buh[m] = 0.92f * buh[m] + udh[m] * ics; udh[m] = 0.0f; sbn[m] = rsqrtf(sw[0] + sw[1] + 1e-12f); }
-                __syncthreads();
-            }
-            for (int i = 0; i < ckv; ++i) {
-                float kt = (tid < hdkv) ? pkh[i * hdkv + tid] : 0.0f, vt = (tid < hdkv) ? pvh[i * hdkv + tid] : 0.0f, knw = fs_warp_sum(kt * kt);
-                if (lane == 0) sw[wid] = knw; __syncthreads();
-                if (tid == 0) sc[0] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+            if (smem64) {
                 for (int m = 0; m < act; ++m) {
-                    float dw = fs_warp_sum(kt * ((tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f));
-                    if (lane == 0) sw[wid] = dw; __syncthreads();
-                    if (tid == 0) sv[m] = (sw[0] + sw[1]) * sbn[m]; __syncthreads();
+                    float bkv = bkh[m * 64 + tid], nw = fs_warp_sum(bkv * bkv);
+                    if (lane == 0) sw[wid] = nw; __syncthreads();
+                    float n2 = sw[0] + sw[1], inv_n = rsqrtf(n2 + 1e-12f);
+                    s_ubk[m * 64 + tid] = __float2bfloat16(bkv * inv_n);
+                    if (tid == 0) { buh[m] = 0.92f * buh[m] + udh[m] * ics; udh[m] = 0.0f; sbn[m] = sqrtf(n2 + 1e-12f); }
+                    __syncthreads();
                 }
-                if (tid == 0) {
-                    float bst = -1e30f; int mb = 0;
-                    for (int m = 0; m < act; ++m) if (sv[m] > bst) { bst = sv[m]; mb = m; }
-                    float sim = (act > 0) ? (bst * sc[0]) : -2.0f, bt = 1.0f / (1.0f + expf(-pbh[i])), al = 0.0f;
-                    int cm = -1, nw = 0;
-                    if (act > 0 && sim >= tau) cm = mb;
-                    else if (act < cap) { cm = act++; nw = 1; }
-                    else {
-                        int ev = 0, mp0 = bph[0]; float mu = buh[0];
-                        for (int m = 1; m < cap; ++m) { float u = buh[m]; if (u < mu - 1e-6f || (fabsf(u - mu) <= 1e-6f && bph[m] < mp0)) { mu = u; mp0 = bph[m]; ev = m; } }
-                        if (0.10f + 0.40f * bt >= mu) { cm = ev; nw = 1; }
+                for (int i = 0; i < ckv; ++i) {
+                    float kt = pkh[i * 64 + tid], knw = fs_warp_sum(kt * kt);
+                    if (lane == 0) sw[wid] = knw; __syncthreads();
+                    if (tid == 0) { float kn2 = sw[0] + sw[1]; s_kn[i] = sqrtf(kn2 + 1e-12f); sv[512 + i] = rsqrtf(kn2 + 1e-12f); }
+                    __syncthreads();
+                }
+                for (int sub = 0; sub < ckv; sub += 16) {
+                    int sub_len = (sub + 16 <= ckv) ? 16 : (ckv - sub), act_sub = act;
+                    if (tid == 0) si[3] = 0;
+                    __syncthreads();
+                    for (int il = 0; il < sub_len; ++il) {
+                        int i = sub + il;
+                        float uki = bf16_round_dev(pkh[i * 64 + tid] * sv[512 + i]);
+                        for (int m = 0; m < act_sub; ++m) {
+                            float dw = fs_warp_sum(uki * __bfloat162float(s_ubk[m * 64 + tid]));
+                            if (lane == 0) sw[wid] = dw; __syncthreads();
+                            if (tid == 0) sv[m] = sw[0] + sw[1]; __syncthreads();
+                        }
+                        int snc = si[3];
+                        for (int p = 0; p < snc; ++p) {
+                            int pi = s_sni[p];
+                            float ukp = bf16_round_dev(pkh[pi * 64 + tid] * sv[512 + pi]);
+                            float dw = fs_warp_sum(uki * ukp);
+                            if (lane == 0) sw[wid] = dw; __syncthreads();
+                            if (tid == 0) sv[256 + p] = sw[0] + sw[1]; __syncthreads();
+                        }
+                        if (tid == 0) {
+                            float bst = -2.0f; int mb = 0;
+                            if (act_sub > 0) {
+                                bst = -1e30f;
+                                for (int m = 0; m < act_sub; ++m) if (sv[m] > bst) { bst = sv[m]; mb = m; }
+                                if (bst >= tau) {
+                                    for (int p = 0; p < snc; ++p) if (s_snm[p] == mb) { bst = -2.0f; break; }
+                                }
+                            }
+                            for (int p = 0; p < snc; ++p) {
+                                int pm = s_snm[p]; float ns2 = sv[256 + p];
+                                if (ns2 > bst || (ns2 == bst && pm < mb)) { bst = ns2; mb = pm; }
+                            }
+                            float bt = 1.0f / (1.0f + expf(-pbh[i])), al = 0.0f;
+                            int cm = -1, nw = 0;
+                            if (bst >= tau) cm = mb;
+                            else if (act < cap) { cm = act++; nw = 1; }
+                            else {
+                                int ev = 0, mp0 = bph[0]; float mu = buh[0];
+                                for (int m = 1; m < cap; ++m) {
+                                    float u = buh[m];
+                                    if (u < mu - 1e-6f || (fabsf(u - mu) <= 1e-6f && (bph[m] < mp0 || (bph[m] == mp0 && m < ev)))) {
+                                        mu = u; mp0 = bph[m]; ev = m;
+                                    }
+                                }
+                                if (0.10f + 0.40f * bt >= mu) { cm = ev; nw = 1; }
+                            }
+                            if (cm >= 0) {
+                                if (nw) {
+                                    al = bt; bmh[cm] = bt; buh[cm] = 0.10f + 0.40f * bt;
+                                    s_snm[snc] = cm; s_sni[snc] = i; si[3] = snc + 1;
+                                } else {
+                                    al = bt / (1.0f + expf(-8.0f * (bst - (tau - 0.15f))));
+                                    bmh[cm] = (1.0f - al) * bmh[cm] + al * bt; buh[cm] += 0.10f * al;
+                                }
+                                bph[cm] = t0 + i;
+                            }
+                            s_mch[i] = cm; s_new[i] = nw; s_alp[i] = al; si[2] = act;
+                        }
+                        __syncthreads();
+                        act = si[2];
                     }
+                    if (sub + 16 < ckv) {
+                        for (int il = 0; il < sub_len; ++il) {
+                            int i = sub + il, cm = s_mch[i];
+                            if (cm < 0) continue;
+                            float uki = bf16_round_dev(pkh[i * 64 + tid] * sv[512 + i]);
+                            if (s_new[i]) {
+                                s_ubk[cm * 64 + tid] = __float2bfloat16(uki);
+                                if (tid == 0) sbn[cm] = s_kn[i];
+                                __syncthreads();
+                            } else {
+                                float al = s_alp[i];
+                                float nk = (1.0f - al) * sbn[cm] * __bfloat162float(s_ubk[cm * 64 + tid]) + al * s_kn[i] * uki;
+                                float nnw = fs_warp_sum(nk * nk);
+                                if (lane == 0) sw[wid] = nnw; __syncthreads();
+                                float nn2 = sw[0] + sw[1], inv_nn = rsqrtf(nn2 + 1e-12f);
+                                s_ubk[cm * 64 + tid] = __float2bfloat16(nk * inv_nn);
+                                if (tid == 0) sbn[cm] = sqrtf(nn2 + 1e-12f);
+                                __syncthreads();
+                            }
+                        }
+                    }
+                }
+                for (int i = 0; i < ckv; ++i) {
+                    int cm = s_mch[i];
                     if (cm >= 0) {
-                        if (nw) { al = bt; bmh[cm] = bt; buh[cm] = 0.10f + 0.40f * bt; }
-                        else { al = bt / (1.0f + expf(-8.0f * (sim - (tau - 0.15f)))); bmh[cm] = (1.0f - al) * bmh[cm] + al * bt; buh[cm] += 0.10f * al; }
-                        bph[cm] = t0 + i;
-                    }
-                    si[0] = cm; si[1] = nw; si[2] = act; sc[1] = bt; sc[2] = al;
-                }
-                __syncthreads(); int cm = si[0]; act = si[2];
-                if (cm >= 0) {
-                    float nk = 0.0f;
-                    if (tid < hdkv) {
-                        int o = cm * hdkv + tid; float nv = si[1] ? ((2.0f * sc[1]) * vt) : ((1.0f - sc[2]) * bvh[o] + sc[2] * vt);
-                        nk = si[1] ? kt : ((1.0f - sc[2]) * bkh[o] + sc[2] * kt);
+                        int o = cm * 64 + tid;
+                        float kt = pkh[i * 64 + tid], vt = pvh[i * 64 + tid], bt = 1.0f / (1.0f + expf(-pbh[i])), al = s_alp[i];
+                        float nk = s_new[i] ? kt : ((1.0f - al) * bkh[o] + al * kt);
+                        float nv = s_new[i] ? ((2.0f * bt) * vt) : ((1.0f - al) * bvh[o] + al * vt);
                         bkh[o] = nk; bvh[o] = nv; k16[o] = bf16_round_dev(nk); v16[o] = bf16_round_dev(nv);
                     }
-                    float nnw = fs_warp_sum(nk * nk); if (lane == 0) sw[wid] = nnw; __syncthreads();
-                    if (tid == 0) sbn[cm] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+                    __syncthreads();
+                }
+            } else {
+                for (int m = 0; m < act; ++m) {
+                    float bkv = (tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f, nw = fs_warp_sum(bkv * bkv);
+                    if (lane == 0) sw[wid] = nw; __syncthreads();
+                    if (tid == 0) { buh[m] = 0.92f * buh[m] + udh[m] * ics; udh[m] = 0.0f; sbn[m] = rsqrtf(sw[0] + sw[1] + 1e-12f); }
+                    __syncthreads();
+                }
+                for (int i = 0; i < ckv; ++i) {
+                    float kt = (tid < hdkv) ? pkh[i * hdkv + tid] : 0.0f, vt = (tid < hdkv) ? pvh[i * hdkv + tid] : 0.0f, knw = fs_warp_sum(kt * kt);
+                    if (lane == 0) sw[wid] = knw; __syncthreads();
+                    if (tid == 0) sc[0] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+                    for (int m = 0; m < act; ++m) {
+                        float dw = fs_warp_sum(kt * ((tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f));
+                        if (lane == 0) sw[wid] = dw; __syncthreads();
+                        if (tid == 0) sv[m] = (sw[0] + sw[1]) * sbn[m]; __syncthreads();
+                    }
+                    if (tid == 0) {
+                        float bst = -1e30f; int mb = 0;
+                        for (int m = 0; m < act; ++m) if (sv[m] > bst) { bst = sv[m]; mb = m; }
+                        float sim = (act > 0) ? (bst * sc[0]) : -2.0f, bt = 1.0f / (1.0f + expf(-pbh[i])), al = 0.0f;
+                        int cm = -1, nw = 0;
+                        if (act > 0 && sim >= tau) cm = mb;
+                        else if (act < cap) { cm = act++; nw = 1; }
+                        else {
+                            int ev = 0, mp0 = bph[0]; float mu = buh[0];
+                            for (int m = 1; m < cap; ++m) { float u = buh[m]; if (u < mu - 1e-6f || (fabsf(u - mu) <= 1e-6f && bph[m] < mp0)) { mu = u; mp0 = bph[m]; ev = m; } }
+                            if (0.10f + 0.40f * bt >= mu) { cm = ev; nw = 1; }
+                        }
+                        if (cm >= 0) {
+                            if (nw) { al = bt; bmh[cm] = bt; buh[cm] = 0.10f + 0.40f * bt; }
+                            else { al = bt / (1.0f + expf(-8.0f * (sim - (tau - 0.15f)))); bmh[cm] = (1.0f - al) * bmh[cm] + al * bt; buh[cm] += 0.10f * al; }
+                            bph[cm] = t0 + i;
+                        }
+                        si[0] = cm; si[1] = nw; si[2] = act; sc[1] = bt; sc[2] = al;
+                    }
+                    __syncthreads(); int cm = si[0]; act = si[2];
+                    if (cm >= 0) {
+                        float nk = 0.0f;
+                        if (tid < hdkv) {
+                            int o = cm * hdkv + tid; float nv = si[1] ? ((2.0f * sc[1]) * vt) : ((1.0f - sc[2]) * bvh[o] + sc[2] * vt);
+                            nk = si[1] ? kt : ((1.0f - sc[2]) * bkh[o] + sc[2] * kt);
+                            bkh[o] = nk; bvh[o] = nv; k16[o] = bf16_round_dev(nk); v16[o] = bf16_round_dev(nv);
+                        }
+                        float nnw = fs_warp_sum(nk * nk); if (lane == 0) sw[wid] = nnw; __syncthreads();
+                        if (tid == 0) sbn[cm] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+                    }
                 }
             }
             if (tid == 0) act_a[h] = act; __syncthreads();

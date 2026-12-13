@@ -2527,6 +2527,18 @@ void galois_cuda_normuon_batched_clipped_f32(
     const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm)
 {
     if (count <= 0) return;
+    const size_t max_batch_elems = 36ULL << 20; // cap sub-batch workspace at ~315 MiB (saves 1.9 GiB VRAM on 1B+ FFN stacks)
+    if (g_use_fast_gemm && !(rows <= 16 && (size_t)rows * cols <= 8192) && count > 1 && (size_t)count * rows * cols > max_batch_elems) {
+        int step_c = (int)(max_batch_elems / ((size_t)rows * cols));
+        if (step_c < 1) step_c = 1;
+        for (int off = 0; off < count; off += step_c) {
+            int sub = (off + step_c <= count) ? step_c : (count - off);
+            galois_cuda_normuon_batched_clipped_f32(
+                p_ptrs_host + off, g_ptrs_host + off, m_ptrs_host + off, v_ptrs_host + off,
+                sub, rows, cols, lr, beta1, beta2, wd, bc2, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+        }
+        return;
+    }
     ++g_wcache_epoch;
     int n = rows * cols;
     float lr_eff = lr * sqrtf(fmaxf(1.0f, (float)rows / (float)cols));

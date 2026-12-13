@@ -47,9 +47,12 @@ pub const VOCAB_PAD: usize = 272; // 16-aligned (17 * 16) for Blackwell Tensor C
 
 const CKPT_MAGIC: &[u8; 8] = b"GALFLAG1";
 const CKPT_VERSION: u32 = 1;
+const CKPT_VERSION_V2: u32 = 2;
 const LN2_F32: f32 = std::f32::consts::LN_2;
 const AUX_LOSS_WEIGHT: f32 = 0.03;
 const MAX_S1_CHUNK: usize = 64;
+const MAX_S2_CHUNK: usize = 16;
+const MAX_S2_RUN: usize = 8;
 const MDL_UNIF_CAP_BITS: f32 = 5.6;
 
 fn clone_buf(src: &Buf) -> Buf {
@@ -185,7 +188,7 @@ impl Utf8Dfa257 {
 pub static UTF8_DFA_257: Utf8Dfa257 = Utf8Dfa257::new();
 
 // =============================================================================
-// 2. Configuration & Scalable Model Tiers (`tiny`, `105m`, `255m`, `500m`)
+// 2. Configuration & Scalable Model Tiers (`tiny`, `105m`, `255m`, `500m`, 2-Stage `1b`, `3.5b`)
 // =============================================================================
 
 #[derive(Clone, Debug)]
@@ -201,6 +204,18 @@ pub struct FlagshipConfig {
     pub engram_hd: usize,
     pub span_slots: usize,
     pub span_hd: usize,
+    // Optional Stage-1 Asymmetric Mid-Scale Word/Phrase Bridge (`d_mid == 0` => 1-Stage GALFLAG1 v1)
+    pub d_mid: usize,
+    pub mid_heads: usize,
+    pub mid_ffn_d: usize,
+    pub mid_swa_win: usize,
+    pub mid_chunk_kv: usize,
+    pub dechunk2_slots: usize,
+    pub mid_enc_is_moe: Vec<bool>,
+    pub mid_dec_is_moe: Vec<bool>,
+    pub h2_bits: f32,
+    pub toll2_bits: f32,
+    // Stage-2 Deep Core O(1) MES-MoE Trunk (or Stage-1 Trunk when `d_mid == 0`)
     pub d_trunk: usize,
     pub trunk_heads: usize,
     pub ffn_d: usize,
@@ -215,6 +230,16 @@ pub struct FlagshipConfig {
 }
 
 impl FlagshipConfig {
+    #[inline]
+    pub fn is_multiscale(&self) -> bool {
+        self.d_mid > 0
+    }
+
+    #[inline]
+    pub fn d_stage1(&self) -> usize {
+        if self.d_mid > 0 { self.d_mid } else { self.d_trunk }
+    }
+
     pub fn from_tier(tier: &str) -> Self {
         match tier.to_ascii_lowercase().as_str() {
             "tiny" | "42m" | "verify" => Self {
@@ -229,6 +254,16 @@ impl FlagshipConfig {
                 engram_hd: 32,
                 span_slots: 65536,
                 span_hd: 64,
+                d_mid: 0,
+                mid_heads: 0,
+                mid_ffn_d: 0,
+                mid_swa_win: 0,
+                mid_chunk_kv: 0,
+                dechunk2_slots: 0,
+                mid_enc_is_moe: Vec::new(),
+                mid_dec_is_moe: Vec::new(),
+                h2_bits: 0.0,
+                toll2_bits: 0.0,
                 d_trunk: 768,
                 trunk_heads: 12,
                 ffn_d: 2304,
@@ -239,6 +274,40 @@ impl FlagshipConfig {
                 layer_is_moe: vec![false, true, false],
                 h1_bits: 3.8,
                 toll_bits: 0.22,
+                use_toll: true,
+            },
+            "2stage_tiny" | "2stage" => Self {
+                tier_name: "2stage_tiny".into(),
+                d_local: 256,
+                local_heads: 4,
+                enc_swa: 64,
+                dec_swa: 64,
+                n_dec: 3,
+                dechunk_slots: 4,
+                engram_slots: 65536,
+                engram_hd: 32,
+                span_slots: 65536,
+                span_hd: 64,
+                d_mid: 512,
+                mid_heads: 8,
+                mid_ffn_d: 1280,
+                mid_swa_win: 128,
+                mid_chunk_kv: 32,
+                dechunk2_slots: 4,
+                mid_enc_is_moe: vec![false],
+                mid_dec_is_moe: vec![false, true, false],
+                h2_bits: 3.6,
+                toll2_bits: 0.24,
+                d_trunk: 768,
+                trunk_heads: 12,
+                ffn_d: 2048,
+                swa_trunk_win: 256,
+                chunk_kv: 16,
+                cap_kv: 64,
+                tau_kv: 0.85,
+                layer_is_moe: vec![false, true, false, true],
+                h1_bits: 4.0,
+                toll_bits: 0.24,
                 use_toll: true,
             },
             "105m" | "100m" => {
@@ -259,6 +328,16 @@ impl FlagshipConfig {
                     engram_hd: 32,
                     span_slots: 65536,
                     span_hd: 64,
+                    d_mid: 0,
+                    mid_heads: 0,
+                    mid_ffn_d: 0,
+                    mid_swa_win: 0,
+                    mid_chunk_kv: 0,
+                    dechunk2_slots: 0,
+                    mid_enc_is_moe: Vec::new(),
+                    mid_dec_is_moe: Vec::new(),
+                    h2_bits: 0.0,
+                    toll2_bits: 0.0,
                     d_trunk: 768,
                     trunk_heads: 12,
                     ffn_d: 2304,
@@ -290,6 +369,16 @@ impl FlagshipConfig {
                     engram_hd: 32,
                     span_slots: 65536,
                     span_hd: 64,
+                    d_mid: 0,
+                    mid_heads: 0,
+                    mid_ffn_d: 0,
+                    mid_swa_win: 0,
+                    mid_chunk_kv: 0,
+                    dechunk2_slots: 0,
+                    mid_enc_is_moe: Vec::new(),
+                    mid_dec_is_moe: Vec::new(),
+                    h2_bits: 0.0,
+                    toll2_bits: 0.0,
                     d_trunk: 1536,
                     trunk_heads: 24,
                     ffn_d: 4480,
@@ -300,6 +389,94 @@ impl FlagshipConfig {
                     layer_is_moe: is_moe,
                     h1_bits: 4.6,
                     toll_bits: 0.28,
+                    use_toll: true,
+                }
+            }
+            "1b" | "1.0b" | "1000m" => {
+                // Asymmetric 2-Stage Multiscale 1.0B (`~1,005M` params, single RTX 5060 Ti 16GB trainable!):
+                // Stage 0 (100% bytes, d=384): 1 Enc + 3 Thick Dec LocalBlocks
+                // Stage 1 (~26% bytes, d=768): 2 Mid-Enc SWA(128) + 4 Thick Mid-Dec (3 SWA + 1 MesMoe)
+                // Stage 2 (~6.5% bytes, d=1792): 28 Core Trunk blocks (20 SWA(256) + 8 MesMoe) -> ~93.5% Core skip!
+                let mut is_moe = vec![false; 28];
+                for &idx in &[3usize, 6, 10, 13, 17, 20, 24, 27] {
+                    is_moe[idx] = true;
+                }
+                Self {
+                    tier_name: "1b".into(),
+                    d_local: 384,
+                    local_heads: 6,
+                    enc_swa: 64,
+                    dec_swa: 64,
+                    n_dec: 3,
+                    dechunk_slots: 4,
+                    engram_slots: 65536,
+                    engram_hd: 32,
+                    span_slots: 65536,
+                    span_hd: 64,
+                    d_mid: 768,
+                    mid_heads: 12,
+                    mid_ffn_d: 2048,
+                    mid_swa_win: 128,
+                    mid_chunk_kv: 32,
+                    dechunk2_slots: 4,
+                    mid_enc_is_moe: vec![false, false],
+                    mid_dec_is_moe: vec![false, true, false, false],
+                    h2_bits: 3.6,
+                    toll2_bits: 0.24,
+                    d_trunk: 1792,
+                    trunk_heads: 28,
+                    ffn_d: 4864,
+                    swa_trunk_win: 256,
+                    chunk_kv: 16,
+                    cap_kv: 64,
+                    tau_kv: 0.85,
+                    layer_is_moe: is_moe,
+                    h1_bits: 4.2,
+                    toll_bits: 0.25,
+                    use_toll: true,
+                }
+            }
+            "3.5b" | "3b" | "3500m" => {
+                // Asymmetric 2-Stage Multiscale 3.5B (`~3,543M` params, Modal A100/H100/H200/B200 Flagship!):
+                // Stage 0 (100% bytes, d=384): 1 Enc + 4 Thick Dec LocalBlocks
+                // Stage 1 (~26% bytes, d=1024): 2 Mid-Enc SWA(128) + 4 Thick Mid-Dec (3 SWA + 1 MesMoe)
+                // Stage 2 (~6.5% bytes, d=3072): 36 Core Trunk blocks (27 SWA(256) + 9 MesMoe) -> ~93.5% Core skip!
+                let mut is_moe = vec![false; 36];
+                for &idx in &[3usize, 7, 11, 15, 19, 23, 27, 31, 35] {
+                    is_moe[idx] = true;
+                }
+                Self {
+                    tier_name: "3.5b".into(),
+                    d_local: 384,
+                    local_heads: 6,
+                    enc_swa: 64,
+                    dec_swa: 64,
+                    n_dec: 4,
+                    dechunk_slots: 4,
+                    engram_slots: 65536,
+                    engram_hd: 32,
+                    span_slots: 65536,
+                    span_hd: 64,
+                    d_mid: 1024,
+                    mid_heads: 16,
+                    mid_ffn_d: 2816,
+                    mid_swa_win: 128,
+                    mid_chunk_kv: 32,
+                    dechunk2_slots: 4,
+                    mid_enc_is_moe: vec![false, false],
+                    mid_dec_is_moe: vec![false, true, false, false],
+                    h2_bits: 3.7,
+                    toll2_bits: 0.24,
+                    d_trunk: 3072,
+                    trunk_heads: 48,
+                    ffn_d: 8192,
+                    swa_trunk_win: 256,
+                    chunk_kv: 16,
+                    cap_kv: 64,
+                    tau_kv: 0.85,
+                    layer_is_moe: is_moe,
+                    h1_bits: 4.3,
+                    toll_bits: 0.25,
                     use_toll: true,
                 }
             }
@@ -321,6 +498,16 @@ impl FlagshipConfig {
                     engram_hd: 32,
                     span_slots: 65536,
                     span_hd: 64,
+                    d_mid: 0,
+                    mid_heads: 0,
+                    mid_ffn_d: 0,
+                    mid_swa_win: 0,
+                    mid_chunk_kv: 0,
+                    dechunk2_slots: 0,
+                    mid_enc_is_moe: Vec::new(),
+                    mid_dec_is_moe: Vec::new(),
+                    h2_bits: 0.0,
+                    toll2_bits: 0.0,
                     d_trunk: 1024,
                     trunk_heads: 16,
                     ffn_d: 3072,
@@ -350,6 +537,16 @@ impl FlagshipConfig {
             engram_hd: 8,
             span_slots: 256,
             span_hd: 16,
+            d_mid: 0,
+            mid_heads: 0,
+            mid_ffn_d: 0,
+            mid_swa_win: 0,
+            mid_chunk_kv: 0,
+            dechunk2_slots: 0,
+            mid_enc_is_moe: Vec::new(),
+            mid_dec_is_moe: Vec::new(),
+            h2_bits: 0.0,
+            toll2_bits: 0.0,
             d_trunk: 128,
             trunk_heads: 4,
             ffn_d: 256,
@@ -364,26 +561,71 @@ impl FlagshipConfig {
         }
     }
 
+    pub fn small_gradcheck_2stage() -> Self {
+        Self {
+            tier_name: "gradcheck_2stage".into(),
+            d_local: 64,
+            local_heads: 2,
+            enc_swa: 16,
+            dec_swa: 16,
+            n_dec: 2,
+            dechunk_slots: 4,
+            engram_slots: 256,
+            engram_hd: 8,
+            span_slots: 256,
+            span_hd: 16,
+            d_mid: 128,
+            mid_heads: 4,
+            mid_ffn_d: 256,
+            mid_swa_win: 16,
+            mid_chunk_kv: 16,
+            dechunk2_slots: 4,
+            mid_enc_is_moe: vec![false],
+            mid_dec_is_moe: vec![false, true],
+            h2_bits: 12.0,
+            toll2_bits: 0.20,
+            d_trunk: 256,
+            trunk_heads: 4,
+            ffn_d: 512,
+            swa_trunk_win: 16,
+            chunk_kv: 16,
+            cap_kv: 16,
+            tau_kv: 0.85,
+            layer_is_moe: vec![false, true],
+            h1_bits: 2.6,
+            toll_bits: 0.20,
+            use_toll: false, // deterministic iso-surprisal threshold during FD gradcheck
+        }
+    }
+
     /// Strict O(1) runtime KV + recurrent state footprint in bytes (independent of sequence length!).
     pub fn constant_state_bytes(&self) -> usize {
         let enc_b = (3 * self.d_local + 2 * self.enc_swa * self.d_local) * 2;
         let dec_b = self.n_dec * (3 * self.d_local + 2 * self.dec_swa * self.d_local) * 2;
-        let mut trunk_b = 0usize;
-        for &is_moe in &self.layer_is_moe {
+        let layer_bytes = |is_moe: bool, d: usize, swa_w: usize, ckv: usize, cap: usize| -> usize {
             if !is_moe {
-                trunk_b += 2 * self.swa_trunk_win * self.d_trunk * 2;
+                2 * swa_w * d * 2
             } else {
-                let d_kv = self.d_trunk;
-                let hd_kv = if d_kv >= 256 && d_kv % 64 == 0 { 64 } else { 32 };
-                let h_kv = d_kv / hd_kv;
-                let d_tpr = self.d_trunk / 2;
+                let hd_kv = if d >= 256 && d % 64 == 0 { 64 } else { 32 };
+                let h_kv = d / hd_kv;
+                let d_tpr = d / 2;
                 let h_tpr = d_tpr / 16;
-                let kv_b = (2 * self.chunk_kv * d_kv + 2 * self.cap_kv * d_kv) * 2 + 2 * h_kv * self.cap_kv * 4;
+                let kv_b = (2 * ckv * d + 2 * cap * d) * 2 + 2 * h_kv * cap * 4;
                 let tpr_b = h_tpr * 16 * 16 * 16 * 2;
-                trunk_b += kv_b + tpr_b;
+                kv_b + tpr_b
+            }
+        };
+        let mut mid_b = 0usize;
+        if self.d_mid > 0 {
+            for &m in self.mid_enc_is_moe.iter().chain(self.mid_dec_is_moe.iter()) {
+                mid_b += layer_bytes(m, self.d_mid, self.mid_swa_win, self.mid_chunk_kv.max(16), self.cap_kv);
             }
         }
-        enc_b + dec_b + trunk_b
+        let mut trunk_b = 0usize;
+        for &is_moe in &self.layer_is_moe {
+            trunk_b += layer_bytes(is_moe, self.d_trunk, self.swa_trunk_win, self.chunk_kv, self.cap_kv);
+        }
+        enc_b + dec_b + mid_b + trunk_b
     }
 }
 
@@ -467,6 +709,20 @@ fn hash_span_2head(bytes: &[usize], n_slots: usize) -> (i32, i32) {
     }
     h1 ^= (bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h2 ^= (bytes.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (((h1 >> 16) & mask) as i32, ((h2 >> 16) & mask) as i32)
+}
+
+fn hash_super_span_2head(pairs: &[(i32, i32)], n_slots: usize) -> (i32, i32) {
+    let mask = (n_slots - 1) as u64;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &(a, b) in pairs.iter().take(16) {
+        let u = ((a as u32 as u64) << 32) | (b as u32 as u64);
+        h1 = (h1 ^ u).wrapping_mul(0x1000_0000_01b3);
+        h2 = (h2.wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ u.wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h1 ^= (pairs.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h2 ^= (pairs.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     (((h1 >> 16) & mask) as i32, ((h2 >> 16) & mask) as i32)
 }
 
@@ -1597,6 +1853,7 @@ pub struct Stage1Route {
     pub n_active: Vec<usize>,
     pub sel_idx: Vec<i32>,
     pub p_sel: Vec<f32>,
+    pub ev_s_bits: Vec<f32>,
     pub chunk_of_tok: Vec<i32>,
     pub chunk_pos: Vec<usize>,
     pub pool_dst: Vec<i32>,
@@ -1605,6 +1862,23 @@ pub struct Stage1Route {
     pub span_h1: Vec<i32>,
     pub fired_mask: Vec<bool>,
     pub uncapped_rate: f32,
+}
+
+pub struct Stage2Route {
+    pub m2_step: usize,
+    pub n_active2: Vec<usize>,
+    pub sel2_idx: Vec<i32>,
+    pub p2_sel: Vec<f32>,
+    pub chunk2_of_c1: Vec<i32>,
+    pub chunk2_pos: Vec<usize>,
+    pub pool2_dst: Vec<i32>,
+    pub seq2_offs: Vec<i32>,
+    pub span2_h0: Vec<i32>,
+    pub span2_h1: Vec<i32>,
+    pub fired2_mask: Vec<bool>,
+    pub s2_bits_trace: Vec<f32>,
+    pub dcos_trace: Vec<f32>,
+    pub uncapped_rate2: f32,
 }
 
 pub struct FlagshipModel {
@@ -1622,7 +1896,25 @@ pub struct FlagshipModel {
     pub pool_norm: Buf,
     pub pool_scale: Buf,
     pub w_up: Buf,
+    // Stage-1 Asymmetric Mid-Scale Word/Phrase Bridge (`Some` / non-empty iff `cfg.d_mid > 0`)
+    pub mid_enc_blocks: Vec<FlagshipTrunkBlock>,
+    pub route2_norm: Option<Buf>,
+    pub w_route2: Option<Buf>,
+    pub mlp2: Option<TollMlp>,
+    pub span2_tables: Vec<Buf>,
+    pub w_span2_proj: Option<Buf>,
+    pub span2_gate: Option<Buf>,
+    pub pool2_norm: Option<Buf>,
+    pub pool2_scale: Option<Buf>,
+    pub w_up2: Option<Buf>,
+    // Stage-2 Deep Core O(1) MES-MoE Trunk (or Stage-1 Trunk when `cfg.d_mid == 0`)
     pub trunk_blocks: Vec<FlagshipTrunkBlock>,
+    // Stage-2 -> Stage-1 Super-Chunk 4-Slot Dechunking & Thick Mid-Decoder (`Some` / non-empty iff `cfg.d_mid > 0`)
+    pub w_down2: Option<Buf>,
+    pub coarse_scale2: Option<Buf>,
+    pub chunk2_pos_emb: Option<Buf>,
+    pub mid_dec_blocks: Vec<FlagshipTrunkBlock>,
+    // Stage-1 -> Stage-0 Sub-Chunk 4-Slot Dechunking & Raw Byte Decoder
     pub w_down: Buf,
     pub coarse_scale: Buf,
     pub chunk_pos_emb: Buf,
@@ -1637,10 +1929,12 @@ impl FlagshipModel {
     pub fn new(cfg: FlagshipConfig, seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let dl = cfg.d_local;
+        let ds1 = cfg.d_stage1();
         let dt = cfg.d_trunk;
         let eg_in = 4 * cfg.engram_hd;
         let span_in = 2 * cfg.span_hd;
         let n_trunk = cfg.layer_is_moe.len();
+        let n_mid_tot = cfg.mid_enc_is_moe.len() + cfg.mid_dec_is_moe.len();
 
         let tok_emb = rng.normal_buf(IN_VOCAB * dl, 0.02);
         let engram_tables: Vec<Buf> = (0..4)
@@ -1655,11 +1949,51 @@ impl FlagshipModel {
         let span_tables: Vec<Buf> = (0..2)
             .map(|_| rng.normal_buf(cfg.span_slots * cfg.span_hd, 0.02))
             .collect();
-        let w_span_proj = rng.normal_buf(dt * span_in, (1.0 / span_in as f32).sqrt() * 0.5);
-        let span_gate = Buf::from_slice(&vec![0.50; dt]);
+        let w_span_proj = rng.normal_buf(ds1 * span_in, (1.0 / span_in as f32).sqrt() * 0.5);
+        let span_gate = Buf::from_slice(&vec![0.50; ds1]);
         let pool_norm = Buf::from_slice(&vec![1.0; dl]);
         let pool_scale = Buf::from_slice(&vec![0.50; dl]);
-        let w_up = rng.normal_buf(dt * dl, (1.0 / dl as f32).sqrt() * 0.5);
+        let w_up = rng.normal_buf(ds1 * dl, (1.0 / dl as f32).sqrt() * 0.5);
+
+        let (
+            mid_enc_blocks,
+            route2_norm,
+            w_route2,
+            mlp2,
+            span2_tables,
+            w_span2_proj,
+            span2_gate,
+            pool2_norm,
+            pool2_scale,
+            w_up2,
+        ) = if cfg.is_multiscale() {
+            let dm = cfg.d_mid;
+            let ckv_m = cfg.mid_chunk_kv.max(16);
+            let menc: Vec<FlagshipTrunkBlock> = cfg
+                .mid_enc_is_moe
+                .iter()
+                .map(|&is_moe| {
+                    FlagshipTrunkBlock::new(
+                        is_moe, dm, cfg.mid_heads, n_mid_tot.max(1), cfg.mid_ffn_d,
+                        cfg.mid_swa_win, ckv_m, cfg.cap_kv, cfg.tau_kv, &mut rng,
+                    )
+                })
+                .collect();
+            let r2n = Some(Buf::from_slice(&vec![1.0; dm]));
+            let wr2 = Some(rng.normal_buf(8 * dm, (1.0 / dm as f32).sqrt() * 0.25));
+            let m2 = Some(TollMlp::new(&mut rng));
+            let s2t: Vec<Buf> = (0..2)
+                .map(|_| rng.normal_buf(cfg.span_slots * cfg.span_hd, 0.02))
+                .collect();
+            let ws2 = Some(rng.normal_buf(dt * span_in, (1.0 / span_in as f32).sqrt() * 0.5));
+            let sg2 = Some(Buf::from_slice(&vec![0.50; dt]));
+            let p2n = Some(Buf::from_slice(&vec![1.0; dm]));
+            let p2s = Some(Buf::from_slice(&vec![0.50; dm]));
+            let wu2 = Some(rng.normal_buf(dt * dm, (1.0 / dm as f32).sqrt() * 0.5));
+            (menc, r2n, wr2, m2, s2t, ws2, sg2, p2n, p2s, wu2)
+        } else {
+            (Vec::new(), None, None, None, Vec::new(), None, None, None, None, None)
+        };
 
         let trunk_blocks: Vec<FlagshipTrunkBlock> = cfg
             .layer_is_moe
@@ -1672,7 +2006,29 @@ impl FlagshipModel {
             })
             .collect();
 
-        let w_down = rng.normal_buf(cfg.dechunk_slots * dl * dt, (1.0 / dt as f32).sqrt() * 0.5);
+        let (w_down2, coarse_scale2, chunk2_pos_emb, mid_dec_blocks) = if cfg.is_multiscale() {
+            let dm = cfg.d_mid;
+            let ks2 = cfg.dechunk2_slots.max(1);
+            let ckv_m = cfg.mid_chunk_kv.max(16);
+            let wd2 = Some(rng.normal_buf(ks2 * dm * dt, (1.0 / dt as f32).sqrt() * 0.5));
+            let cs2 = Some(Buf::from_slice(&vec![0.50; dm]));
+            let cp2 = Some(rng.normal_buf(MAX_S2_CHUNK * dm, 0.02));
+            let mdec: Vec<FlagshipTrunkBlock> = cfg
+                .mid_dec_is_moe
+                .iter()
+                .map(|&is_moe| {
+                    FlagshipTrunkBlock::new(
+                        is_moe, dm, cfg.mid_heads, n_mid_tot.max(1), cfg.mid_ffn_d,
+                        cfg.mid_swa_win, ckv_m, cfg.cap_kv, cfg.tau_kv, &mut rng,
+                    )
+                })
+                .collect();
+            (wd2, cs2, cp2, mdec)
+        } else {
+            (None, None, None, Vec::new())
+        };
+
+        let w_down = rng.normal_buf(cfg.dechunk_slots * dl * ds1, (1.0 / ds1 as f32).sqrt() * 0.5);
         let coarse_scale = Buf::from_slice(&vec![0.50; dl]);
         let chunk_pos_emb = rng.normal_buf(MAX_S1_CHUNK * dl, 0.02);
         let dec_blocks: Vec<LocalBlock> = (0..cfg.n_dec)
@@ -1698,7 +2054,21 @@ impl FlagshipModel {
             pool_norm,
             pool_scale,
             w_up,
+            mid_enc_blocks,
+            route2_norm,
+            w_route2,
+            mlp2,
+            span2_tables,
+            w_span2_proj,
+            span2_gate,
+            pool2_norm,
+            pool2_scale,
+            w_up2,
             trunk_blocks,
+            w_down2,
+            coarse_scale2,
+            chunk2_pos_emb,
+            mid_dec_blocks,
             w_down,
             coarse_scale,
             chunk_pos_emb,
@@ -1713,17 +2083,26 @@ impl FlagshipModel {
     pub fn num_params(&self) -> usize {
         let mut ws = Vec::new();
         self.collect_weights(&mut ws);
-        ws.into_iter().map(|b| b.len()).sum::<usize>() + if self.cfg.use_toll { TollMlp::num_params() } else { 0 }
+        let n_mlp = if self.cfg.use_toll {
+            TollMlp::num_params() * if self.cfg.is_multiscale() { 2 } else { 1 }
+        } else {
+            0
+        };
+        ws.into_iter().map(|b| b.len()).sum::<usize>() + n_mlp
     }
 
     pub fn trunk_params(&self) -> usize {
         self.trunk_blocks.iter().map(|b| b.num_params()).sum()
     }
 
-    /// Zero-retraining post-hoc elastic MES-KV bank capacity expansion across all MoE Trunk layers!
+    pub fn mid_params(&self) -> usize {
+        self.mid_enc_blocks.iter().chain(self.mid_dec_blocks.iter()).map(|b| b.num_params()).sum()
+    }
+
+    /// Zero-retraining post-hoc elastic MES-KV bank capacity expansion across all MoE Mid & Core Trunk layers!
     pub fn set_elastic_kv_cap(&mut self, new_cap: usize) {
         self.cfg.cap_kv = new_cap;
-        for b in &mut self.trunk_blocks {
+        for b in self.mid_enc_blocks.iter_mut().chain(self.trunk_blocks.iter_mut()).chain(self.mid_dec_blocks.iter_mut()) {
             if b.is_moe {
                 b.cap_kv = new_cap;
             }
@@ -1733,7 +2112,7 @@ impl FlagshipModel {
     pub fn avg_expert_gates(&self) -> [f32; 4] {
         let mut sum = [0.0f32; 4];
         let mut cnt = 0usize;
-        for b in &self.trunk_blocks {
+        for b in self.mid_enc_blocks.iter().chain(self.trunk_blocks.iter()).chain(self.mid_dec_blocks.iter()) {
             if b.is_moe {
                 let g = b.last_gates.get();
                 for i in 0..4 { sum[i] += g[i]; }
@@ -1754,7 +2133,19 @@ impl FlagshipModel {
         out.extend([&self.aux_norm, &self.w_aux, &self.w_route1]);
         for t in &self.span_tables { out.push(t); }
         out.extend([&self.w_span_proj, &self.span_gate, &self.pool_norm, &self.pool_scale, &self.w_up]);
+        for mb in &self.mid_enc_blocks { mb.collect_weights(out); }
+        for opt in [&self.route2_norm, &self.w_route2] {
+            if let Some(ref b) = opt { out.push(b); }
+        }
+        for t in &self.span2_tables { out.push(t); }
+        for opt in [&self.w_span2_proj, &self.span2_gate, &self.pool2_norm, &self.pool2_scale, &self.w_up2] {
+            if let Some(ref b) = opt { out.push(b); }
+        }
         for tb in &self.trunk_blocks { tb.collect_weights(out); }
+        for opt in [&self.w_down2, &self.coarse_scale2, &self.chunk2_pos_emb] {
+            if let Some(ref b) = opt { out.push(b); }
+        }
+        for mb in &self.mid_dec_blocks { mb.collect_weights(out); }
         out.extend([&self.w_down, &self.coarse_scale, &self.chunk_pos_emb]);
         for db in &self.dec_blocks { db.collect_weights(out); }
         out.extend([&self.out_engram_proj, &self.out_engram_gate, &self.norm_f, &self.lm_head]);
@@ -1767,7 +2158,19 @@ impl FlagshipModel {
         out.extend([&mut self.aux_norm, &mut self.w_aux, &mut self.w_route1]);
         for t in &mut self.span_tables { out.push(t); }
         out.extend([&mut self.w_span_proj, &mut self.span_gate, &mut self.pool_norm, &mut self.pool_scale, &mut self.w_up]);
+        for mb in &mut self.mid_enc_blocks { mb.collect_weights_mut(out); }
+        for opt in [&mut self.route2_norm, &mut self.w_route2] {
+            if let Some(ref mut b) = opt { out.push(b); }
+        }
+        for t in &mut self.span2_tables { out.push(t); }
+        for opt in [&mut self.w_span2_proj, &mut self.span2_gate, &mut self.pool2_norm, &mut self.pool2_scale, &mut self.w_up2] {
+            if let Some(ref mut b) = opt { out.push(b); }
+        }
         for tb in &mut self.trunk_blocks { tb.collect_weights_mut(out); }
+        for opt in [&mut self.w_down2, &mut self.coarse_scale2, &mut self.chunk2_pos_emb] {
+            if let Some(ref mut b) = opt { out.push(b); }
+        }
+        for mb in &mut self.mid_dec_blocks { mb.collect_weights_mut(out); }
         out.extend([&mut self.w_down, &mut self.coarse_scale, &mut self.chunk_pos_emb]);
         for db in &mut self.dec_blocks { db.collect_weights_mut(out); }
         out.extend([&mut self.out_engram_proj, &mut self.out_engram_gate, &mut self.norm_f, &mut self.lm_head]);
@@ -1780,12 +2183,14 @@ impl FlagshipModel {
                 fs::create_dir_all(parent)?;
             }
         }
+        let is_v2 = self.cfg.is_multiscale();
+        let ver = if is_v2 { CKPT_VERSION_V2 } else { CKPT_VERSION };
         let tmp_path = path.with_extension("galois.tmp");
         {
             let file = File::create(&tmp_path)?;
             let mut f = BufWriter::with_capacity(8 * 1024 * 1024, file);
             f.write_all(CKPT_MAGIC)?;
-            f.write_all(&CKPT_VERSION.to_le_bytes())?;
+            f.write_all(&ver.to_le_bytes())?;
             f.write_all(&(step as u64).to_le_bytes())?;
             f.write_all(&val_bpb.to_le_bytes())?;
 
@@ -1810,13 +2215,39 @@ impl FlagshipModel {
                 f.write_all(&[if m { 1u8 } else { 0u8 }])?;
             }
 
+            if is_v2 {
+                for &u in &[
+                    self.cfg.d_mid, self.cfg.mid_heads, self.cfg.mid_ffn_d, self.cfg.mid_swa_win,
+                    self.cfg.mid_chunk_kv, self.cfg.dechunk2_slots,
+                    self.cfg.mid_enc_is_moe.len(), self.cfg.mid_dec_is_moe.len(),
+                ] {
+                    f.write_all(&(u as u32).to_le_bytes())?;
+                }
+                f.write_all(&self.cfg.h2_bits.to_le_bytes())?;
+                f.write_all(&self.cfg.toll2_bits.to_le_bytes())?;
+                for &m in &self.cfg.mid_enc_is_moe {
+                    f.write_all(&[if m { 1u8 } else { 0u8 }])?;
+                }
+                for &m in &self.cfg.mid_dec_is_moe {
+                    f.write_all(&[if m { 1u8 } else { 0u8 }])?;
+                }
+            }
+
             // TollMlp weights + running MoE router balance biases
             for &v in &self.mlp1.w1 { f.write_all(&v.to_le_bytes())?; }
             for &v in &self.mlp1.b1 { f.write_all(&v.to_le_bytes())?; }
             for &v in &self.mlp1.w2 { f.write_all(&v.to_le_bytes())?; }
             f.write_all(&self.mlp1.b2.to_le_bytes())?;
 
-            for tb in &self.trunk_blocks {
+            if is_v2 {
+                let m2 = self.mlp2.as_ref().unwrap();
+                for &v in &m2.w1 { f.write_all(&v.to_le_bytes())?; }
+                for &v in &m2.b1 { f.write_all(&v.to_le_bytes())?; }
+                for &v in &m2.w2 { f.write_all(&v.to_le_bytes())?; }
+                f.write_all(&m2.b2.to_le_bytes())?;
+            }
+
+            for tb in self.mid_enc_blocks.iter().chain(self.trunk_blocks.iter()).chain(self.mid_dec_blocks.iter()) {
                 f.write_all(&tb.bal_fam.get().to_le_bytes())?;
                 f.write_all(&tb.bal_kv.get().to_le_bytes())?;
                 f.write_all(&tb.bal_tpr.get().to_le_bytes())?;
@@ -1870,7 +2301,7 @@ impl FlagshipModel {
         };
 
         let ver = rd_u32(&mut f)?;
-        if ver != CKPT_VERSION {
+        if ver != CKPT_VERSION && ver != CKPT_VERSION_V2 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported GALFLAG1 version"));
         }
         let step = rd_u64(&mut f)? as usize;
@@ -1910,10 +2341,41 @@ impl FlagshipModel {
             layer_is_moe.push(b1[0] != 0);
         }
 
+        let (
+            d_mid, mid_heads, mid_ffn_d, mid_swa_win, mid_chunk_kv, dechunk2_slots,
+            mid_enc_is_moe, mid_dec_is_moe, h2_bits, toll2_bits,
+        ) = if ver == CKPT_VERSION_V2 {
+            let dm = rd_u32(&mut f)? as usize;
+            let mh = rd_u32(&mut f)? as usize;
+            let mf = rd_u32(&mut f)? as usize;
+            let msw = rd_u32(&mut f)? as usize;
+            let mck = rd_u32(&mut f)? as usize;
+            let d2s = rd_u32(&mut f)? as usize;
+            let n_me = rd_u32(&mut f)? as usize;
+            let n_md = rd_u32(&mut f)? as usize;
+            let h2b = rd_f32(&mut f)?;
+            let t2b = rd_f32(&mut f)?;
+            let mut me_moe = Vec::with_capacity(n_me);
+            for _ in 0..n_me {
+                f.read_exact(&mut b1)?;
+                me_moe.push(b1[0] != 0);
+            }
+            let mut md_moe = Vec::with_capacity(n_md);
+            for _ in 0..n_md {
+                f.read_exact(&mut b1)?;
+                md_moe.push(b1[0] != 0);
+            }
+            (dm, mh, mf, msw, mck, d2s, me_moe, md_moe, h2b, t2b)
+        } else {
+            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), 0.0, 0.0)
+        };
+
         let cfg = FlagshipConfig {
             tier_name, d_local, local_heads, enc_swa, dec_swa, n_dec, dechunk_slots,
-            engram_slots, engram_hd, span_slots, span_hd, d_trunk, trunk_heads,
-            ffn_d, swa_trunk_win, chunk_kv, cap_kv, tau_kv, layer_is_moe,
+            engram_slots, engram_hd, span_slots, span_hd,
+            d_mid, mid_heads, mid_ffn_d, mid_swa_win, mid_chunk_kv, dechunk2_slots,
+            mid_enc_is_moe, mid_dec_is_moe, h2_bits, toll2_bits,
+            d_trunk, trunk_heads, ffn_d, swa_trunk_win, chunk_kv, cap_kv, tau_kv, layer_is_moe,
             h1_bits, toll_bits, use_toll,
         };
 
@@ -1923,7 +2385,15 @@ impl FlagshipModel {
         for v in &mut model.mlp1.w2 { *v = rd_f32(&mut f)?; }
         model.mlp1.b2 = rd_f32(&mut f)?;
 
-        for tb in &model.trunk_blocks {
+        if ver == CKPT_VERSION_V2 {
+            let m2 = model.mlp2.as_mut().unwrap();
+            for v in &mut m2.w1 { *v = rd_f32(&mut f)?; }
+            for v in &mut m2.b1 { *v = rd_f32(&mut f)?; }
+            for v in &mut m2.w2 { *v = rd_f32(&mut f)?; }
+            m2.b2 = rd_f32(&mut f)?;
+        }
+
+        for tb in model.mid_enc_blocks.iter().chain(model.trunk_blocks.iter()).chain(model.mid_dec_blocks.iter()) {
             tb.bal_fam.set(rd_f32(&mut f)?);
             tb.bal_kv.set(rd_f32(&mut f)?);
             tb.bal_tpr.set(rd_f32(&mut f)?);
@@ -1953,9 +2423,10 @@ impl FlagshipModel {
     pub fn sync_and_update_moe_balances(&self) {
         #[cfg(feature = "cuda")]
         {
-            let (means, cnts) = backend::moe4_gates_sync_read(self.trunk_blocks.len());
-            for (l, tb) in self.trunk_blocks.iter().enumerate() {
-                if tb.is_moe && cnts[l] > 0 {
+            let total_layers = self.mid_enc_blocks.len() + self.trunk_blocks.len() + self.mid_dec_blocks.len();
+            let (means, cnts) = backend::moe4_gates_sync_read(total_layers);
+            for (l, tb) in self.mid_enc_blocks.iter().chain(self.trunk_blocks.iter()).chain(self.mid_dec_blocks.iter()).enumerate() {
+                if l < cnts.len() && tb.is_moe && cnts[l] > 0 {
                     tb.apply_moe_balance_means(means[l]);
                 }
             }
@@ -2102,7 +2573,7 @@ impl FlagshipModel {
     ) -> Stage1Route {
         let rows = batch * seq_len;
         let mut fired_mask = vec![false; rows];
-        struct FireEv { t: usize, p: f32, start_t: usize }
+        struct FireEv { t: usize, p: f32, start_t: usize, s_bits: f32 }
         let mut batch_events: Vec<Vec<FireEv>> = Vec::with_capacity(batch);
         let mut uncapped_fires = 0usize;
         let h1_bits = self.cfg.h1_bits;
@@ -2111,6 +2582,7 @@ impl FlagshipModel {
             let row_base = bi * seq_len;
             let mut evs = Vec::with_capacity(seq_len / 2);
             let mut accum = 0.0f32;
+            let mut raw_chunk_bits = 0.0f32;
             let mut run_len = 0usize;
             let mut chunk_start = 0usize;
             let mut s_ema4 = 3.0f32;
@@ -2123,6 +2595,7 @@ impl FlagshipModel {
                 let char_ready = dfa_state == 0;
 
                 let s_bits_cur = if t == 0 { 0.0 } else { surp1_cpu[row] / LN2_F32 };
+                raw_chunk_bits += s_bits_cur;
                 if t > 0 { s_ema4 = 0.75 * s_ema4 + 0.25 * s_bits_cur; }
 
                 let (want_fire, p_t) = if !self.cfg.use_toll {
@@ -2153,16 +2626,22 @@ impl FlagshipModel {
                         t,
                         p: if evs.is_empty() { 1.0 } else { p_t.clamp(0.05, 0.995) },
                         start_t: chunk_start,
+                        s_bits: if evs.is_empty() { 0.0 } else { raw_chunk_bits },
                     });
                     chunk_start = if t == 0 { 0 } else { (t + 1).min(seq_len - 1) };
                     accum = 0.0;
+                    raw_chunk_bits = 0.0;
                     run_len = 0;
                 }
             }
             batch_events.push(evs);
         }
 
-        let align = self.cfg.chunk_kv.max(16);
+        let align = if self.cfg.is_multiscale() {
+            self.cfg.mid_chunk_kv.max(16)
+        } else {
+            self.cfg.chunk_kv.max(16)
+        };
         let max_seq_aligned = (((seq_len + align - 1) / align) * align).max(align);
         let max_f = batch_events.iter().map(|e| e.len()).max().unwrap_or(1);
         let m1_step = (((max_f + align - 1) / align) * align).clamp(align, max_seq_aligned);
@@ -2171,6 +2650,7 @@ impl FlagshipModel {
         let mut n_active = Vec::with_capacity(batch);
         let mut sel_idx = vec![0i32; total_m1];
         let mut p_sel = vec![0.0f32; total_m1];
+        let mut ev_s_bits = vec![0.0f32; total_m1];
         let mut chunk_of_tok = vec![0i32; rows];
         let mut chunk_pos = vec![0usize; rows];
         let mut pool_dst = vec![total_m1 as i32; rows];
@@ -2192,6 +2672,7 @@ impl FlagshipModel {
                 let row = row_base + ev.t;
                 sel_idx[slot] = row as i32;
                 p_sel[slot] = ev.p;
+                ev_s_bits[slot] = ev.s_bits;
                 if m > 0 {
                     for r_prev in (row_base + ev.start_t)..row {
                         pool_dst[r_prev] = slot as i32;
@@ -2211,6 +2692,7 @@ impl FlagshipModel {
             for pad in n_act..m1_step {
                 sel_idx[slot_base + pad] = last_tok;
                 p_sel[slot_base + pad] = 0.0;
+                ev_s_bits[slot_base + pad] = 0.0;
             }
         }
         seq_offs.push(total_m1 as i32);
@@ -2220,6 +2702,7 @@ impl FlagshipModel {
             n_active,
             sel_idx,
             p_sel,
+            ev_s_bits,
             chunk_of_tok,
             chunk_pos,
             pool_dst,
@@ -2228,6 +2711,186 @@ impl FlagshipModel {
             span_h1,
             fired_mask,
             uncapped_rate: (uncapped_fires as f32) / (rows.max(1) as f32),
+        }
+    }
+
+    #[inline]
+    pub fn eval_router2_step(
+        &self,
+        m1_idx: usize,
+        ev_bits: f32,
+        p8_opt: Option<&[f32]>,
+        prev_z4: &mut [f32; 4],
+        accum2: &mut f32,
+        run_len2: &mut usize,
+        s2_ema4: &mut f32,
+    ) -> (bool, f32, f32, f32) {
+        *run_len2 += 1;
+        let h2_bits = self.cfg.h2_bits;
+        if !self.cfg.use_toll {
+            let s_b = if m1_idx == 0 { h2_bits } else { ev_bits };
+            *accum2 += s_b;
+            let p = 1.0 / (1.0 + (-(*accum2 - h2_bits) / 0.8).exp());
+            let fire = (m1_idx == 0) || (*accum2 >= h2_bits) || (*run_len2 >= MAX_S2_RUN);
+            return (fire, p, if m1_idx == 0 { 0.0 } else { ev_bits }, 0.0);
+        }
+        let p8 = p8_opt.unwrap();
+        let n2 = p8[4] * p8[4] + p8[5] * p8[5] + p8[6] * p8[6] + p8[7] * p8[7] + 1e-12;
+        let inv = 1.0 / n2.sqrt();
+        let z4 = [p8[4] * inv, p8[5] * inv, p8[6] * inv, p8[7] * inv];
+        if m1_idx == 0 {
+            *prev_z4 = z4;
+            return (true, 1.0, 0.0, 0.0);
+        }
+        let cos_m = (z4[0] * prev_z4[0] + z4[1] * prev_z4[1] + z4[2] * prev_z4[2] + z4[3] * prev_z4[3]).clamp(-1.0, 1.0);
+        *prev_z4 = z4;
+        let d_cos = 1.0 - cos_m;
+        let ev_rel = (ev_bits / self.cfg.h1_bits.max(1.0)).clamp(0.25, 2.5);
+        let s2_bits_cur = 1.25 * d_cos + 1.0 * ev_rel;
+        *s2_ema4 = 0.75 * (*s2_ema4) + 0.25 * s2_bits_cur;
+        let (_, _, u2) = self.mlp2.as_ref().unwrap().eval(&p8[..4], s2_bits_cur, *s2_ema4, (*run_len2 as f32) * 0.125);
+        *accum2 += u2 * s2_bits_cur;
+        let p = 1.0 / (1.0 + (-(*accum2 - h2_bits) / 0.6).exp());
+        let fire = (*accum2 >= h2_bits) || (*run_len2 >= MAX_S2_RUN);
+        (fire, p, s2_bits_cur, d_cos)
+    }
+
+    pub fn run_router2(
+        &self,
+        route1: &Stage1Route,
+        r2_proj8: Option<&[f32]>,
+        batch: usize,
+    ) -> Stage2Route {
+        let m1_step = route1.m1_step;
+        let total_m1 = batch * m1_step;
+        let mut fired2_mask = vec![false; total_m1];
+        let mut s2_bits_trace = vec![0.0f32; total_m1];
+        let mut dcos_trace = vec![0.0f32; total_m1];
+        struct FireEv2 { m: usize, p: f32, start_m: usize }
+        let mut batch_events2: Vec<Vec<FireEv2>> = Vec::with_capacity(batch);
+        let mut uncapped_fires2 = 0usize;
+        let mut tot_act1 = 0usize;
+
+        for bi in 0..batch {
+            let m1_base = bi * m1_step;
+            let n_act1 = route1.n_active[bi].max(1);
+            tot_act1 += n_act1;
+            let mut evs2 = Vec::with_capacity(n_act1 / 2 + 2);
+            let mut prev_z4 = [0.0f32; 4];
+            let mut accum2 = 0.0f32;
+            let mut run_len2 = 0usize;
+            let mut s2_ema4 = 2.0f32;
+            let mut chunk2_start = 0usize;
+
+            for m in 0..n_act1 {
+                let slot1 = m1_base + m;
+                let p8_opt = r2_proj8.map(|p| &p[slot1 * 8..slot1 * 8 + 8]);
+                let (want_fire2, p2_t, s2_b, dc) = self.eval_router2_step(
+                    m,
+                    route1.ev_s_bits[slot1],
+                    p8_opt,
+                    &mut prev_z4,
+                    &mut accum2,
+                    &mut run_len2,
+                    &mut s2_ema4,
+                );
+                s2_bits_trace[slot1] = s2_b;
+                dcos_trace[slot1] = dc;
+                if want_fire2 {
+                    uncapped_fires2 += 1;
+                    fired2_mask[slot1] = true;
+                    evs2.push(FireEv2 {
+                        m,
+                        p: if evs2.is_empty() { 1.0 } else { p2_t.clamp(0.05, 0.995) },
+                        start_m: chunk2_start,
+                    });
+                    chunk2_start = if m == 0 { 0 } else { (m + 1).min(n_act1.saturating_sub(1)) };
+                    accum2 = 0.0;
+                    run_len2 = 0;
+                }
+            }
+            batch_events2.push(evs2);
+        }
+
+        let align2 = self.cfg.chunk_kv.max(16);
+        let max_m1_aligned = (((m1_step + align2 - 1) / align2) * align2).max(align2);
+        let max_f2 = batch_events2.iter().map(|e| e.len()).max().unwrap_or(1);
+        let m2_step = (((max_f2 + align2 - 1) / align2) * align2).clamp(align2, max_m1_aligned);
+
+        let total_m2 = batch * m2_step;
+        let mut n_active2 = Vec::with_capacity(batch);
+        let mut sel2_idx = vec![0i32; total_m2];
+        let mut p2_sel = vec![0.0f32; total_m2];
+        let mut chunk2_of_c1 = vec![0i32; total_m1];
+        let mut chunk2_pos = vec![0usize; total_m1];
+        let mut pool2_dst = vec![total_m2 as i32; total_m1];
+        let mut seq2_offs = Vec::with_capacity(batch + 1);
+        let mut span2_h0 = vec![0i32; total_m2];
+        let mut span2_h1 = vec![0i32; total_m2];
+        let mut pair_scratch = Vec::with_capacity(MAX_S2_CHUNK + 2);
+
+        for bi in 0..batch {
+            let m1_base = bi * m1_step;
+            let slot2_base = bi * m2_step;
+            seq2_offs.push(slot2_base as i32);
+            let n_act1 = route1.n_active[bi].max(1);
+            let evs2 = &batch_events2[bi];
+            let n_act2 = evs2.len().min(m2_step);
+            n_active2.push(n_act2);
+
+            for m2 in 0..n_act2 {
+                let ev2 = &evs2[m2];
+                let slot2 = slot2_base + m2;
+                let row_m1 = m1_base + ev2.m;
+                sel2_idx[slot2] = row_m1 as i32;
+                p2_sel[slot2] = ev2.p;
+                if m2 > 0 {
+                    for r_prev in (m1_base + ev2.start_m)..row_m1 {
+                        pool2_dst[r_prev] = slot2 as i32;
+                    }
+                }
+                pair_scratch.clear();
+                for k in (m1_base + ev2.start_m)..=row_m1 {
+                    pair_scratch.push((route1.span_h0[k], route1.span_h1[k]));
+                }
+                let (sh2_0, sh2_1) = hash_super_span_2head(&pair_scratch, self.cfg.span_slots);
+                span2_h0[slot2] = sh2_0;
+                span2_h1[slot2] = sh2_1;
+
+                let next_m = if m2 + 1 < n_act2 { evs2[m2 + 1].m } else { n_act1 };
+                for mm in ev2.m..next_m {
+                    chunk2_of_c1[m1_base + mm] = slot2 as i32;
+                    chunk2_pos[m1_base + mm] = (mm - ev2.m).min(MAX_S2_CHUNK - 1);
+                }
+            }
+            let last_s2 = (slot2_base + n_act2.saturating_sub(1)) as i32;
+            for mm in n_act1..m1_step {
+                chunk2_of_c1[m1_base + mm] = last_s2;
+                chunk2_pos[m1_base + mm] = 0;
+            }
+            let last_m1 = (m1_base + n_act1.saturating_sub(1)) as i32;
+            for pad2 in n_act2..m2_step {
+                sel2_idx[slot2_base + pad2] = last_m1;
+                p2_sel[slot2_base + pad2] = 0.0;
+            }
+        }
+        seq2_offs.push(total_m2 as i32);
+
+        Stage2Route {
+            m2_step,
+            n_active2,
+            sel2_idx,
+            p2_sel,
+            chunk2_of_c1,
+            chunk2_pos,
+            pool2_dst,
+            seq2_offs,
+            span2_h0,
+            span2_h1,
+            fired2_mask,
+            s2_bits_trace,
+            dcos_trace,
+            uncapped_rate2: (uncapped_fires2 as f32) / (tot_act1.max(1) as f32),
         }
     }
 
@@ -2246,10 +2909,26 @@ impl FlagshipModel {
             .collect()
     }
 
+    #[inline]
+    fn subslot2_indices(&self, route2: &Stage2Route) -> Vec<i32> {
+        let ks2 = self.cfg.dechunk2_slots.max(1);
+        if ks2 <= 1 {
+            return route2.chunk2_of_c1.clone();
+        }
+        let ks_i = ks2 as i32;
+        route2
+            .chunk2_of_c1
+            .iter()
+            .zip(route2.chunk2_pos.iter())
+            .map(|(&c, &p)| c * ks_i + (p.min(ks2 - 1) as i32))
+            .collect()
+    }
+
     /// Parallel forward evaluation returning `[batch * seq_len, VOCAB_PAD]` logits and Stage1Route.
     pub fn forward_logits(&self, tokens: &[usize], batch: usize, seq_len: usize) -> (Buf, Stage1Route) {
         let rows = batch * seq_len;
         let dl = self.cfg.d_local;
+        let ds1 = self.cfg.d_stage1();
         let dt = self.cfg.d_trunk;
         let eg_in = 4 * self.cfg.engram_hd;
 
@@ -2276,22 +2955,76 @@ impl FlagshipModel {
         backend::scatter_add_rows(&x_enc, &route1.pool_dst, &mut c1_pool_sum, dl);
         let c1_pool_norm = backend::rmsnorm(&c1_pool_sum, &self.pool_norm, total_m1, dl, 1e-6);
         let c1_byte = backend::vec_scale_add_fwd(&c1_bnd, &c1_pool_norm, &self.pool_scale, total_m1, dl);
-        let c1_up = backend::linear(&c1_byte, &self.w_up, total_m1, dl, dt);
+        let c1_up = backend::linear(&c1_byte, &self.w_up, total_m1, dl, ds1);
 
         let s0 = backend::gather_rows(&self.span_tables[0], &route1.span_h0, self.cfg.span_hd);
         let s1 = backend::gather_rows(&self.span_tables[1], &route1.span_h1, self.cfg.span_hd);
         let s_raw = backend::concat_halves(&s0, &s1, total_m1, self.cfg.span_hd);
-        let s_proj = backend::linear(&s_raw, &self.w_span_proj, total_m1, 2 * self.cfg.span_hd, dt);
-        let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &self.span_gate, total_m1, dt);
+        let s_proj = backend::linear(&s_raw, &self.w_span_proj, total_m1, 2 * self.cfg.span_hd, ds1);
+        let c1_in = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &self.span_gate, total_m1, ds1);
 
-        for tb in &self.trunk_blocks {
-            let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, None);
-            c_cur = nx;
-        }
+        let c1_out = if !self.cfg.is_multiscale() {
+            let mut c_cur = c1_in;
+            for tb in &self.trunk_blocks {
+                let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, None);
+                c_cur = nx;
+            }
+            c_cur
+        } else {
+            let dm = self.cfg.d_mid;
+            let ks2 = self.cfg.dechunk2_slots.max(1);
+            let mut c1_enc = c1_in;
+            for mb in &self.mid_enc_blocks {
+                let (nx, _) = mb.forward(&c1_enc, batch, m1_step, false, None);
+                c1_enc = nx;
+            }
+            let r2_proj8 = if self.cfg.use_toll {
+                let h_r2 = backend::rmsnorm(&c1_enc, self.route2_norm.as_ref().unwrap(), total_m1, dm, 1e-6);
+                Some(backend::linear(&h_r2, self.w_route2.as_ref().unwrap(), total_m1, dm, 8).to_vec())
+            } else {
+                None
+            };
+            let route2 = self.run_router2(&route1, r2_proj8.as_deref(), batch);
+            let m2_step = route2.m2_step;
+            let total_m2 = batch * m2_step;
+
+            let c2_bnd = backend::gather_rows(&c1_enc, &route2.sel2_idx, dm);
+            let mut c2_pool_sum = Buf::zeros((total_m2 + 1) * dm);
+            backend::scatter_add_rows(&c1_enc, &route2.pool2_dst, &mut c2_pool_sum, dm);
+            let c2_pool_norm = backend::rmsnorm(&c2_pool_sum, self.pool2_norm.as_ref().unwrap(), total_m2, dm, 1e-6);
+            let c2_mid = backend::vec_scale_add_fwd(&c2_bnd, &c2_pool_norm, self.pool2_scale.as_ref().unwrap(), total_m2, dm);
+            let c2_up = backend::linear(&c2_mid, self.w_up2.as_ref().unwrap(), total_m2, dm, dt);
+
+            let sp2_0 = backend::gather_rows(&self.span2_tables[0], &route2.span2_h0, self.cfg.span_hd);
+            let sp2_1 = backend::gather_rows(&self.span2_tables[1], &route2.span2_h1, self.cfg.span_hd);
+            let sp2_raw = backend::concat_halves(&sp2_0, &sp2_1, total_m2, self.cfg.span_hd);
+            let sp2_proj = backend::linear(&sp2_raw, self.w_span2_proj.as_ref().unwrap(), total_m2, 2 * self.cfg.span_hd, dt);
+            let mut c2_cur = backend::ctx_gate_add_fwd(&c2_up, &c2_up, &sp2_proj, self.span2_gate.as_ref().unwrap(), total_m2, dt);
+
+            for tb in &self.trunk_blocks {
+                let (nx, _) = tb.forward(&c2_cur, batch, m2_step, false, None);
+                c2_cur = nx;
+            }
+
+            let p2_buf = Buf::from_slice(&route2.p2_sel);
+            let c2_bar = backend::hnet_ema_fwd(&c2_cur, &p2_buf, &route2.seq2_offs, batch, dt);
+            let c2_bar_dm = backend::linear(&c2_bar, self.w_down2.as_ref().unwrap(), total_m2, dt, ks2 * dm);
+            let subslot2_idx = self.subslot2_indices(&route2);
+            let c2_full = backend::gather_rows(&c2_bar_dm, &subslot2_idx, dm);
+
+            let c1_dec0 = backend::vec_scale_add_fwd(&c1_enc, &c2_full, self.coarse_scale2.as_ref().unwrap(), total_m1, dm);
+            let pos2_emb = backend::embed_lookup(self.chunk2_pos_emb.as_ref().unwrap(), &route2.chunk2_pos, dm);
+            let mut c1_dec = backend::axpy(&c1_dec0, &pos2_emb, 1.0);
+            for mb in &self.mid_dec_blocks {
+                let (nx, _) = mb.forward(&c1_dec, batch, m1_step, false, None);
+                c1_dec = nx;
+            }
+            c1_dec
+        };
 
         let p1_buf = Buf::from_slice(&route1.p_sel);
-        let c1_bar = backend::hnet_ema_fwd(&c_cur, &p1_buf, &route1.seq_offs, batch, dt);
-        let c1_bar_dl = backend::linear(&c1_bar, &self.w_down, total_m1, dt, self.cfg.dechunk_slots * dl);
+        let c1_bar = backend::hnet_ema_fwd(&c1_out, &p1_buf, &route1.seq_offs, batch, ds1);
+        let c1_bar_dl = backend::linear(&c1_bar, &self.w_down, total_m1, ds1, self.cfg.dechunk_slots * dl);
         let subslot_idx = self.subslot_indices(&route1);
         let c1_full = backend::gather_rows(&c1_bar_dl, &subslot_idx, dl);
 
@@ -2440,6 +3173,34 @@ impl FlagshipOptScratch {
     }
 }
 
+struct MultiScaleStage2Ctx {
+    dm: usize,
+    ks2: usize,
+    m2_step: usize,
+    total_m2: usize,
+    route2: Stage2Route,
+    h_r2_opt: Option<Buf>,
+    r2_proj8_opt: Option<Vec<f32>>,
+    c1_enc: Buf,
+    c2_pool_sum: Buf,
+    c2_pool_norm: Buf,
+    c2_mid: Buf,
+    c2_up: Buf,
+    sp2_raw: Buf,
+    sp2_proj: Buf,
+    c2_out: Buf,
+    p2_buf: Buf,
+    c2_bar: Buf,
+    subslot2_idx: Vec<i32>,
+    c2_full: Buf,
+    mid_enc_ckpt: Vec<(Buf, [f32; 3])>,
+    mid_enc_tapes: Vec<TrunkBlockTape>,
+    trunk_ckpt: Vec<(Buf, [f32; 3])>,
+    trunk_tapes: Vec<TrunkBlockTape>,
+    mid_dec_ckpt: Vec<(Buf, [f32; 3])>,
+    mid_dec_tapes: Vec<TrunkBlockTape>,
+}
+
 pub struct FlagshipTrainer {
     pub model: FlagshipModel,
     pub grad_ckpt: bool,
@@ -2447,7 +3208,10 @@ pub struct FlagshipTrainer {
     pub toll_warmup_frac: f32,
     pub last_c1_bytes: f32,
     pub last_m1_step: usize,
+    pub last_c2_bytes: f32,
+    pub last_m2_step: usize,
     last_did_route1_sup: bool,
+    last_did_route2_sup: bool,
     pub step: usize,
 
     g_emb: Buf,
@@ -2462,7 +3226,21 @@ pub struct FlagshipTrainer {
     g_pool_norm: Buf,
     g_pool_scale: Buf,
     g_w_up: Buf,
+    // Optional Stage-1 Mid & Stage-2 Bridge gradients (`Some` / non-empty iff `cfg.d_mid > 0`)
+    g_mid_enc: Vec<TrunkBlockGrads>,
+    g_route2_norm: Option<Buf>,
+    g_w_route2: Option<Buf>,
+    g_span2_tables: Vec<Buf>,
+    g_w_span2_proj: Option<Buf>,
+    g_span2_gate: Option<Buf>,
+    g_pool2_norm: Option<Buf>,
+    g_pool2_scale: Option<Buf>,
+    g_w_up2: Option<Buf>,
     g_trunk: Vec<TrunkBlockGrads>,
+    g_w_down2: Option<Buf>,
+    g_coarse_scale2: Option<Buf>,
+    g_chunk2_pos_emb: Option<Buf>,
+    g_mid_dec: Vec<TrunkBlockGrads>,
     g_w_down: Buf,
     g_coarse_scale: Buf,
     g_chunk_pos_emb: Buf,
@@ -2484,7 +3262,20 @@ pub struct FlagshipTrainer {
     o_pool_norm: Opt1D,
     o_pool_scale: Opt1D,
     o_w_up: Opt2D,
+    o_mid_enc: Vec<TrunkBlockOpt>,
+    o_route2_norm: Option<Opt1D>,
+    o_w_route2: Option<Opt1D>,
+    o_span2: Vec<Opt1D>,
+    o_w_span2_proj: Option<Opt2D>,
+    o_span2_gate: Option<Opt1D>,
+    o_pool2_norm: Option<Opt1D>,
+    o_pool2_scale: Option<Opt1D>,
+    o_w_up2: Option<Opt2D>,
     o_trunk: Vec<TrunkBlockOpt>,
+    o_w_down2: Option<Opt2D>,
+    o_coarse_scale2: Option<Opt1D>,
+    o_chunk2_pos_emb: Option<Opt1D>,
+    o_mid_dec: Vec<TrunkBlockOpt>,
     o_w_down: Opt2D,
     o_coarse_scale: Opt1D,
     o_chunk_pos_emb: Opt1D,
@@ -2505,10 +3296,12 @@ pub struct FlagshipTrainer {
 impl FlagshipTrainer {
     pub fn new(model: FlagshipModel, use_nm: bool, grad_ckpt: bool) -> Self {
         let dl = model.cfg.d_local;
+        let ds1 = model.cfg.d_stage1();
         let dt = model.cfg.d_trunk;
         let eg_in = 4 * model.cfg.engram_hd;
         let span_in = 2 * model.cfg.span_hd;
         let ks = model.cfg.dechunk_slots;
+        let is_ms = model.cfg.is_multiscale();
 
         let g_emb = Buf::zeros(model.tok_emb.len());
         let g_engram_tables = model.engram_tables.iter().map(|t| Buf::zeros(t.len())).collect();
@@ -2518,11 +3311,28 @@ impl FlagshipTrainer {
         let g_w_route1 = Buf::zeros(4 * dl);
         let g_span_tables = model.span_tables.iter().map(|t| Buf::zeros(t.len())).collect();
         let g_w_span_proj = Buf::zeros(model.w_span_proj.len());
-        let g_span_gate = Buf::zeros(dt);
+        let g_span_gate = Buf::zeros(ds1);
         let g_pool_norm = Buf::zeros(dl);
         let g_pool_scale = Buf::zeros(dl);
         let g_w_up = Buf::zeros(model.w_up.len());
+
+        let g_mid_enc = model.mid_enc_blocks.iter().map(TrunkBlockGrads::new).collect();
+        let g_route2_norm = model.route2_norm.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_w_route2 = model.w_route2.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_span2_tables = model.span2_tables.iter().map(|t| Buf::zeros(t.len())).collect();
+        let g_w_span2_proj = model.w_span2_proj.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_span2_gate = model.span2_gate.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_pool2_norm = model.pool2_norm.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_pool2_scale = model.pool2_scale.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_w_up2 = model.w_up2.as_ref().map(|b| Buf::zeros(b.len()));
+
         let g_trunk = model.trunk_blocks.iter().map(TrunkBlockGrads::new).collect();
+
+        let g_w_down2 = model.w_down2.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_coarse_scale2 = model.coarse_scale2.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_chunk2_pos_emb = model.chunk2_pos_emb.as_ref().map(|b| Buf::zeros(b.len()));
+        let g_mid_dec = model.mid_dec_blocks.iter().map(TrunkBlockGrads::new).collect();
+
         let g_w_down = Buf::zeros(model.w_down.len());
         let g_coarse_scale = Buf::zeros(dl);
         let g_chunk_pos_emb = Buf::zeros(model.chunk_pos_emb.len());
@@ -2539,13 +3349,32 @@ impl FlagshipTrainer {
         let o_w_aux = Opt2D::new(256, dl, false);
         let o_w_route1 = Opt1D::new(4 * dl);
         let o_span = model.span_tables.iter().map(|t| Opt1D::new(t.len())).collect();
-        let o_w_span_proj = Opt2D::new(dt, span_in, use_nm);
-        let o_span_gate = Opt1D::new(dt);
+        let o_w_span_proj = Opt2D::new(ds1, span_in, use_nm);
+        let o_span_gate = Opt1D::new(ds1);
         let o_pool_norm = Opt1D::new(dl);
         let o_pool_scale = Opt1D::new(dl);
-        let o_w_up = Opt2D::new(dt, dl, use_nm);
+        let o_w_up = Opt2D::new(ds1, dl, use_nm);
+
+        let dm = model.cfg.d_mid;
+        let ks2 = model.cfg.dechunk2_slots.max(1);
+        let o_mid_enc = model.mid_enc_blocks.iter().map(|b| TrunkBlockOpt::new(b, use_nm)).collect();
+        let o_route2_norm = if is_ms { Some(Opt1D::new(dm)) } else { None };
+        let o_w_route2 = if is_ms { Some(Opt1D::new(8 * dm)) } else { None };
+        let o_span2 = model.span2_tables.iter().map(|t| Opt1D::new(t.len())).collect();
+        let o_w_span2_proj = if is_ms { Some(Opt2D::new(dt, span_in, use_nm)) } else { None };
+        let o_span2_gate = if is_ms { Some(Opt1D::new(dt)) } else { None };
+        let o_pool2_norm = if is_ms { Some(Opt1D::new(dm)) } else { None };
+        let o_pool2_scale = if is_ms { Some(Opt1D::new(dm)) } else { None };
+        let o_w_up2 = if is_ms { Some(Opt2D::new(dt, dm, use_nm)) } else { None };
+
         let o_trunk = model.trunk_blocks.iter().map(|b| TrunkBlockOpt::new(b, use_nm)).collect();
-        let o_w_down = Opt2D::new(ks * dl, dt, use_nm);
+
+        let o_w_down2 = if is_ms { Some(Opt2D::new(ks2 * dm, dt, use_nm)) } else { None };
+        let o_coarse_scale2 = if is_ms { Some(Opt1D::new(dm)) } else { None };
+        let o_chunk2_pos_emb = model.chunk2_pos_emb.as_ref().map(|b| Opt1D::new(b.len()));
+        let o_mid_dec = model.mid_dec_blocks.iter().map(|b| TrunkBlockOpt::new(b, use_nm)).collect();
+
+        let o_w_down = Opt2D::new(ks * dl, ds1, use_nm);
         let o_coarse_scale = Opt1D::new(dl);
         let o_chunk_pos_emb = Opt1D::new(model.chunk_pos_emb.len());
         let o_dec = model.dec_blocks.iter().map(|b| LocalOpt::new(b, use_nm)).collect();
@@ -2561,15 +3390,24 @@ impl FlagshipTrainer {
             toll_warmup_frac: 1.0,
             last_c1_bytes: 3.5,
             last_m1_step: 256,
+            last_c2_bytes: 15.0,
+            last_m2_step: 64,
             last_did_route1_sup: false,
+            last_did_route2_sup: false,
             step: 0,
             g_emb, g_engram_tables, g_enc, g_aux_norm, g_w_aux, g_w_route1,
             g_span_tables, g_w_span_proj, g_span_gate, g_pool_norm, g_pool_scale, g_w_up,
-            g_trunk, g_w_down, g_coarse_scale, g_chunk_pos_emb, g_dec,
+            g_mid_enc, g_route2_norm, g_w_route2, g_span2_tables, g_w_span2_proj, g_span2_gate,
+            g_pool2_norm, g_pool2_scale, g_w_up2,
+            g_trunk, g_w_down2, g_coarse_scale2, g_chunk2_pos_emb, g_mid_dec,
+            g_w_down, g_coarse_scale, g_chunk_pos_emb, g_dec,
             g_out_engram_proj, g_out_engram_gate, g_norm_f, g_lm_head,
             o_emb, o_engram, o_enc, o_aux_norm, o_w_aux, o_w_route1,
             o_span, o_w_span_proj, o_span_gate, o_pool_norm, o_pool_scale, o_w_up,
-            o_trunk, o_w_down, o_coarse_scale, o_chunk_pos_emb, o_dec,
+            o_mid_enc, o_route2_norm, o_w_route2, o_span2, o_w_span2_proj, o_span2_gate,
+            o_pool2_norm, o_pool2_scale, o_w_up2,
+            o_trunk, o_w_down2, o_coarse_scale2, o_chunk2_pos_emb, o_mid_dec,
+            o_w_down, o_coarse_scale, o_chunk_pos_emb, o_dec,
             o_out_engram_proj, o_out_engram_gate, o_norm_f, o_lm_head,
             tok_i32_scratch: Vec::new(),
             tgt_i32_scratch: Vec::new(),
@@ -2586,17 +3424,27 @@ impl FlagshipTrainer {
         {
             self.opt_scratch.zero_ptrs.clear();
             self.opt_scratch.zero_lens.clear();
-            let mut gs: Vec<&mut Buf> = Vec::with_capacity(280);
+            let mut gs: Vec<&mut Buf> = Vec::with_capacity(512);
             gs.push(&mut self.g_emb);
             for g in &mut self.g_engram_tables { gs.push(g); }
             for g in &mut self.g_span_tables { gs.push(g); }
+            for g in &mut self.g_span2_tables { gs.push(g); }
             self.g_enc.collect_mut(&mut gs);
             gs.extend([
                 &mut self.g_aux_norm, &mut self.g_w_aux, &mut self.g_w_route1,
                 &mut self.g_w_span_proj, &mut self.g_span_gate, &mut self.g_pool_norm, &mut self.g_pool_scale,
                 &mut self.g_w_up, &mut self.g_w_down, &mut self.g_coarse_scale, &mut self.g_chunk_pos_emb,
             ]);
+            for mg in &mut self.g_mid_enc { mg.collect_mut(&mut gs); }
+            for opt in [
+                &mut self.g_route2_norm, &mut self.g_w_route2, &mut self.g_w_span2_proj, &mut self.g_span2_gate,
+                &mut self.g_pool2_norm, &mut self.g_pool2_scale, &mut self.g_w_up2,
+                &mut self.g_w_down2, &mut self.g_coarse_scale2, &mut self.g_chunk2_pos_emb,
+            ] {
+                if let Some(ref mut b) = opt { gs.push(b); }
+            }
             for tg in &mut self.g_trunk { tg.collect_mut(&mut gs); }
+            for mg in &mut self.g_mid_dec { mg.collect_mut(&mut gs); }
             for dg in &mut self.g_dec { dg.collect_mut(&mut gs); }
             gs.extend([&mut self.g_out_engram_proj, &mut self.g_out_engram_gate, &mut self.g_norm_f, &mut self.g_lm_head]);
             for b in gs {
@@ -2610,6 +3458,7 @@ impl FlagshipTrainer {
             self.g_emb.zero_fill();
             for g in &mut self.g_engram_tables { g.zero_fill(); }
             for g in &mut self.g_span_tables { g.zero_fill(); }
+            for g in &mut self.g_span2_tables { g.zero_fill(); }
             self.g_enc.zero_fill();
             self.g_aux_norm.zero_fill();
             self.g_w_aux.zero_fill();
@@ -2619,7 +3468,16 @@ impl FlagshipTrainer {
             self.g_pool_norm.zero_fill();
             self.g_pool_scale.zero_fill();
             self.g_w_up.zero_fill();
+            for g in &mut self.g_mid_enc { g.zero_fill(); }
+            for opt in [
+                &mut self.g_route2_norm, &mut self.g_w_route2, &mut self.g_w_span2_proj, &mut self.g_span2_gate,
+                &mut self.g_pool2_norm, &mut self.g_pool2_scale, &mut self.g_w_up2,
+                &mut self.g_w_down2, &mut self.g_coarse_scale2, &mut self.g_chunk2_pos_emb,
+            ] {
+                if let Some(ref mut b) = opt { b.zero_fill(); }
+            }
             for g in &mut self.g_trunk { g.zero_fill(); }
+            for g in &mut self.g_mid_dec { g.zero_fill(); }
             self.g_w_down.zero_fill();
             self.g_coarse_scale.zero_fill();
             self.g_chunk_pos_emb.zero_fill();
@@ -2660,9 +3518,11 @@ impl FlagshipTrainer {
     ) -> f32 {
         let rows = batch * seq_len;
         let dl = self.model.cfg.d_local;
+        let ds1 = self.model.cfg.d_stage1();
         let dt = self.model.cfg.d_trunk;
         let eg_in = 4 * self.model.cfg.engram_hd;
         let ks = self.model.cfg.dechunk_slots;
+        let is_ms = self.model.cfg.is_multiscale();
 
         let _valid_main = backend::stage_tokens_targets_reuse(
             tokens, targets, VOCAB_PAD, &mut self.tok_i32_scratch, &mut self.tgt_i32_scratch,
@@ -2705,42 +3565,155 @@ impl FlagshipTrainer {
         backend::scatter_add_rows(&x_enc, &route1.pool_dst, &mut c1_pool_sum, dl);
         let c1_pool_norm = backend::rmsnorm(&c1_pool_sum, &self.model.pool_norm, total_m1, dl, 1e-6);
         let c1_byte = backend::vec_scale_add_fwd(&c1_bnd, &c1_pool_norm, &self.model.pool_scale, total_m1, dl);
-        let c1_up = backend::linear(&c1_byte, &self.model.w_up, total_m1, dl, dt);
+        let c1_up = backend::linear(&c1_byte, &self.model.w_up, total_m1, dl, ds1);
 
         let s0 = backend::gather_rows(&self.model.span_tables[0], &route1.span_h0, self.model.cfg.span_hd);
         let s1 = backend::gather_rows(&self.model.span_tables[1], &route1.span_h1, self.model.cfg.span_hd);
         let s_raw = backend::concat_halves(&s0, &s1, total_m1, self.model.cfg.span_hd);
-        let s_proj = backend::linear(&s_raw, &self.model.w_span_proj, total_m1, 2 * self.model.cfg.span_hd, dt);
-        let c1_in = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &self.model.span_gate, total_m1, dt);
+        let s_proj = backend::linear(&s_raw, &self.model.w_span_proj, total_m1, 2 * self.model.cfg.span_hd, ds1);
+        let c1_in = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &self.model.span_gate, total_m1, ds1);
 
-        // Trunk forward with optional bit-exact layer-wise activation checkpointing
+        // Trunk / Multiscale Stage-1 & Stage-2 forward with bit-exact layer-wise activation checkpointing
         let n_trunk = self.model.trunk_blocks.len();
-        let mut ckpt_inputs: Vec<(Buf, [f32; 3])> = Vec::new();
-        let mut full_tapes: Vec<TrunkBlockTape> = Vec::new();
-        let mut c_cur = clone_buf(&c1_in);
+        let mut ckpt_inputs_1s: Vec<(Buf, [f32; 3])> = Vec::new();
+        let mut full_tapes_1s: Vec<TrunkBlockTape> = Vec::new();
+        let mut ms_ctx_opt: Option<MultiScaleStage2Ctx> = None;
 
-        if self.grad_ckpt {
-            ckpt_inputs.reserve(n_trunk);
-            for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
-                let bal_snap = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
-                ckpt_inputs.push((clone_buf(&c_cur), bal_snap));
-                let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, Some(l_idx));
-                c_cur = nx;
+        let c1_out = if !is_ms {
+            let mut c_cur = clone_buf(&c1_in);
+            if self.grad_ckpt {
+                ckpt_inputs_1s.reserve(n_trunk);
+                for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
+                    let bal_snap = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
+                    ckpt_inputs_1s.push((clone_buf(&c_cur), bal_snap));
+                    let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, Some(l_idx));
+                    c_cur = nx;
+                }
+            } else {
+                full_tapes_1s.reserve(n_trunk);
+                for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
+                    let (nx, tp) = tb.forward(&c_cur, batch, m1_step, true, Some(l_idx));
+                    c_cur = nx;
+                    full_tapes_1s.push(tp.unwrap());
+                }
             }
+            self.last_m2_step = m1_step;
+            self.last_c2_bytes = self.last_c1_bytes;
+            c_cur
         } else {
-            full_tapes.reserve(n_trunk);
-            for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
-                let (nx, tp) = tb.forward(&c_cur, batch, m1_step, true, Some(l_idx));
-                c_cur = nx;
-                full_tapes.push(tp.unwrap());
+            let dm = self.model.cfg.d_mid;
+            let ks2 = self.model.cfg.dechunk2_slots.max(1);
+            let n_me = self.model.mid_enc_blocks.len();
+            let n_md = self.model.mid_dec_blocks.len();
+
+            let mut mid_enc_ckpt = Vec::new();
+            let mut mid_enc_tapes = Vec::new();
+            let mut c1_enc = clone_buf(&c1_in);
+            if self.grad_ckpt {
+                mid_enc_ckpt.reserve(n_me);
+                for (l_idx, mb) in self.model.mid_enc_blocks.iter().enumerate() {
+                    let bal_snap = [mb.bal_fam.get(), mb.bal_kv.get(), mb.bal_tpr.get()];
+                    mid_enc_ckpt.push((clone_buf(&c1_enc), bal_snap));
+                    let (nx, _) = mb.forward(&c1_enc, batch, m1_step, false, Some(l_idx));
+                    c1_enc = nx;
+                }
+            } else {
+                mid_enc_tapes.reserve(n_me);
+                for (l_idx, mb) in self.model.mid_enc_blocks.iter().enumerate() {
+                    let (nx, tp) = mb.forward(&c1_enc, batch, m1_step, true, Some(l_idx));
+                    c1_enc = nx;
+                    mid_enc_tapes.push(tp.unwrap());
+                }
             }
-        }
-        let c1_out = c_cur;
+
+            let (h_r2_opt, r2_proj8_opt) = if use_toll {
+                let hr2 = backend::rmsnorm(&c1_enc, self.model.route2_norm.as_ref().unwrap(), total_m1, dm, 1e-6);
+                let p8 = backend::linear(&hr2, self.model.w_route2.as_ref().unwrap(), total_m1, dm, 8).to_vec();
+                (Some(hr2), Some(p8))
+            } else {
+                (None, None)
+            };
+            let route2 = self.model.run_router2(&route1, r2_proj8_opt.as_deref(), batch);
+            let m2_step = route2.m2_step;
+            let total_m2 = batch * m2_step;
+            self.last_m2_step = m2_step;
+            self.last_c2_bytes = self.last_c1_bytes / route2.uncapped_rate2.max(1e-3);
+
+            let c2_bnd = backend::gather_rows(&c1_enc, &route2.sel2_idx, dm);
+            let mut c2_pool_sum = Buf::zeros((total_m2 + 1) * dm);
+            backend::scatter_add_rows(&c1_enc, &route2.pool2_dst, &mut c2_pool_sum, dm);
+            let c2_pool_norm = backend::rmsnorm(&c2_pool_sum, self.model.pool2_norm.as_ref().unwrap(), total_m2, dm, 1e-6);
+            let c2_mid = backend::vec_scale_add_fwd(&c2_bnd, &c2_pool_norm, self.model.pool2_scale.as_ref().unwrap(), total_m2, dm);
+            let c2_up = backend::linear(&c2_mid, self.model.w_up2.as_ref().unwrap(), total_m2, dm, dt);
+
+            let sp2_0 = backend::gather_rows(&self.model.span2_tables[0], &route2.span2_h0, self.model.cfg.span_hd);
+            let sp2_1 = backend::gather_rows(&self.model.span2_tables[1], &route2.span2_h1, self.model.cfg.span_hd);
+            let sp2_raw = backend::concat_halves(&sp2_0, &sp2_1, total_m2, self.model.cfg.span_hd);
+            let sp2_proj = backend::linear(&sp2_raw, self.model.w_span2_proj.as_ref().unwrap(), total_m2, 2 * self.model.cfg.span_hd, dt);
+            let mut c2_cur = backend::ctx_gate_add_fwd(&c2_up, &c2_up, &sp2_proj, self.model.span2_gate.as_ref().unwrap(), total_m2, dt);
+
+            let mut trunk_ckpt = Vec::new();
+            let mut trunk_tapes = Vec::new();
+            if self.grad_ckpt {
+                trunk_ckpt.reserve(n_trunk);
+                for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
+                    let bal_snap = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
+                    trunk_ckpt.push((clone_buf(&c2_cur), bal_snap));
+                    let (nx, _) = tb.forward(&c2_cur, batch, m2_step, false, Some(n_me + l_idx));
+                    c2_cur = nx;
+                }
+            } else {
+                trunk_tapes.reserve(n_trunk);
+                for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
+                    let (nx, tp) = tb.forward(&c2_cur, batch, m2_step, true, Some(n_me + l_idx));
+                    c2_cur = nx;
+                    trunk_tapes.push(tp.unwrap());
+                }
+            }
+            let c2_out = c2_cur;
+
+            let subslot2_idx = self.model.subslot2_indices(&route2);
+            let p2_buf = Buf::from_slice(&route2.p2_sel);
+            let c2_bar = backend::hnet_ema_fwd(&c2_out, &p2_buf, &route2.seq2_offs, batch, dt);
+            let c2_bar_dm = backend::linear(&c2_bar, self.model.w_down2.as_ref().unwrap(), total_m2, dt, ks2 * dm);
+            let c2_full = backend::gather_rows(&c2_bar_dm, &subslot2_idx, dm);
+
+            let c1_dec0 = backend::vec_scale_add_fwd(&c1_enc, &c2_full, self.model.coarse_scale2.as_ref().unwrap(), total_m1, dm);
+            let pos2_emb = backend::embed_lookup(self.model.chunk2_pos_emb.as_ref().unwrap(), &route2.chunk2_pos, dm);
+            let mut c1_dec = backend::axpy(&c1_dec0, &pos2_emb, 1.0);
+
+            let mut mid_dec_ckpt = Vec::new();
+            let mut mid_dec_tapes = Vec::new();
+            if self.grad_ckpt {
+                mid_dec_ckpt.reserve(n_md);
+                for (l_idx, mb) in self.model.mid_dec_blocks.iter().enumerate() {
+                    let bal_snap = [mb.bal_fam.get(), mb.bal_kv.get(), mb.bal_tpr.get()];
+                    mid_dec_ckpt.push((clone_buf(&c1_dec), bal_snap));
+                    let (nx, _) = mb.forward(&c1_dec, batch, m1_step, false, Some(n_me + n_trunk + l_idx));
+                    c1_dec = nx;
+                }
+            } else {
+                mid_dec_tapes.reserve(n_md);
+                for (l_idx, mb) in self.model.mid_dec_blocks.iter().enumerate() {
+                    let (nx, tp) = mb.forward(&c1_dec, batch, m1_step, true, Some(n_me + n_trunk + l_idx));
+                    c1_dec = nx;
+                    mid_dec_tapes.push(tp.unwrap());
+                }
+            }
+
+            ms_ctx_opt = Some(MultiScaleStage2Ctx {
+                dm, ks2, m2_step, total_m2, route2, h_r2_opt, r2_proj8_opt,
+                c1_enc, c2_pool_sum, c2_pool_norm, c2_mid, c2_up, sp2_raw, sp2_proj,
+                c2_out, p2_buf, c2_bar, subslot2_idx, c2_full,
+                mid_enc_ckpt, mid_enc_tapes, trunk_ckpt, trunk_tapes, mid_dec_ckpt, mid_dec_tapes,
+            });
+            c1_dec
+        };
 
         let subslot_idx = self.model.subslot_indices(&route1);
         let p1_buf = Buf::from_slice(&route1.p_sel);
-        let c1_bar = backend::hnet_ema_fwd(&c1_out, &p1_buf, &route1.seq_offs, batch, dt);
-        let c1_bar_dl = backend::linear(&c1_bar, &self.model.w_down, total_m1, dt, ks * dl);
+        let c1_bar = backend::hnet_ema_fwd(&c1_out, &p1_buf, &route1.seq_offs, batch, ds1);
+        let c1_bar_dl = backend::linear(&c1_bar, &self.model.w_down, total_m1, ds1, ks * dl);
         let c1_full = backend::gather_rows(&c1_bar_dl, &subslot_idx, dl);
 
         let x_dec0 = backend::vec_scale_add_fwd(&x_enc, &c1_full, &self.model.coarse_scale, rows, dl);
@@ -2759,8 +3732,9 @@ impl FlagshipTrainer {
         let x_final = backend::ctx_gate_add_fwd(&x_dec, &x_dec, &out_e_proj, &self.model.out_engram_gate, rows, dl);
         let h_f = backend::rmsnorm(&x_final, &self.model.norm_f, rows, dl, 1e-6);
 
-        // MDL Uniform-Capped Profit-vs-Toll Router Supervision (16 KB GPU surprisal D2H + cached lm_logits!)
+        // MDL Uniform-Capped Profit-vs-Toll Router Supervision (Stage-1 + optional Stage-2!)
         self.last_did_route1_sup = false;
+        self.last_did_route2_sup = false;
         let do_route_sup = update_router_sup
             && use_toll
             && (seq_len <= 512 || self.step < 240 || (self.step % 4 == 0));
@@ -2821,6 +3795,63 @@ impl FlagshipTrainer {
             let d_p4_buf = Buf::from_slice(&d_p4);
             let _ = backend::linear_backward(&d_p4_buf, &h_aux, &self.model.w_route1, &mut self.g_w_route1, rows, dl, 4);
             self.model.mlp1.adam_step(&gw1, &gb1, &gw2, gb2, inv_n, self.step);
+
+            if let Some(ref ms) = ms_ctx_opt {
+                if let (Some(ref hr2), Some(ref p8_vec)) = (&ms.h_r2_opt, &ms.r2_proj8_opt) {
+                    self.last_did_route2_sup = true;
+                    let eff_l2 = 0.06 * (1.0 - warm) + self.model.cfg.toll2_bits * warm;
+                    let mut d_p8 = vec![0.0f32; total_m1 * 8];
+                    let (mut gw2_1, mut gb2_1, mut gw2_2, mut gb2_2) = ([0.0f32; 16 * 7], [0.0f32; 16], [0.0f32; 16], 0.0f32);
+                    let mut cnt2 = 0.0f32;
+                    let mlp2_ref = self.model.mlp2.as_ref().unwrap();
+
+                    for bi in 0..batch {
+                        let m1_base = bi * m1_step;
+                        let n_act1 = route1.n_active[bi];
+                        let mut s2_ema = 2.0f32;
+                        let mut run2 = 0usize;
+                        for m in 1..n_act1.saturating_sub(1) {
+                            let slot1 = m1_base + m;
+                            if ms.route2.fired2_mask[slot1] { run2 = 1; } else { run2 += 1; }
+                            let s2_b = ms.route2.s2_bits_trace[slot1];
+                            let d_cos = ms.route2.dcos_trace[slot1];
+                            s2_ema = 0.75 * s2_ema + 0.25 * s2_b;
+
+                            let nx_row = (route1.sel_idx[slot1 + 1] as usize).min(rows - 1);
+                            let s_loc_nx = (surp1_cpu[nx_row] / LN2_F32).min(MDL_UNIF_CAP_BITS);
+                            let s_fin_nx = surp_final[nx_row] / LN2_F32;
+                            let g2_bits = (s_loc_nx - s_fin_nx).max(-1.0) + 0.35 * d_cos;
+                            let target_u2 = (1.0 / (1.0 + (-(g2_bits - eff_l2) / 0.25).exp())).clamp(0.18, 0.92);
+
+                            let p4_2 = &p8_vec[slot1 * 8..slot1 * 8 + 4];
+                            let (feat, h, u2) = mlp2_ref.eval(p4_2, s2_b, s2_ema, (run2 as f32) * 0.125);
+                            let dlogit = u2 - target_u2;
+                            gb2_2 += dlogit;
+                            for j in 0..16 {
+                                gw2_2[j] += dlogit * h[j];
+                                let dz = dlogit * mlp2_ref.w2[j] * (1.0 - h[j] * h[j]);
+                                gb2_1[j] += dz;
+                                let wbase = j * 7;
+                                for k in 0..7 { gw2_1[wbase + k] += dz * feat[k]; }
+                                for k in 0..4 { d_p8[slot1 * 8 + k] += dz * mlp2_ref.w1[wbase + k]; }
+                            }
+                            cnt2 += 1.0;
+                        }
+                    }
+                    let inv_n2 = 1.0 / cnt2.max(1.0);
+                    for v in &mut d_p8 { *v *= inv_n2; }
+                    let d_p8_buf = Buf::from_slice(&d_p8);
+                    let dhr2 = backend::linear_backward(
+                        &d_p8_buf, hr2, self.model.w_route2.as_ref().unwrap(),
+                        self.g_w_route2.as_mut().unwrap(), total_m1, ms.dm, 8,
+                    );
+                    let _ = backend::rmsnorm_backward(
+                        &ms.c1_enc, self.model.route2_norm.as_ref().unwrap(), &dhr2,
+                        self.g_route2_norm.as_mut().unwrap(), total_m1, ms.dm, 1e-6,
+                    );
+                    self.model.mlp2.as_mut().unwrap().adam_step(&gw2_1, &gb2_1, &gw2_2, gb2_2, inv_n2, self.step);
+                }
+            }
         }
 
         // Main Cross-Entropy Loss (either full batch reusing cached `lm_logits` or SFT response-masked rows)
@@ -2891,45 +3922,155 @@ impl FlagshipTrainer {
         let mut d_c1_bar_dl = Buf::zeros(total_m1 * ks * dl);
         backend::scatter_add_rows(&d_c1_full, &subslot_idx, &mut d_c1_bar_dl, dl);
         let d_c1_bar = backend::linear_backward(
-            &d_c1_bar_dl, &c1_bar, &self.model.w_down, &mut self.g_w_down, total_m1, dt, ks * dl,
+            &d_c1_bar_dl, &c1_bar, &self.model.w_down, &mut self.g_w_down, total_m1, ds1, ks * dl,
         );
-        let (mut dc_cur, _dp1) = backend::hnet_ema_bwd(
-            &c1_out, &c1_bar, &p1_buf, &route1.seq_offs, &d_c1_bar, batch, total_m1, dt,
+        let (dc1_out, _dp1) = backend::hnet_ema_bwd(
+            &c1_out, &c1_bar, &p1_buf, &route1.seq_offs, &d_c1_bar, batch, total_m1, ds1,
         );
 
-        // Trunk backward (recomputing 1 layer at a time if `grad_ckpt == true`, with `None` balance slot!)
-        if self.grad_ckpt {
-            for l in (0..n_trunk).rev() {
-                let tb = &self.model.trunk_blocks[l];
-                let (ref x_in_l, bal_snap) = ckpt_inputs[l];
-                let post_bal = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
-                tb.bal_fam.set(bal_snap[0]);
-                tb.bal_kv.set(bal_snap[1]);
-                tb.bal_tpr.set(bal_snap[2]);
-                let (_re_out, tp_opt) = tb.forward(x_in_l, batch, m1_step, true, None);
-                tb.bal_fam.set(post_bal[0]);
-                tb.bal_kv.set(post_bal[1]);
-                tb.bal_tpr.set(post_bal[2]);
-                dc_cur = tb.backward(&dc_cur, &tp_opt.unwrap(), &mut self.g_trunk[l]);
+        // Trunk / Multiscale Stage-1 & Stage-2 analytical backward
+        let dc1_in = if let Some(ref ms) = ms_ctx_opt {
+            let dm = ms.dm;
+            let ks2 = ms.ks2;
+            let m2_step = ms.m2_step;
+            let total_m2 = ms.total_m2;
+            let n_me = self.model.mid_enc_blocks.len();
+            let n_md = self.model.mid_dec_blocks.len();
+
+            let mut dc1_dec = dc1_out;
+            if self.grad_ckpt {
+                for l in (0..n_md).rev() {
+                    let mb = &self.model.mid_dec_blocks[l];
+                    let (ref x_in_l, bal_snap) = ms.mid_dec_ckpt[l];
+                    let post_bal = [mb.bal_fam.get(), mb.bal_kv.get(), mb.bal_tpr.get()];
+                    mb.bal_fam.set(bal_snap[0]); mb.bal_kv.set(bal_snap[1]); mb.bal_tpr.set(bal_snap[2]);
+                    let (_re, tp_opt) = mb.forward(x_in_l, batch, m1_step, true, None);
+                    mb.bal_fam.set(post_bal[0]); mb.bal_kv.set(post_bal[1]); mb.bal_tpr.set(post_bal[2]);
+                    dc1_dec = mb.backward(&dc1_dec, &tp_opt.unwrap(), &mut self.g_mid_dec[l]);
+                }
+            } else {
+                for l in (0..n_md).rev() {
+                    dc1_dec = self.model.mid_dec_blocks[l].backward(&dc1_dec, &ms.mid_dec_tapes[l], &mut self.g_mid_dec[l]);
+                }
             }
+
+            backend::embed_backward(&dc1_dec, &ms.route2.chunk2_pos, self.g_chunk2_pos_emb.as_mut().unwrap(), dm);
+            let d_c2_full = backend::vec_scale_bwd(
+                &ms.c2_full, self.model.coarse_scale2.as_ref().unwrap(), &dc1_dec,
+                self.g_coarse_scale2.as_mut().unwrap(), total_m1, dm,
+            );
+            let mut dc1_enc = clone_buf(&dc1_dec);
+
+            let mut d_c2_bar_dm = Buf::zeros(total_m2 * ks2 * dm);
+            backend::scatter_add_rows(&d_c2_full, &ms.subslot2_idx, &mut d_c2_bar_dm, dm);
+            let d_c2_bar = backend::linear_backward(
+                &d_c2_bar_dm, &ms.c2_bar, self.model.w_down2.as_ref().unwrap(),
+                self.g_w_down2.as_mut().unwrap(), total_m2, dt, ks2 * dm,
+            );
+            let (mut dc2_cur, _dp2) = backend::hnet_ema_bwd(
+                &ms.c2_out, &ms.c2_bar, &ms.p2_buf, &ms.route2.seq2_offs, &d_c2_bar, batch, total_m2, dt,
+            );
+
+            if self.grad_ckpt {
+                for l in (0..n_trunk).rev() {
+                    let tb = &self.model.trunk_blocks[l];
+                    let (ref x_in_l, bal_snap) = ms.trunk_ckpt[l];
+                    let post_bal = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
+                    tb.bal_fam.set(bal_snap[0]); tb.bal_kv.set(bal_snap[1]); tb.bal_tpr.set(bal_snap[2]);
+                    let (_re, tp_opt) = tb.forward(x_in_l, batch, m2_step, true, None);
+                    tb.bal_fam.set(post_bal[0]); tb.bal_kv.set(post_bal[1]); tb.bal_tpr.set(post_bal[2]);
+                    dc2_cur = tb.backward(&dc2_cur, &tp_opt.unwrap(), &mut self.g_trunk[l]);
+                }
+            } else {
+                for l in (0..n_trunk).rev() {
+                    dc2_cur = self.model.trunk_blocks[l].backward(&dc2_cur, &ms.trunk_tapes[l], &mut self.g_trunk[l]);
+                }
+            }
+
+            let (dc2_up_g, dsp2_proj) = backend::ctx_gate_bwd(
+                &ms.c2_up, &ms.sp2_proj, self.model.span2_gate.as_ref().unwrap(), &dc2_cur,
+                self.g_span2_gate.as_mut().unwrap(), total_m2, dt,
+            );
+            let dc2_up = backend::axpy(&dc2_cur, &dc2_up_g, 1.0);
+            let dsp2_raw = backend::linear_backward(
+                &dsp2_proj, &ms.sp2_raw, self.model.w_span2_proj.as_ref().unwrap(),
+                self.g_w_span2_proj.as_mut().unwrap(), total_m2, 2 * self.model.cfg.span_hd, dt,
+            );
+            let (dsp2_0, dsp2_1) = backend::split_halves(&dsp2_raw, total_m2, self.model.cfg.span_hd);
+            backend::scatter_add_rows(&dsp2_0, &ms.route2.span2_h0, &mut self.g_span2_tables[0], self.model.cfg.span_hd);
+            backend::scatter_add_rows(&dsp2_1, &ms.route2.span2_h1, &mut self.g_span2_tables[1], self.model.cfg.span_hd);
+
+            let dc2_mid = backend::linear_backward(
+                &dc2_up, &ms.c2_mid, self.model.w_up2.as_ref().unwrap(),
+                self.g_w_up2.as_mut().unwrap(), total_m2, dm, dt,
+            );
+            let dc2_pool_norm = backend::vec_scale_bwd(
+                &ms.c2_pool_norm, self.model.pool2_scale.as_ref().unwrap(), &dc2_mid,
+                self.g_pool2_scale.as_mut().unwrap(), total_m2, dm,
+            );
+            let dc2_bnd = dc2_mid;
+            let dc2_pool_active = backend::rmsnorm_backward(
+                &ms.c2_pool_sum, self.model.pool2_norm.as_ref().unwrap(), &dc2_pool_norm,
+                self.g_pool2_norm.as_mut().unwrap(), total_m2, dm, 1e-6,
+            );
+            let mut dc2_pool_pad = Buf::zeros((total_m2 + 1) * dm);
+            dc2_pool_pad.copy_range_from(0, &dc2_pool_active, 0, total_m2 * dm);
+            let dc1_from_pool = backend::gather_rows(&dc2_pool_pad, &ms.route2.pool2_dst, dm);
+            dc1_enc = backend::axpy(&dc1_enc, &dc1_from_pool, 1.0);
+            backend::scatter_add_rows(&dc2_bnd, &ms.route2.sel2_idx, &mut dc1_enc, dm);
+
+            if self.grad_ckpt {
+                for l in (0..n_me).rev() {
+                    let mb = &self.model.mid_enc_blocks[l];
+                    let (ref x_in_l, bal_snap) = ms.mid_enc_ckpt[l];
+                    let post_bal = [mb.bal_fam.get(), mb.bal_kv.get(), mb.bal_tpr.get()];
+                    mb.bal_fam.set(bal_snap[0]); mb.bal_kv.set(bal_snap[1]); mb.bal_tpr.set(bal_snap[2]);
+                    let (_re, tp_opt) = mb.forward(x_in_l, batch, m1_step, true, None);
+                    mb.bal_fam.set(post_bal[0]); mb.bal_kv.set(post_bal[1]); mb.bal_tpr.set(post_bal[2]);
+                    dc1_enc = mb.backward(&dc1_enc, &tp_opt.unwrap(), &mut self.g_mid_enc[l]);
+                }
+            } else {
+                for l in (0..n_me).rev() {
+                    dc1_enc = self.model.mid_enc_blocks[l].backward(&dc1_enc, &ms.mid_enc_tapes[l], &mut self.g_mid_enc[l]);
+                }
+            }
+            dc1_enc
         } else {
-            for l in (0..n_trunk).rev() {
-                dc_cur = self.model.trunk_blocks[l].backward(&dc_cur, &full_tapes[l], &mut self.g_trunk[l]);
+            let mut dc_cur = dc1_out;
+            if self.grad_ckpt {
+                for l in (0..n_trunk).rev() {
+                    let tb = &self.model.trunk_blocks[l];
+                    let (ref x_in_l, bal_snap) = ckpt_inputs_1s[l];
+                    let post_bal = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
+                    tb.bal_fam.set(bal_snap[0]);
+                    tb.bal_kv.set(bal_snap[1]);
+                    tb.bal_tpr.set(bal_snap[2]);
+                    let (_re_out, tp_opt) = tb.forward(x_in_l, batch, m1_step, true, None);
+                    tb.bal_fam.set(post_bal[0]);
+                    tb.bal_kv.set(post_bal[1]);
+                    tb.bal_tpr.set(post_bal[2]);
+                    dc_cur = tb.backward(&dc_cur, &tp_opt.unwrap(), &mut self.g_trunk[l]);
+                }
+            } else {
+                for l in (0..n_trunk).rev() {
+                    dc_cur = self.model.trunk_blocks[l].backward(&dc_cur, &full_tapes_1s[l], &mut self.g_trunk[l]);
+                }
             }
-        }
+            dc_cur
+        };
 
         let (dc1_up_g, ds_proj) = backend::ctx_gate_bwd(
-            &c1_up, &s_proj, &self.model.span_gate, &dc_cur, &mut self.g_span_gate, total_m1, dt,
+            &c1_up, &s_proj, &self.model.span_gate, &dc1_in, &mut self.g_span_gate, total_m1, ds1,
         );
-        let dc1_up = backend::axpy(&dc_cur, &dc1_up_g, 1.0);
+        let dc1_up = backend::axpy(&dc1_in, &dc1_up_g, 1.0);
         let ds_raw = backend::linear_backward(
-            &ds_proj, &s_raw, &self.model.w_span_proj, &mut self.g_w_span_proj, total_m1, 2 * self.model.cfg.span_hd, dt,
+            &ds_proj, &s_raw, &self.model.w_span_proj, &mut self.g_w_span_proj, total_m1, 2 * self.model.cfg.span_hd, ds1,
         );
-        let (ds0, ds1) = backend::split_halves(&ds_raw, total_m1, self.model.cfg.span_hd);
+        let (ds0, ds1_h) = backend::split_halves(&ds_raw, total_m1, self.model.cfg.span_hd);
         backend::scatter_add_rows(&ds0, &route1.span_h0, &mut self.g_span_tables[0], self.model.cfg.span_hd);
-        backend::scatter_add_rows(&ds1, &route1.span_h1, &mut self.g_span_tables[1], self.model.cfg.span_hd);
+        backend::scatter_add_rows(&ds1_h, &route1.span_h1, &mut self.g_span_tables[1], self.model.cfg.span_hd);
 
-        let dc1_byte = backend::linear_backward(&dc1_up, &c1_byte, &self.model.w_up, &mut self.g_w_up, total_m1, dl, dt);
+        let dc1_byte = backend::linear_backward(&dc1_up, &c1_byte, &self.model.w_up, &mut self.g_w_up, total_m1, dl, ds1);
         let dc1_pool_norm = backend::vec_scale_bwd(
             &c1_pool_norm, &self.model.pool_scale, &dc1_byte, &mut self.g_pool_scale, total_m1, dl,
         );
@@ -2965,10 +4106,11 @@ impl FlagshipTrainer {
         {
             self.opt_scratch.clear_step();
             {
-                let mut main_g: Vec<&Buf> = Vec::with_capacity(256);
+                let mut main_g: Vec<&Buf> = Vec::with_capacity(512);
                 main_g.push(&self.g_emb);
                 for g in &self.g_engram_tables { main_g.push(g); }
                 for g in &self.g_span_tables { main_g.push(g); }
+                for g in &self.g_span2_tables { main_g.push(g); }
                 self.g_enc.collect(&mut main_g);
                 if !self.decouple_aux_opt {
                     main_g.extend([&self.g_aux_norm, &self.g_w_aux]);
@@ -2977,7 +4119,15 @@ impl FlagshipTrainer {
                     &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
                     &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
                 ]);
+                for mg in &self.g_mid_enc { mg.collect(&mut main_g); }
+                for opt in [
+                    &self.g_w_span2_proj, &self.g_span2_gate, &self.g_pool2_norm, &self.g_pool2_scale,
+                    &self.g_w_up2, &self.g_w_down2, &self.g_coarse_scale2, &self.g_chunk2_pos_emb,
+                ] {
+                    if let Some(ref b) = opt { main_g.push(b); }
+                }
                 for tg in &self.g_trunk { tg.collect(&mut main_g); }
+                for mg in &self.g_mid_dec { mg.collect(&mut main_g); }
                 for dg in &self.g_dec { dg.collect(&mut main_g); }
                 main_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
                 for b in main_g {
@@ -3005,6 +4155,9 @@ impl FlagshipTrainer {
             for i in 0..self.model.span_tables.len() {
                 sc.push_1d(&mut self.o_span[i], &mut self.model.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, 0);
             }
+            for i in 0..self.model.span2_tables.len() {
+                sc.push_1d(&mut self.o_span2[i], &mut self.model.span2_tables[i], &self.g_span2_tables[i], lr * 3.5, 0.005, 0);
+            }
             sc.push_local(&mut self.o_enc, &mut self.model.enc_block, &self.g_enc, lr, wd);
 
             if self.decouple_aux_opt {
@@ -3024,6 +4177,78 @@ impl FlagshipTrainer {
             sc.push_1d(&mut self.o_pool_norm, &mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, 0);
             sc.push_1d(&mut self.o_pool_scale, &mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, 0);
             sc.push_2d(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr, wd, 0);
+
+            if self.model.cfg.is_multiscale() {
+                for i in 0..self.model.mid_enc_blocks.len() {
+                    sc.push_trunk(&mut self.o_mid_enc[i], &mut self.model.mid_enc_blocks[i], &self.g_mid_enc[i], lr, wd);
+                }
+                if self.last_did_route2_sup {
+                    sc.push_1d(
+                        self.o_route2_norm.as_mut().unwrap(),
+                        self.model.route2_norm.as_mut().unwrap(),
+                        self.g_route2_norm.as_ref().unwrap(),
+                        lr * 3.0, 0.0, 2,
+                    );
+                    sc.push_1d(
+                        self.o_w_route2.as_mut().unwrap(),
+                        self.model.w_route2.as_mut().unwrap(),
+                        self.g_w_route2.as_ref().unwrap(),
+                        lr * 5.0, 0.01, 2,
+                    );
+                }
+                sc.push_2d(
+                    self.o_w_span2_proj.as_mut().unwrap(),
+                    self.model.w_span2_proj.as_mut().unwrap(),
+                    self.g_w_span2_proj.as_ref().unwrap(),
+                    lr, wd, 0,
+                );
+                sc.push_1d(
+                    self.o_span2_gate.as_mut().unwrap(),
+                    self.model.span2_gate.as_mut().unwrap(),
+                    self.g_span2_gate.as_ref().unwrap(),
+                    lr, 0.0, 0,
+                );
+                sc.push_1d(
+                    self.o_pool2_norm.as_mut().unwrap(),
+                    self.model.pool2_norm.as_mut().unwrap(),
+                    self.g_pool2_norm.as_ref().unwrap(),
+                    lr, 0.0, 0,
+                );
+                sc.push_1d(
+                    self.o_pool2_scale.as_mut().unwrap(),
+                    self.model.pool2_scale.as_mut().unwrap(),
+                    self.g_pool2_scale.as_ref().unwrap(),
+                    lr, 0.0, 0,
+                );
+                sc.push_2d(
+                    self.o_w_up2.as_mut().unwrap(),
+                    self.model.w_up2.as_mut().unwrap(),
+                    self.g_w_up2.as_ref().unwrap(),
+                    lr, wd, 0,
+                );
+                sc.push_2d(
+                    self.o_w_down2.as_mut().unwrap(),
+                    self.model.w_down2.as_mut().unwrap(),
+                    self.g_w_down2.as_ref().unwrap(),
+                    lr, wd, 0,
+                );
+                sc.push_1d(
+                    self.o_coarse_scale2.as_mut().unwrap(),
+                    self.model.coarse_scale2.as_mut().unwrap(),
+                    self.g_coarse_scale2.as_ref().unwrap(),
+                    lr, 0.0, 0,
+                );
+                sc.push_1d(
+                    self.o_chunk2_pos_emb.as_mut().unwrap(),
+                    self.model.chunk2_pos_emb.as_mut().unwrap(),
+                    self.g_chunk2_pos_emb.as_ref().unwrap(),
+                    lr * 2.0, 0.0, 0,
+                );
+                for i in 0..self.model.mid_dec_blocks.len() {
+                    sc.push_trunk(&mut self.o_mid_dec[i], &mut self.model.mid_dec_blocks[i], &self.g_mid_dec[i], lr, wd);
+                }
+            }
+
             sc.push_2d(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr, wd, 0);
             sc.push_1d(&mut self.o_coarse_scale, &mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, 0);
             sc.push_1d(&mut self.o_chunk_pos_emb, &mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, 0);
@@ -3080,10 +4305,11 @@ impl FlagshipTrainer {
         #[cfg(not(feature = "cuda"))]
         {
             let _ = read_gnorm;
-            let mut all_g: Vec<&Buf> = Vec::with_capacity(256);
+            let mut all_g: Vec<&Buf> = Vec::with_capacity(512);
             all_g.push(&self.g_emb);
             for g in &self.g_engram_tables { all_g.push(g); }
             for g in &self.g_span_tables { all_g.push(g); }
+            for g in &self.g_span2_tables { all_g.push(g); }
             self.g_enc.collect(&mut all_g);
             if !self.decouple_aux_opt {
                 all_g.extend([&self.g_aux_norm, &self.g_w_aux]);
@@ -3092,7 +4318,15 @@ impl FlagshipTrainer {
                 &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
                 &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
             ]);
+            for mg in &self.g_mid_enc { mg.collect(&mut all_g); }
+            for opt in [
+                &self.g_w_span2_proj, &self.g_span2_gate, &self.g_pool2_norm, &self.g_pool2_scale,
+                &self.g_w_up2, &self.g_w_down2, &self.g_coarse_scale2, &self.g_chunk2_pos_emb,
+            ] {
+                if let Some(ref b) = opt { all_g.push(b); }
+            }
             for tg in &self.g_trunk { tg.collect(&mut all_g); }
+            for mg in &self.g_mid_dec { mg.collect(&mut all_g); }
             for dg in &self.g_dec { dg.collect(&mut all_g); }
             all_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
 
@@ -3106,6 +4340,9 @@ impl FlagshipTrainer {
             }
             for i in 0..self.model.span_tables.len() {
                 self.o_span[i].step(&mut self.model.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, s, eff);
+            }
+            for i in 0..self.model.span2_tables.len() {
+                self.o_span2[i].step(&mut self.model.span2_tables[i], &self.g_span2_tables[i], lr * 3.5, 0.005, s, eff);
             }
             self.o_enc.step(&mut self.model.enc_block, &self.g_enc, lr, wd, s, eff);
 
@@ -3129,6 +4366,48 @@ impl FlagshipTrainer {
             self.o_pool_norm.step(&mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
             self.o_pool_scale.step(&mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
             self.o_w_up.step(&mut self.model.w_up, &self.g_w_up, lr, wd, s, eff);
+
+            if self.model.cfg.is_multiscale() {
+                for i in 0..self.model.mid_enc_blocks.len() {
+                    self.o_mid_enc[i].step_non_batched(&mut self.model.mid_enc_blocks[i], &self.g_mid_enc[i], lr, wd, s, eff, false);
+                }
+                if self.last_did_route2_sup {
+                    self.o_route2_norm.as_mut().unwrap().step(
+                        self.model.route2_norm.as_mut().unwrap(), self.g_route2_norm.as_ref().unwrap(), lr * 3.0, 0.0, s, 1.0,
+                    );
+                    self.o_w_route2.as_mut().unwrap().step(
+                        self.model.w_route2.as_mut().unwrap(), self.g_w_route2.as_ref().unwrap(), lr * 5.0, 0.01, s, 1.0,
+                    );
+                }
+                self.o_w_span2_proj.as_mut().unwrap().step(
+                    self.model.w_span2_proj.as_mut().unwrap(), self.g_w_span2_proj.as_ref().unwrap(), lr, wd, s, eff,
+                );
+                self.o_span2_gate.as_mut().unwrap().step(
+                    self.model.span2_gate.as_mut().unwrap(), self.g_span2_gate.as_ref().unwrap(), lr, 0.0, s, eff,
+                );
+                self.o_pool2_norm.as_mut().unwrap().step(
+                    self.model.pool2_norm.as_mut().unwrap(), self.g_pool2_norm.as_ref().unwrap(), lr, 0.0, s, eff,
+                );
+                self.o_pool2_scale.as_mut().unwrap().step(
+                    self.model.pool2_scale.as_mut().unwrap(), self.g_pool2_scale.as_ref().unwrap(), lr, 0.0, s, eff,
+                );
+                self.o_w_up2.as_mut().unwrap().step(
+                    self.model.w_up2.as_mut().unwrap(), self.g_w_up2.as_ref().unwrap(), lr, wd, s, eff,
+                );
+                self.o_w_down2.as_mut().unwrap().step(
+                    self.model.w_down2.as_mut().unwrap(), self.g_w_down2.as_ref().unwrap(), lr, wd, s, eff,
+                );
+                self.o_coarse_scale2.as_mut().unwrap().step(
+                    self.model.coarse_scale2.as_mut().unwrap(), self.g_coarse_scale2.as_ref().unwrap(), lr, 0.0, s, eff,
+                );
+                self.o_chunk2_pos_emb.as_mut().unwrap().step(
+                    self.model.chunk2_pos_emb.as_mut().unwrap(), self.g_chunk2_pos_emb.as_ref().unwrap(), lr * 2.0, 0.0, s, eff,
+                );
+                for i in 0..self.model.mid_dec_blocks.len() {
+                    self.o_mid_dec[i].step_non_batched(&mut self.model.mid_dec_blocks[i], &self.g_mid_dec[i], lr, wd, s, eff, false);
+                }
+            }
+
             self.o_w_down.step(&mut self.model.w_down, &self.g_w_down, lr, wd, s, eff);
             self.o_coarse_scale.step(&mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, s, eff);
             self.o_chunk_pos_emb.step(&mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, s, eff);
@@ -3316,12 +4595,77 @@ enum TrunkStreamLayer {
     },
 }
 
+impl TrunkStreamLayer {
+    fn from_block(tb: &FlagshipTrunkBlock) -> Self {
+        let d = tb.dim;
+        if !tb.is_moe {
+            let ring_cap = tb.swa_win.max(1) + 4;
+            TrunkStreamLayer::Swa {
+                k_ring: Buf::zeros(ring_cap * d),
+                v_ring: Buf::zeros(ring_cap * d),
+                ring_cap,
+            }
+        } else {
+            let d_kv = d;
+            let hd_kv = if d_kv >= 256 && d_kv % 64 == 0 { 64 } else { 32 };
+            let h_kv = d_kv / hd_kv;
+            let d_tpr = d / 2;
+            let h_tpr = d_tpr / 16;
+            let ckv = tb.chunk_kv.max(1);
+            let swa_ring_cap = ckv + 4;
+            let cap = tb.cap_kv.max(1);
+            let raw_moe = 3 * d_kv + 3 * h_kv + 5 * d_tpr + 4 * h_tpr + 1;
+            let moe_stride = (raw_moe + 7) & !7;
+            let mut w_moe_all = Buf::zeros(moe_stride * d);
+            let mut r_off = 0usize;
+            for (w_opt, n_rows) in [
+                (tb.kv_qkv.as_ref().unwrap(), 3 * d_kv),
+                (tb.kv_beta.as_ref().unwrap(), h_kv),
+                (tb.kv_gloc.as_ref().unwrap(), h_kv),
+                (tb.kv_gglb.as_ref().unwrap(), h_kv),
+                (tb.tpr_main.as_ref().unwrap(), 5 * d_tpr),
+                (tb.tpr_gates.as_ref().unwrap(), 2 * h_tpr),
+                (tb.tpr_qaks.as_ref().unwrap(), 2 * h_tpr),
+                (tb.r_wfam.as_ref().unwrap(), 1),
+            ] {
+                w_moe_all.copy_range_from(r_off * d, w_opt, 0, n_rows * d);
+                r_off += n_rows;
+            }
+            TrunkStreamLayer::MesMoe {
+                w_moe_all,
+                moe_stride,
+                swa_k_ring: Buf::zeros(swa_ring_cap * d_kv),
+                swa_v_ring: Buf::zeros(swa_ring_cap * d_kv),
+                swa_ring_cap,
+                bk: Buf::zeros(h_kv * cap * hd_kv),
+                bv: Buf::zeros(h_kv * cap * hd_kv),
+                bk16: Buf::zeros(h_kv * cap * hd_kv),
+                bv16: Buf::zeros(h_kv * cap * hd_kv),
+                bmass: Buf::zeros(h_kv * cap),
+                butil: Buf::zeros(h_kv * cap),
+                udelta: Buf::zeros(h_kv * cap),
+                bpos_i32_bits: Buf::zeros(h_kv * cap),
+                act_i32_bits: Buf::zeros(h_kv),
+                pend_k: Buf::zeros(h_kv * ckv * hd_kv),
+                pend_v: Buf::zeros(h_kv * ckv * hd_kv),
+                pend_beta: Buf::zeros(h_kv * ckv),
+                h_kv,
+                hd_kv,
+                cap_kv: cap,
+                prev_q1: Buf::zeros(h_tpr * 16),
+                tpr_s: Buf::zeros(h_tpr * 4096),
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct OuterDraftSnap {
     dfa_state: u8,
     byte_hist: [Option<usize>; 5],
     prev_aux_logits: Option<[f32; 256]>,
     accum: f32,
+    raw_chunk_bits: f32,
     run_len: usize,
     s_ema4: f32,
     cur_chunk_pos: usize,
@@ -3331,6 +4675,7 @@ struct OuterDraftSnap {
 #[derive(Clone, Debug)]
 pub struct MemoryDiagnosticSnapshot {
     pub chunk_boundaries: Vec<usize>,
+    pub s2_boundaries: Vec<usize>,
     pub mid_utf8_splits: usize,
     /// Per MoE layer: active slot keys `[act_slots][hd_kv]` averaged/collected per head `(head, Vec<f32>)`
     pub mes_kv_active_keys: Vec<Vec<Vec<f32>>>,
@@ -3347,19 +4692,23 @@ pub struct SpecDecodeStats {
 
 pub struct FlagshipStreamState {
     pub byte_steps: usize,
+    pub s1_calls: usize,
     pub trunk_calls: usize,
     pub dfa_state: u8,
     byte_hist: [Option<usize>; 5], // t-1 .. t-5 for 4-head byte engram
     enc_state: LocalStreamState,
     dec_states: Vec<LocalStreamState>,
+    mid_enc_states: Vec<TrunkStreamLayer>,
     trunk_states: Vec<TrunkStreamLayer>,
+    mid_dec_states: Vec<TrunkStreamLayer>,
 
     // Fused `[w_aux (256 rows); w_route1 (4 rows)]` (`[260, d_local]`) for 1-GEMM + 1-KB D2H router evaluation
     w_aux_route: Buf,
 
-    // Router & chunk pooling O(1) GPU-resident state
+    // Stage-1 Router & chunk pooling O(1) GPU-resident state
     prev_aux_logits: Option<[f32; 256]>,
     accum: f32,
+    raw_chunk_bits: f32,
     run_len: usize,
     s_ema4: f32,
     cur_chunk_pos: usize,
@@ -3368,83 +4717,37 @@ pub struct FlagshipStreamState {
     c1_bar_state: Buf,
     cur_dechunk_slots: Buf, // [dechunk_slots * d_local] on GPU
 
+    // Stage-2 Super-Chunk Router & pooling O(1) GPU-resident state (`cfg.d_mid > 0`)
+    prev_z4_s2: [f32; 4],
+    accum2: f32,
+    run_len2: usize,
+    s2_ema4: f32,
+    cur_chunk2_pos: usize,
+    pending_pool2_sum: Buf,
+    pending_span2_pairs: Vec<(i32, i32)>,
+    c2_bar_state: Buf,
+    cur_dechunk2_slots: Buf, // [dechunk2_slots * d_mid] on GPU
+
     // Optional chunk boundary recorder (zero overhead when `record_boundaries == false`)
     pub record_boundaries: bool,
     pub recorded_boundaries: Vec<usize>,
+    pub recorded_s2_boundaries: Vec<usize>,
     pub recorded_mid_utf8_splits: usize,
 }
 
 impl FlagshipStreamState {
     pub fn new(model: &FlagshipModel) -> Self {
         let dl = model.cfg.d_local;
+        let ds1 = model.cfg.d_stage1();
+        let dm = model.cfg.d_mid;
         let dt = model.cfg.d_trunk;
         let ks = model.cfg.dechunk_slots;
+        let ks2 = model.cfg.dechunk2_slots.max(1);
         let enc_state = LocalStreamState::new(&model.enc_block);
         let dec_states = model.dec_blocks.iter().map(LocalStreamState::new).collect();
-        let trunk_states = model
-            .trunk_blocks
-            .iter()
-            .map(|tb| {
-                if !tb.is_moe {
-                    let ring_cap = tb.swa_win.max(1) + 4;
-                    TrunkStreamLayer::Swa {
-                        k_ring: Buf::zeros(ring_cap * dt),
-                        v_ring: Buf::zeros(ring_cap * dt),
-                        ring_cap,
-                    }
-                } else {
-                    let d_kv = dt;
-                    let hd_kv = if d_kv >= 256 && d_kv % 64 == 0 { 64 } else { 32 };
-                    let h_kv = d_kv / hd_kv;
-                    let d_tpr = dt / 2;
-                    let h_tpr = d_tpr / 16;
-                    let ckv = tb.chunk_kv.max(1);
-                    let swa_ring_cap = ckv + 4;
-                    let cap = tb.cap_kv.max(1);
-                    let raw_moe = 3 * d_kv + 3 * h_kv + 5 * d_tpr + 4 * h_tpr + 1;
-                    let moe_stride = (raw_moe + 7) & !7;
-                    let mut w_moe_all = Buf::zeros(moe_stride * dt);
-                    let mut r_off = 0usize;
-                    for (w_opt, n_rows) in [
-                        (tb.kv_qkv.as_ref().unwrap(), 3 * d_kv),
-                        (tb.kv_beta.as_ref().unwrap(), h_kv),
-                        (tb.kv_gloc.as_ref().unwrap(), h_kv),
-                        (tb.kv_gglb.as_ref().unwrap(), h_kv),
-                        (tb.tpr_main.as_ref().unwrap(), 5 * d_tpr),
-                        (tb.tpr_gates.as_ref().unwrap(), 2 * h_tpr),
-                        (tb.tpr_qaks.as_ref().unwrap(), 2 * h_tpr),
-                        (tb.r_wfam.as_ref().unwrap(), 1),
-                    ] {
-                        w_moe_all.copy_range_from(r_off * dt, w_opt, 0, n_rows * dt);
-                        r_off += n_rows;
-                    }
-                    TrunkStreamLayer::MesMoe {
-                        w_moe_all,
-                        moe_stride,
-                        swa_k_ring: Buf::zeros(swa_ring_cap * d_kv),
-                        swa_v_ring: Buf::zeros(swa_ring_cap * d_kv),
-                        swa_ring_cap,
-                        bk: Buf::zeros(h_kv * cap * hd_kv),
-                        bv: Buf::zeros(h_kv * cap * hd_kv),
-                        bk16: Buf::zeros(h_kv * cap * hd_kv),
-                        bv16: Buf::zeros(h_kv * cap * hd_kv),
-                        bmass: Buf::zeros(h_kv * cap),
-                        butil: Buf::zeros(h_kv * cap),
-                        udelta: Buf::zeros(h_kv * cap),
-                        bpos_i32_bits: Buf::zeros(h_kv * cap),
-                        act_i32_bits: Buf::zeros(h_kv),
-                        pend_k: Buf::zeros(h_kv * ckv * hd_kv),
-                        pend_v: Buf::zeros(h_kv * ckv * hd_kv),
-                        pend_beta: Buf::zeros(h_kv * ckv),
-                        h_kv,
-                        hd_kv,
-                        cap_kv: cap,
-                        prev_q1: Buf::zeros(h_tpr * 16),
-                        tpr_s: Buf::zeros(h_tpr * 4096),
-                    }
-                }
-            })
-            .collect();
+        let mid_enc_states = model.mid_enc_blocks.iter().map(TrunkStreamLayer::from_block).collect();
+        let trunk_states = model.trunk_blocks.iter().map(TrunkStreamLayer::from_block).collect();
+        let mid_dec_states = model.mid_dec_blocks.iter().map(TrunkStreamLayer::from_block).collect();
 
         let mut w_aux_route = Buf::zeros(AUX_ROUTE_PAD * dl);
         w_aux_route.copy_range_from(0, &model.w_aux, 0, 256 * dl);
@@ -3452,24 +4755,38 @@ impl FlagshipStreamState {
 
         Self {
             byte_steps: 0,
+            s1_calls: 0,
             trunk_calls: 0,
             dfa_state: 0,
             byte_hist: [None; 5],
             enc_state,
             dec_states,
+            mid_enc_states,
             trunk_states,
+            mid_dec_states,
             w_aux_route,
             prev_aux_logits: None,
             accum: 0.0,
+            raw_chunk_bits: 0.0,
             run_len: 0,
             s_ema4: 3.0,
             cur_chunk_pos: 0,
             pending_pool_sum: Buf::zeros(dl),
             pending_span_toks: Vec::with_capacity(MAX_S1_CHUNK),
-            c1_bar_state: Buf::zeros(dt),
+            c1_bar_state: Buf::zeros(ds1),
             cur_dechunk_slots: Buf::zeros(ks * dl),
+            prev_z4_s2: [0.0; 4],
+            accum2: 0.0,
+            run_len2: 0,
+            s2_ema4: 2.0,
+            cur_chunk2_pos: 0,
+            pending_pool2_sum: Buf::zeros(dm.max(1)),
+            pending_span2_pairs: Vec::with_capacity(MAX_S2_CHUNK),
+            c2_bar_state: Buf::zeros(if dm > 0 { dt } else { 1 }),
+            cur_dechunk2_slots: Buf::zeros(if dm > 0 { ks2 * dm } else { 1 }),
             record_boundaries: false,
             recorded_boundaries: Vec::new(),
+            recorded_s2_boundaries: Vec::new(),
             recorded_mid_utf8_splits: 0,
         }
     }
@@ -3480,6 +4797,7 @@ impl FlagshipStreamState {
             byte_hist: self.byte_hist,
             prev_aux_logits: self.prev_aux_logits,
             accum: self.accum,
+            raw_chunk_bits: self.raw_chunk_bits,
             run_len: self.run_len,
             s_ema4: self.s_ema4,
             cur_chunk_pos: self.cur_chunk_pos,
@@ -3493,6 +4811,7 @@ impl FlagshipStreamState {
         self.byte_hist = s.byte_hist;
         self.prev_aux_logits = s.prev_aux_logits;
         self.accum = s.accum;
+        self.raw_chunk_bits = s.raw_chunk_bits;
         self.run_len = s.run_len;
         self.s_ema4 = s.s_ema4;
         self.cur_chunk_pos = s.cur_chunk_pos;
@@ -3548,6 +4867,7 @@ impl FlagshipStreamState {
         self.dfa_state = UTF8_DFA_257.step_stream(self.dfa_state, tok);
         let char_ready = self.dfa_state == 0;
         let s_bits_cur = if byte_pos == 0 { 0.0 } else { s_nats / LN2_F32 };
+        self.raw_chunk_bits += s_bits_cur;
         if byte_pos > 0 {
             self.s_ema4 = 0.75 * self.s_ema4 + 0.25 * s_bits_cur;
         }
@@ -3580,6 +4900,7 @@ impl FlagshipStreamState {
 
     fn execute_trunk_fire(&mut self, model: &FlagshipModel, x_enc: &Buf, tok: usize, byte_pos: usize, p_raw: f32) {
         let dl = model.cfg.d_local;
+        let ds1 = model.cfg.d_stage1();
         let dt = model.cfg.d_trunk;
         let ks = model.cfg.dechunk_slots;
 
@@ -3590,11 +4911,12 @@ impl FlagshipStreamState {
             }
         }
 
-        let m_idx = self.trunk_calls;
-        let p_eff = if m_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+        let m1_idx = self.s1_calls;
+        let p1_eff = if m1_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+        let ev_bits = if m1_idx == 0 { 0.0 } else { self.raw_chunk_bits };
 
         let zero_pool;
-        let pool_ref = if m_idx == 0 {
+        let pool_ref = if m1_idx == 0 {
             zero_pool = Buf::zeros(dl);
             &zero_pool
         } else {
@@ -3605,23 +4927,117 @@ impl FlagshipStreamState {
 
         let c1_pool_norm = backend::rmsnorm(pool_ref, &model.pool_norm, 1, dl, 1e-6);
         let c1_byte = backend::vec_scale_add_fwd(x_enc, &c1_pool_norm, &model.pool_scale, 1, dl);
-        let c1_up = backend::linear(&c1_byte, &model.w_up, 1, dl, dt);
+        let c1_up = backend::linear(&c1_byte, &model.w_up, 1, dl, ds1);
 
         let s0 = backend::gather_rows(&model.span_tables[0], &[sh0], model.cfg.span_hd);
         let s1 = backend::gather_rows(&model.span_tables[1], &[sh1], model.cfg.span_hd);
         let s_raw = backend::concat_halves(&s0, &s1, 1, model.cfg.span_hd);
-        let s_proj = backend::linear(&s_raw, &model.w_span_proj, 1, 2 * model.cfg.span_hd, dt);
-        let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, 1, dt);
+        let s_proj = backend::linear(&s_raw, &model.w_span_proj, 1, 2 * model.cfg.span_hd, ds1);
+        let c1_in = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, 1, ds1);
 
-        for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
-            c_cur = Self::step_trunk_layer(&mut self.trunk_states[l_idx], tb, &c_cur, m_idx);
-        }
+        let c1_out = if !model.cfg.is_multiscale() {
+            let mut c_cur = c1_in;
+            for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+                c_cur = Self::step_trunk_layer(&mut self.trunk_states[l_idx], tb, &c_cur, m1_idx);
+            }
+            self.trunk_calls += 1;
+            c_cur
+        } else {
+            let dm = model.cfg.d_mid;
+            let ks2 = model.cfg.dechunk2_slots.max(1);
+            let mut c1_enc = c1_in;
+            for (l_idx, mb) in model.mid_enc_blocks.iter().enumerate() {
+                c1_enc = Self::step_trunk_layer(&mut self.mid_enc_states[l_idx], mb, &c1_enc, m1_idx);
+            }
 
-        backend::flagship_axpby_inplace(&mut self.c1_bar_state, &c_cur, 1.0 - p_eff, p_eff, dt);
-        self.cur_dechunk_slots = backend::linear(&self.c1_bar_state, &model.w_down, 1, dt, ks * dl);
+            let p8_vec = if model.cfg.use_toll {
+                let hr2 = backend::rmsnorm(&c1_enc, model.route2_norm.as_ref().unwrap(), 1, dm, 1e-6);
+                Some(backend::linear(&hr2, model.w_route2.as_ref().unwrap(), 1, dm, 8).to_vec())
+            } else {
+                None
+            };
+            let (want_fire2, p2_raw, _, _) = model.eval_router2_step(
+                m1_idx,
+                ev_bits,
+                p8_vec.as_deref(),
+                &mut self.prev_z4_s2,
+                &mut self.accum2,
+                &mut self.run_len2,
+                &mut self.s2_ema4,
+            );
 
-        self.trunk_calls += 1;
+            if want_fire2 {
+                if self.record_boundaries {
+                    self.recorded_s2_boundaries.push(byte_pos);
+                }
+                let m2_idx = self.trunk_calls;
+                let p2_eff = if m2_idx == 0 { 1.0 } else { p2_raw.clamp(0.05, 0.995) };
+                let zero_dm;
+                let pool2_ref = if m2_idx == 0 {
+                    zero_dm = Buf::zeros(dm);
+                    &zero_dm
+                } else {
+                    &self.pending_pool2_sum
+                };
+                self.pending_span2_pairs.push((sh0, sh1));
+                let (sh2_0, sh2_1) = hash_super_span_2head(&self.pending_span2_pairs, model.cfg.span_slots);
+
+                let c2_pool_norm = backend::rmsnorm(pool2_ref, model.pool2_norm.as_ref().unwrap(), 1, dm, 1e-6);
+                let c2_mid = backend::vec_scale_add_fwd(&c1_enc, &c2_pool_norm, model.pool2_scale.as_ref().unwrap(), 1, dm);
+                let c2_up = backend::linear(&c2_mid, model.w_up2.as_ref().unwrap(), 1, dm, dt);
+
+                let sp2_0 = backend::gather_rows(&model.span2_tables[0], &[sh2_0], model.cfg.span_hd);
+                let sp2_1 = backend::gather_rows(&model.span2_tables[1], &[sh2_1], model.cfg.span_hd);
+                let sp2_raw = backend::concat_halves(&sp2_0, &sp2_1, 1, model.cfg.span_hd);
+                let sp2_proj = backend::linear(&sp2_raw, model.w_span2_proj.as_ref().unwrap(), 1, 2 * model.cfg.span_hd, dt);
+                let mut c2_cur = backend::ctx_gate_add_fwd(&c2_up, &c2_up, &sp2_proj, model.span2_gate.as_ref().unwrap(), 1, dt);
+
+                for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+                    c2_cur = Self::step_trunk_layer(&mut self.trunk_states[l_idx], tb, &c2_cur, m2_idx);
+                }
+
+                backend::flagship_axpby_inplace(&mut self.c2_bar_state, &c2_cur, 1.0 - p2_eff, p2_eff, dt);
+                self.cur_dechunk2_slots = backend::linear(&self.c2_bar_state, model.w_down2.as_ref().unwrap(), 1, dt, ks2 * dm);
+
+                self.trunk_calls += 1;
+                self.accum2 = 0.0;
+                self.run_len2 = 0;
+                self.cur_chunk2_pos = 0;
+                if m1_idx == 0 {
+                    self.pending_pool2_sum.copy_range_from(0, &c1_enc, 0, dm);
+                } else {
+                    self.pending_pool2_sum.zero_fill();
+                    self.pending_span2_pairs.clear();
+                }
+            } else {
+                self.cur_chunk2_pos = (self.cur_chunk2_pos + 1).min(MAX_S2_CHUNK - 1);
+                backend::flagship_axpby_inplace(&mut self.pending_pool2_sum, &c1_enc, 1.0, 1.0, dm);
+                self.pending_span2_pairs.push((sh0, sh1));
+            }
+
+            let c2pos = [self.cur_chunk2_pos as i32];
+            let mut c1_dec = backend::flagship_dechunk_pos_prep(
+                &c1_enc,
+                &self.cur_dechunk2_slots,
+                model.coarse_scale2.as_ref().unwrap(),
+                model.chunk2_pos_emb.as_ref().unwrap(),
+                &c2pos,
+                1,
+                dm,
+                ks2,
+            );
+            for (l_idx, mb) in model.mid_dec_blocks.iter().enumerate() {
+                c1_dec = Self::step_trunk_layer(&mut self.mid_dec_states[l_idx], mb, &c1_dec, m1_idx);
+            }
+            c1_dec
+        };
+
+        backend::flagship_axpby_inplace(&mut self.c1_bar_state, &c1_out, 1.0 - p1_eff, p1_eff, ds1);
+        self.cur_dechunk_slots = backend::linear(&self.c1_bar_state, &model.w_down, 1, ds1, ks * dl);
+
+        self.s1_calls += 1;
         self.accum = 0.0;
+        self.raw_chunk_bits = 0.0;
         self.run_len = 0;
         self.cur_chunk_pos = 0;
 
@@ -3727,6 +5143,7 @@ impl FlagshipStreamState {
             return vec![0.0f32; VOCAB_PAD];
         }
         let dl = model.cfg.d_local;
+        let ds1 = model.cfg.d_stage1();
         let dt = model.cfg.d_trunk;
         let ks = model.cfg.dechunk_slots;
         let eg_hd = model.cfg.engram_hd;
@@ -3766,9 +5183,11 @@ impl FlagshipStreamState {
             let aux_p4_blk = backend::linear(&h_aux_blk, &self.w_aux_route, blk, dl, AUX_ROUTE_PAD).to_vec();
 
             // 2. Exact causal Router-1 scan on CPU across `blk` rows
-            let had_prior_trunk = self.trunk_calls > 0;
+            let had_prior_s1 = self.s1_calls > 0;
             let mut fire_rows: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
             let mut fire_peff: Vec<f32> = Vec::with_capacity(blk / 2 + 2);
+            let mut fire_ev_bits: Vec<f32> = Vec::with_capacity(blk / 2 + 2);
+            let mut fire_byte_pos: Vec<usize> = Vec::with_capacity(blk / 2 + 2);
             let mut fire_sh0: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
             let mut fire_sh1: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
             let mut seg_starts: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
@@ -3808,6 +5227,7 @@ impl FlagshipStreamState {
                 self.dfa_state = UTF8_DFA_257.step_stream(self.dfa_state, tk);
                 let char_ready = self.dfa_state == 0;
                 let s_bits_cur = if t_cur == 0 { 0.0 } else { s_nats / LN2_F32 };
+                self.raw_chunk_bits += s_bits_cur;
                 if t_cur > 0 {
                     self.s_ema4 = 0.75 * self.s_ema4 + 0.25 * s_bits_cur;
                 }
@@ -3842,18 +5262,22 @@ impl FlagshipStreamState {
                             self.recorded_mid_utf8_splits += 1;
                         }
                     }
-                    let m_idx = self.trunk_calls + cur_fire_idx;
-                    let p_eff = if m_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+                    let m1_idx = self.s1_calls + cur_fire_idx;
+                    let p_eff = if m1_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+                    let ev_b = if m1_idx == 0 { 0.0 } else { self.raw_chunk_bits };
                     self.pending_span_toks.push(tk);
                     let (sh0, sh1) = hash_span_2head(&self.pending_span_toks, model.cfg.span_slots);
                     fire_rows.push(r as i32);
                     fire_peff.push(p_eff);
+                    fire_ev_bits.push(ev_b);
+                    fire_byte_pos.push(t_cur);
                     fire_sh0.push(sh0);
                     fire_sh1.push(sh1);
                     seg_starts.push(cur_seg_start as i32);
                     seg_ends.push(r as i32);
 
                     self.accum = 0.0;
+                    self.raw_chunk_bits = 0.0;
                     self.run_len = 0;
                     self.cur_chunk_pos = 0;
                     cur_fire_idx += 1;
@@ -3877,7 +5301,7 @@ impl FlagshipStreamState {
             seg_starts.push(cur_seg_start as i32);
             seg_ends.push(blk as i32);
 
-            // 3. Deterministic Sequential-Order GPU Pool Accumulation + Batched `m_fire` Trunk Pass!
+            // 3. Deterministic Sequential-Order GPU Pool Accumulation + Batched Stage-1 & Stage-2 Trunk Pass!
             let m_fire = cur_fire_idx;
             let pool_sums = backend::flagship_prefill_pool_segs(
                 &xenc_blk,
@@ -3886,7 +5310,7 @@ impl FlagshipStreamState {
                 &seg_ends,
                 m_fire + 1,
                 dl,
-                had_prior_trunk,
+                had_prior_s1,
             );
             self.pending_pool_sum.copy_range_from(0, &pool_sums, m_fire * dl, dl);
 
@@ -3894,28 +5318,169 @@ impl FlagshipStreamState {
                 let c1_bnd = backend::gather_rows(&xenc_blk, &fire_rows, dl);
                 let c1_pool_norm = backend::rmsnorm(&pool_sums, &model.pool_norm, m_fire, dl, 1e-6);
                 let c1_byte = backend::vec_scale_add_fwd(&c1_bnd, &c1_pool_norm, &model.pool_scale, m_fire, dl);
-                let c1_up = backend::linear(&c1_byte, &model.w_up, m_fire, dl, dt);
+                let c1_up = backend::linear(&c1_byte, &model.w_up, m_fire, dl, ds1);
 
                 let s0 = backend::gather_rows(&model.span_tables[0], &fire_sh0, model.cfg.span_hd);
                 let s1 = backend::gather_rows(&model.span_tables[1], &fire_sh1, model.cfg.span_hd);
                 let s_raw = backend::concat_halves(&s0, &s1, m_fire, model.cfg.span_hd);
-                let s_proj = backend::linear(&s_raw, &model.w_span_proj, m_fire, 2 * model.cfg.span_hd, dt);
-                let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, m_fire, dt);
+                let s_proj = backend::linear(&s_raw, &model.w_span_proj, m_fire, 2 * model.cfg.span_hd, ds1);
+                let c1_in = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, m_fire, ds1);
 
-                let m_start = self.trunk_calls;
-                for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
-                    c_cur = Self::step_trunk_layer_rows(&mut self.trunk_states[l_idx], tb, &c_cur, m_start, m_fire);
-                }
+                let m1_start = self.s1_calls;
+                let c1_out = if !model.cfg.is_multiscale() {
+                    let mut c_cur = c1_in;
+                    for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+                        c_cur = Self::step_trunk_layer_rows(&mut self.trunk_states[l_idx], tb, &c_cur, m1_start, m_fire);
+                    }
+                    self.trunk_calls += m_fire;
+                    c_cur
+                } else {
+                    let dm = model.cfg.d_mid;
+                    let ks2 = model.cfg.dechunk2_slots.max(1);
+                    let mut c1_enc = c1_in;
+                    for (l_idx, mb) in model.mid_enc_blocks.iter().enumerate() {
+                        c1_enc = Self::step_trunk_layer_rows(&mut self.mid_enc_states[l_idx], mb, &c1_enc, m1_start, m_fire);
+                    }
+
+                    let p8_blk = if model.cfg.use_toll {
+                        let hr2 = backend::rmsnorm(&c1_enc, model.route2_norm.as_ref().unwrap(), m_fire, dm, 1e-6);
+                        Some(backend::linear(&hr2, model.w_route2.as_ref().unwrap(), m_fire, dm, 8).to_vec())
+                    } else {
+                        None
+                    };
+
+                    let had_prior_s2 = self.trunk_calls > 0;
+                    let mut fire2_rows: Vec<i32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut fire2_peff: Vec<f32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut fire2_sh0: Vec<i32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut fire2_sh1: Vec<i32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut seg2_starts: Vec<i32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut seg2_ends: Vec<i32> = Vec::with_capacity(m_fire / 2 + 2);
+                    let mut cur_seg2_start = 0usize;
+                    let mut s2row = vec![0i32; m_fire];
+                    let mut c2pos = vec![0i32; m_fire];
+                    let mut cur_fire2_idx = 0usize;
+
+                    for fi in 0..m_fire {
+                        let m1_cur = m1_start + fi;
+                        let p8_opt = p8_blk.as_ref().map(|p| &p[fi * 8..fi * 8 + 8]);
+                        let (want_fire2, p2_raw, _, _) = model.eval_router2_step(
+                            m1_cur,
+                            fire_ev_bits[fi],
+                            p8_opt,
+                            &mut self.prev_z4_s2,
+                            &mut self.accum2,
+                            &mut self.run_len2,
+                            &mut self.s2_ema4,
+                        );
+                        if want_fire2 {
+                            if self.record_boundaries {
+                                self.recorded_s2_boundaries.push(fire_byte_pos[fi]);
+                            }
+                            let m2_idx = self.trunk_calls + cur_fire2_idx;
+                            let p2_eff = if m2_idx == 0 { 1.0 } else { p2_raw.clamp(0.05, 0.995) };
+                            self.pending_span2_pairs.push((fire_sh0[fi], fire_sh1[fi]));
+                            let (sh2_0, sh2_1) = hash_super_span_2head(&self.pending_span2_pairs, model.cfg.span_slots);
+                            fire2_rows.push(fi as i32);
+                            fire2_peff.push(p2_eff);
+                            fire2_sh0.push(sh2_0);
+                            fire2_sh1.push(sh2_1);
+                            seg2_starts.push(cur_seg2_start as i32);
+                            seg2_ends.push(fi as i32);
+
+                            self.accum2 = 0.0;
+                            self.run_len2 = 0;
+                            self.cur_chunk2_pos = 0;
+                            cur_fire2_idx += 1;
+                            s2row[fi] = cur_fire2_idx as i32;
+                            c2pos[fi] = 0;
+                            if m1_cur == 0 {
+                                cur_seg2_start = 0;
+                            } else {
+                                cur_seg2_start = fi + 1;
+                                self.pending_span2_pairs.clear();
+                            }
+                        } else {
+                            self.cur_chunk2_pos = (self.cur_chunk2_pos + 1).min(MAX_S2_CHUNK - 1);
+                            self.pending_span2_pairs.push((fire_sh0[fi], fire_sh1[fi]));
+                            s2row[fi] = cur_fire2_idx as i32;
+                            c2pos[fi] = self.cur_chunk2_pos as i32;
+                        }
+                    }
+                    seg2_starts.push(cur_seg2_start as i32);
+                    seg2_ends.push(m_fire as i32);
+
+                    let m2_fire = cur_fire2_idx;
+                    let pool2_sums = backend::flagship_prefill_pool_segs(
+                        &c1_enc,
+                        &self.pending_pool2_sum,
+                        &seg2_starts,
+                        &seg2_ends,
+                        m2_fire + 1,
+                        dm,
+                        had_prior_s2,
+                    );
+                    self.pending_pool2_sum.copy_range_from(0, &pool2_sums, m2_fire * dm, dm);
+
+                    let dechunk2_table = if m2_fire > 0 {
+                        let c2_bnd = backend::gather_rows(&c1_enc, &fire2_rows, dm);
+                        let c2_pool_norm = backend::rmsnorm(&pool2_sums, model.pool2_norm.as_ref().unwrap(), m2_fire, dm, 1e-6);
+                        let c2_mid = backend::vec_scale_add_fwd(&c2_bnd, &c2_pool_norm, model.pool2_scale.as_ref().unwrap(), m2_fire, dm);
+                        let c2_up = backend::linear(&c2_mid, model.w_up2.as_ref().unwrap(), m2_fire, dm, dt);
+
+                        let sp2_0 = backend::gather_rows(&model.span2_tables[0], &fire2_sh0, model.cfg.span_hd);
+                        let sp2_1 = backend::gather_rows(&model.span2_tables[1], &fire2_sh1, model.cfg.span_hd);
+                        let sp2_raw = backend::concat_halves(&sp2_0, &sp2_1, m2_fire, model.cfg.span_hd);
+                        let sp2_proj = backend::linear(&sp2_raw, model.w_span2_proj.as_ref().unwrap(), m2_fire, 2 * model.cfg.span_hd, dt);
+                        let mut c2_cur = backend::ctx_gate_add_fwd(&c2_up, &c2_up, &sp2_proj, model.span2_gate.as_ref().unwrap(), m2_fire, dt);
+
+                        let m2_start = self.trunk_calls;
+                        for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+                            c2_cur = Self::step_trunk_layer_rows(&mut self.trunk_states[l_idx], tb, &c2_cur, m2_start, m2_fire);
+                        }
+
+                        let p2_eff_buf = Buf::from_slice(&fire2_peff);
+                        let c2_bar_all = backend::flagship_c1_ema_scan(&c2_cur, &p2_eff_buf, &mut self.c2_bar_state, m2_fire, dt);
+                        let new_dechunks2 = backend::linear(&c2_bar_all, model.w_down2.as_ref().unwrap(), m2_fire, dt, ks2 * dm);
+
+                        let mut dtab2 = Buf::uninit((1 + m2_fire) * ks2 * dm);
+                        dtab2.copy_range_from(0, &self.cur_dechunk2_slots, 0, ks2 * dm);
+                        dtab2.copy_range_from(ks2 * dm, &new_dechunks2, 0, m2_fire * ks2 * dm);
+                        self.cur_dechunk2_slots.copy_range_from(0, &new_dechunks2, (m2_fire - 1) * ks2 * dm, ks2 * dm);
+                        self.trunk_calls += m2_fire;
+                        dtab2
+                    } else {
+                        let mut dtab2 = Buf::uninit(ks2 * dm);
+                        dtab2.copy_range_from(0, &self.cur_dechunk2_slots, 0, ks2 * dm);
+                        dtab2
+                    };
+
+                    let mut c1_dec = backend::flagship_dechunk_pos_batched(
+                        &c1_enc,
+                        &dechunk2_table,
+                        model.coarse_scale2.as_ref().unwrap(),
+                        model.chunk2_pos_emb.as_ref().unwrap(),
+                        &s2row,
+                        &c2pos,
+                        m_fire,
+                        dm,
+                        ks2,
+                    );
+                    for (l_idx, mb) in model.mid_dec_blocks.iter().enumerate() {
+                        c1_dec = Self::step_trunk_layer_rows(&mut self.mid_dec_states[l_idx], mb, &c1_dec, m1_start, m_fire);
+                    }
+                    c1_dec
+                };
 
                 let p_eff_buf = Buf::from_slice(&fire_peff);
-                let c1_bar_all = backend::flagship_c1_ema_scan(&c_cur, &p_eff_buf, &mut self.c1_bar_state, m_fire, dt);
-                let new_dechunks = backend::linear(&c1_bar_all, &model.w_down, m_fire, dt, ks * dl);
+                let c1_bar_all = backend::flagship_c1_ema_scan(&c1_out, &p_eff_buf, &mut self.c1_bar_state, m_fire, ds1);
+                let new_dechunks = backend::linear(&c1_bar_all, &model.w_down, m_fire, ds1, ks * dl);
 
                 let mut dtab = Buf::uninit((1 + m_fire) * ks * dl);
                 dtab.copy_range_from(0, &self.cur_dechunk_slots, 0, ks * dl);
                 dtab.copy_range_from(ks * dl, &new_dechunks, 0, m_fire * ks * dl);
                 self.cur_dechunk_slots.copy_range_from(0, &new_dechunks, (m_fire - 1) * ks * dl, ks * dl);
-                self.trunk_calls += m_fire;
+                self.s1_calls += m_fire;
                 dtab
             } else {
                 let mut dtab = Buf::uninit(ks * dl);
@@ -4099,6 +5664,7 @@ impl FlagshipStreamState {
                     self.byte_hist = pre_draft_snap.byte_hist;
                     self.prev_aux_logits = pre_draft_snap.prev_aux_logits;
                     self.accum = pre_draft_snap.accum;
+                    self.raw_chunk_bits = pre_draft_snap.raw_chunk_bits;
                     self.run_len = pre_draft_snap.run_len;
                     self.s_ema4 = pre_draft_snap.s_ema4;
                     break;
@@ -4213,6 +5779,7 @@ impl FlagshipStreamState {
 
         MemoryDiagnosticSnapshot {
             chunk_boundaries: self.recorded_boundaries.clone(),
+            s2_boundaries: self.recorded_s2_boundaries.clone(),
             mid_utf8_splits: self.recorded_mid_utf8_splits,
             mes_kv_active_keys,
             tpr_states,
@@ -4775,7 +6342,224 @@ pub fn run_verify_args(args: &[String]) {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Asymmetric 2-Stage Multiscale Rigor Gates (Stage-0 Byte -> Stage-1 Mid -> Stage-2 Core MES-MoE)
+    // -------------------------------------------------------------------------
+    {
+        // 2S-Gate 1: Strict Causality across 2-Stage Multiscale hierarchy
+        let cfg2 = FlagshipConfig::small_gradcheck_2stage();
+        let m2_c = FlagshipModel::new(cfg2.clone(), 321);
+        let seq = 96usize;
+        let x1: Vec<usize> = "2階層マルチスケールGalois検証: pub fn multiscale(&mut self) -> f32 { 3.14159 }\n"
+            .as_bytes()
+            .iter()
+            .cycle()
+            .take(seq)
+            .map(|&b| b as usize)
+            .collect();
+        let mut x2 = x1.clone();
+        for t in 48..seq {
+            x2[t] = (x2[t] + 41) & 0x7F;
+        }
+        let lg1 = m2_c.forward_logits(&x1, 1, seq).0.to_vec();
+        let lg2 = m2_c.forward_logits(&x2, 1, seq).0.to_vec();
+        let leak2 = lg1[..48 * VOCAB_PAD]
+            .iter()
+            .zip(&lg2[..48 * VOCAB_PAD])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("  [2S-Gate 1 | 2-Stage Causality]     max_future_leak = {:.3e} (PASS == 0.00e0)", leak2);
+        assert!(leak2 < 1e-6, "2-Stage causality leak detected: {:.3e}", leak2);
+
+        // 2S-Gate 2: Central-Difference Analytical FD Gradcheck across Stage-0, Stage-1 Mid, 4-Slot2, and Stage-2 Core
+        let seq_fd = 36usize;
+        let toks_fd: Vec<usize> = "Multiscale 日本語 Rust 2-Stage MoE! 123456789"
+            .as_bytes()
+            .iter()
+            .take(seq_fd + 1)
+            .map(|&b| b as usize)
+            .collect();
+        let x_fd = &toks_fd[..seq_fd];
+        let y_fd = &toks_fd[1..=seq_fd];
+
+        let mut tr2 = FlagshipTrainer::new(FlagshipModel::new(cfg2.clone(), 888), false, false);
+        tr2.zero_grad();
+        let _ = tr2.forward_backward_accum(x_fd, y_fd, None, 1, seq_fd, 1.0, false);
+
+        let eval_ce2_f64 = |m: &FlagshipModel| -> f64 {
+            let lg = m.forward_logits(x_fd, 1, seq_fd).0.to_vec();
+            let mut sum = 0.0f64;
+            for t in 0..seq_fd {
+                let row = &lg[t * VOCAB_PAD..(t + 1) * VOCAB_PAD];
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = mx + row.iter().map(|&v| ((v as f64) - mx).exp()).sum::<f64>().ln();
+                sum += lse - (row[y_fd[t]] as f64);
+            }
+            sum / (seq_fd as f64)
+        };
+
+        let eps = 5.0e-3f32;
+        let checks2: [(&str, f32, Box<dyn Fn(&mut FlagshipModel, f32)>); 7] = [
+            (
+                "mid_enc.ffn_w2[5]",
+                tr2.g_mid_enc[0].ffn_w2.to_vec()[5],
+                Box::new(|m, d| { let mut v = m.mid_enc_blocks[0].ffn_w2.to_vec(); v[5] += d; m.mid_enc_blocks[0].ffn_w2 = Buf::from_slice(&v); }),
+            ),
+            (
+                "w_up2[9]",
+                tr2.g_w_up2.as_ref().unwrap().to_vec()[9],
+                Box::new(|m, d| { let b = m.w_up2.as_mut().unwrap(); let mut v = b.to_vec(); v[9] += d; *b = Buf::from_slice(&v); }),
+            ),
+            (
+                "core_moe.kv_gloc[1]",
+                tr2.g_trunk[1].kv_gloc.as_ref().unwrap().to_vec()[1],
+                Box::new(|m, d| { let b = m.trunk_blocks[1].kv_gloc.as_mut().unwrap(); let mut v = b.to_vec(); v[1] += d; *b = Buf::from_slice(&v); }),
+            ),
+            (
+                "core_moe.tpr_qaks[2]",
+                tr2.g_trunk[1].tpr_qaks.as_ref().unwrap().to_vec()[2],
+                Box::new(|m, d| { let b = m.trunk_blocks[1].tpr_qaks.as_mut().unwrap(); let mut v = b.to_vec(); v[2] += d; *b = Buf::from_slice(&v); }),
+            ),
+            (
+                "w_down2_4slot[7]",
+                tr2.g_w_down2.as_ref().unwrap().to_vec()[7],
+                Box::new(|m, d| { let b = m.w_down2.as_mut().unwrap(); let mut v = b.to_vec(); v[7] += d; *b = Buf::from_slice(&v); }),
+            ),
+            (
+                "coarse_scale2[3]",
+                tr2.g_coarse_scale2.as_ref().unwrap().to_vec()[3],
+                Box::new(|m, d| { let b = m.coarse_scale2.as_mut().unwrap(); let mut v = b.to_vec(); v[3] += d; *b = Buf::from_slice(&v); }),
+            ),
+            (
+                "mid_dec_moe.r_wfam[2]",
+                tr2.g_mid_dec[1].r_wfam.as_ref().unwrap().to_vec()[2],
+                Box::new(|m, d| { let b = m.mid_dec_blocks[1].r_wfam.as_mut().unwrap(); let mut v = b.to_vec(); v[2] += d; *b = Buf::from_slice(&v); }),
+            ),
+        ];
+
+        let mut max_err2 = 0.0f32;
+        for (name, ana, mutate) in &checks2 {
+            let mut mp = FlagshipModel::new(cfg2.clone(), 888);
+            mutate(&mut mp, eps);
+            let mut mm = FlagshipModel::new(cfg2.clone(), 888);
+            mutate(&mut mm, -eps);
+            let num = ((eval_ce2_f64(&mp) - eval_ce2_f64(&mm)) / (2.0 * eps as f64)) as f32;
+            let abs_err = (ana - num).abs();
+            let err_norm = abs_err / ana.abs().max(num.abs()).max(1.0);
+            max_err2 = max_err2.max(err_norm);
+            println!("    2S-FD {:<21} ana={:+.5e} num={:+.5e} err={:.3e}", name, ana, num, err_norm);
+        }
+        assert!(max_err2 < 1.0e-3, "2-Stage Gradcheck max_err too large: {:.3e}", max_err2);
+        println!("  [2S-Gate 2 | 2-Stage FD Gradcheck]  max_norm_err    = {:.3e} (PASS < 1.0e-3 across 7 multiscale modules)", max_err2);
+
+        // 2S-Gate 3: 2-Stage Checkpointing Exactness (`mid_enc` + `trunk` + `mid_dec`)
+        let seq_ck = 64usize;
+        let x_ck: Vec<usize> = (0..seq_ck).map(|i| b'a' as usize + (i * 11) % 26).collect();
+        let y_ck: Vec<usize> = (0..seq_ck).map(|i| b'a' as usize + (i * 11 + 1) % 26).collect();
+        let mut tr2_full = FlagshipTrainer::new(FlagshipModel::new(cfg2.clone(), 919), true, false);
+        let mut tr2_ckpt = FlagshipTrainer::new(FlagshipModel::new(cfg2.clone(), 919), true, true);
+        tr2_full.zero_grad();
+        tr2_ckpt.zero_grad();
+        let lf2 = tr2_full.forward_backward_accum(&x_ck, &y_ck, None, 1, seq_ck, 1.0, false);
+        let lc2 = tr2_ckpt.forward_backward_accum(&x_ck, &y_ck, None, 1, seq_ck, 1.0, false);
+        let mut g_a = Vec::new();
+        let mut g_b = Vec::new();
+        for mg in &tr2_full.g_mid_enc { mg.collect(&mut g_a); }
+        for tg in &tr2_full.g_trunk { tg.collect(&mut g_a); }
+        for mg in &tr2_full.g_mid_dec { mg.collect(&mut g_a); }
+        for mg in &tr2_ckpt.g_mid_enc { mg.collect(&mut g_b); }
+        for tg in &tr2_ckpt.g_trunk { tg.collect(&mut g_b); }
+        for mg in &tr2_ckpt.g_mid_dec { mg.collect(&mut g_b); }
+        let mut max_gd2 = (lf2 - lc2).abs();
+        for (a, b) in g_a.into_iter().zip(g_b.into_iter()) {
+            for (&u, &v) in a.to_vec().iter().zip(b.to_vec().iter()) {
+                max_gd2 = max_gd2.max((u - v).abs());
+            }
+        }
+        println!("  [2S-Gate 3 | 2-Stage GradCkpt]      max_grad_diff   = {:.3e} (PASS == 0.00e0)", max_gd2);
+        assert!(max_gd2 < 1e-6, "2-Stage grad_ckpt drift: {:.3e}", max_gd2);
+
+        // 2S-Gate 4: GALFLAG1 v2 Save/Load Roundtrip + v1 Backwards-Compat Check
+        let m_v2 = FlagshipModel::new(cfg2.clone(), 2027);
+        let ck2_path = "/tmp/galois_flagship_v2_verify.galois";
+        m_v2.save_weights(ck2_path, 4321, 1.234).expect("save GALFLAG1 v2");
+        let (rel_v2, st_v2, bpb_v2) = FlagshipModel::load_weights(ck2_path).expect("load GALFLAG1 v2");
+        let _ = fs::remove_file(ck2_path);
+        assert_eq!(st_v2, 4321);
+        assert!((bpb_v2 - 1.234).abs() < 1e-9);
+        let lg2_a = m_v2.forward_logits(&x_ck, 1, 64).0.to_vec();
+        let lg2_b = rel_v2.forward_logits(&x_ck, 1, 64).0.to_vec();
+        let diff_v2 = lg2_a.iter().zip(&lg2_b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(diff_v2, 0.0);
+        println!("  [2S-Gate 4 | GALFLAG1 v2 Save/Load] max_logit_diff  = {:.3e} (PASS == 0.00e0)", diff_v2);
+
+        // 2S-Gate 5 & 5b: True O(1) 2-Stage Stream (`step_byte` & `prefill` & `Spec K=4`) vs Parallel `forward_logits`
+        let mut cfg2_s = FlagshipConfig::small_gradcheck_2stage();
+        cfg2_s.use_toll = true;
+        cfg2_s.h1_bits = 1.6;
+        cfg2_s.h2_bits = 2.55; // fires ~25+ Stage-2 super-chunks over 192 bytes (> chunk_kv=16 bank commit!)
+        let m2_s = FlagshipModel::new(cfg2_s, 5151);
+        let sample_str = "Project Galois 2階層非対称マルチスケール検証: Stage0(Byte)->Stage1(Mid)->Stage2(Core MES-MoE) 🚀✨ ";
+        let mut toks2: Vec<usize> = Vec::new();
+        while toks2.len() < 192 {
+            toks2.extend(sample_str.as_bytes().iter().map(|&b| b as usize));
+        }
+        toks2.truncate(192);
+
+        let (lg2_par_b, _) = m2_s.forward_logits(&toks2, 1, 192);
+        let lg2_par = lg2_par_b.to_vec();
+        let mut st2 = FlagshipStreamState::new(&m2_s);
+        let mut max_diff2 = 0.0f32;
+        for (t, &tok) in toks2.iter().enumerate() {
+            let (lg_step, _) = st2.step_byte(&m2_s, tok);
+            let ref_slice = &lg2_par[t * VOCAB_PAD..(t + 1) * VOCAB_PAD];
+            for j in 0..VOCAB_PAD {
+                max_diff2 = max_diff2.max((lg_step[j] - ref_slice[j]).abs());
+            }
+        }
+        let s1_skip = 100.0 * (1.0 - (st2.s1_calls as f64) / (st2.byte_steps as f64));
+        let s2_skip = 100.0 * (1.0 - (st2.trunk_calls as f64) / (st2.byte_steps as f64));
+        println!(
+            "  [2S-Gate 5 | 2-Stage O(1) vs Par]   max_logit_diff  = {:.3e} | S1 {}/{} ({:.1}% skip), Core {}/{} ({:.1}% skip, PASS)",
+            max_diff2, st2.s1_calls, st2.byte_steps, s1_skip, st2.trunk_calls, st2.byte_steps, s2_skip
+        );
+        assert!(max_diff2 < 2.5e-3, "2-Stage O(1) streaming mismatch vs parallel forward: {:.3e}", max_diff2);
+
+        let mut st2_pf = FlagshipStreamState::new(&m2_s);
+        let lg2_pf = st2_pf.prefill(&m2_s, &toks2);
+        let ref2_last = &lg2_par[191 * VOCAB_PAD..192 * VOCAB_PAD];
+        let pf_diff2 = lg2_pf.iter().zip(ref2_last).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(pf_diff2 < 2.5e-3, "2-Stage fast prefill mismatch vs parallel forward: {:.3e}", pf_diff2);
+
+        let mut sp1 = FlagshipStreamState::new(&m2_s);
+        let il1 = sp1.prefill(&m2_s, &toks2[..64]);
+        let mut rg1 = Rng::new(8888);
+        let (o1, _) = sp1.generate_speculative(&m2_s, &il1, 96, 1, 0.0, 0.90, 1.06, false, false, false, &mut rg1, |_| {});
+
+        let mut sp4 = FlagshipStreamState::new(&m2_s);
+        let il4 = sp4.prefill(&m2_s, &toks2[..64]);
+        let mut rg4 = Rng::new(8888);
+        let (o4, sp2_stats) = sp4.generate_speculative(&m2_s, &il4, 96, 4, 0.0, 0.90, 1.06, false, false, false, &mut rg4, |_| {});
+        assert_eq!(o1, o4, "2-Stage Speculative K=4 diverged from K=1!");
+        println!(
+            "  [2S-Gate 5b| 2-Stage Prefill & K=4] prefill_diff    = {:.3e} | K=1 == K=4 EXACT ({} B, {} dec batches, PASS)",
+            pf_diff2, o4.len(), sp2_stats.dec_batches
+        );
+    }
+
+    // Print Modal 3.5B Flagship Architectural Spec Summary (zero GPU alloc)
+    {
+        let cfg35 = FlagshipConfig::from_tier("3.5b");
+        let st35_mib = cfg35.constant_state_bytes() as f64 / (1024.0 * 1024.0);
+        println!(
+            "  [Spec Tier | 3.5B Modal Flagship]   Stage0(d={}, 1+{}L) -> Stage1(d={}, {}+{}L) -> Stage2(d={}, {}L Core MES-MoE) | O(1) State={:.2} MiB",
+            cfg35.d_local, cfg35.n_dec, cfg35.d_mid, cfg35.mid_enc_is_moe.len(), cfg35.mid_dec_is_moe.len(),
+            cfg35.d_trunk, cfg35.layer_is_moe.len(), st35_mib
+        );
+    }
+
     backend::set_tf32(true);
+    backend::clear_pool();
 
     if skip_scale {
         println!("  [Gate 6 | Skipped via --skip-scale while active GPU training holds VRAM]");
@@ -4783,8 +6567,9 @@ pub fn run_verify_args(args: &[String]) {
         return;
     }
 
-    // 6. Live RTX 5060 Ti 16GB Scale-Fit Verification for BOTH `255m` AND `500m` Tiers!
-    for tier in ["255m", "500m"] {
+    // 6. Live RTX 5060 Ti 16GB Scale-Fit Verification for `255m`, `500m`, AND 2-Stage Multiscale `1b` (~1.01B)!
+    for tier in ["255m", "500m", "1b"] {
+        backend::clear_pool();
         let cfg = FlagshipConfig::from_tier(tier);
         let state_mib = cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0);
         let t0 = Instant::now();
@@ -4792,7 +6577,7 @@ pub fn run_verify_args(args: &[String]) {
         let n_params = tr.model.num_params();
         let trunk_pct = 100.0 * (tr.model.trunk_params() as f64) / (n_params as f64);
 
-        let bsz = if tier == "500m" { 2usize } else { 4usize };
+        let bsz = if tier == "500m" || tier == "1b" { 2usize } else { 4usize };
         let seq = 1024usize;
         let x: Vec<usize> = (0..bsz * seq).map(|i| 32 + (i * 17) % 90).collect();
         let y: Vec<usize> = (0..bsz * seq).map(|i| 32 + (i * 17 + 1) % 90).collect();
@@ -4812,14 +6597,19 @@ pub fn run_verify_args(args: &[String]) {
         backend::sync();
         let dt_s = ts.elapsed().as_secs_f64() / 2.0;
         let kb_s = ((bsz * seq) as f64 / 1024.0) / dt_s;
+        let chunk_info = if tr.model.cfg.is_multiscale() {
+            format!("c1={:.1}B c2={:.1}B", tr.last_c1_bytes, tr.last_c2_bytes)
+        } else {
+            format!("c1={:.1}B", tr.last_c1_bytes)
+        };
         println!(
-            "  [Gate 6 | {:<4} CUDA Train Fit]     {:>6.2}M (Trunk {:>4.1}%) | O(1) State={:>5.2} MiB | B={}x{} -> {:>5.1} KB/s ({:.2}s/step, init+run {:.1}s)",
-            tier.to_uppercase(), n_params as f64 / 1e6, trunk_pct, state_mib, bsz, seq, kb_s, dt_s, t0.elapsed().as_secs_f64()
+            "  [Gate 6 | {:<4} CUDA Train Fit]     {:>7.2}M (Core {:>4.1}%, {}) | O(1) State={:>5.2} MiB | B={}x{} -> {:>5.1} KB/s ({:.2}s/step, {:.1}s)",
+            tier.to_uppercase(), n_params as f64 / 1e6, trunk_pct, chunk_info, state_mib, bsz, seq, kb_s, dt_s, t0.elapsed().as_secs_f64()
         );
         drop(tr);
-        backend::sync();
+        backend::clear_pool();
     }
-    println!("  ALL 6 RIGOR & SCALE GATES PASSED!");
+    println!("  ALL 1-STAGE & 2-STAGE RIGOR & 1.0B SCALE GATES PASSED!");
 }
 
 // =============================================================================
@@ -5081,19 +6871,27 @@ pub fn run_pretrain(args: &[String]) {
         (FlagshipModel::new(FlagshipConfig::from_tier(&tier), 42), 0, 99.0)
     };
 
-    let is_500 = model.cfg.d_trunk >= 1536;
+    let is_large = model.cfg.d_trunk >= 1536 || model.cfg.is_multiscale();
     let use_ckpt = if args.iter().any(|a| a == "--no-grad-ckpt") {
         false
     } else if args.iter().any(|a| a == "--grad-ckpt") {
         true
     } else {
-        is_500
+        is_large
     };
     if batch == 0 {
-        batch = if is_500 { 2 } else { 4 };
+        batch = if model.cfg.d_trunk >= 1536 { 2 } else { 4 };
     }
     if lr <= 0.0 {
-        lr = if is_500 { 3.2e-4 } else { 4.2e-4 };
+        lr = if model.cfg.d_trunk >= 2560 {
+            2.2e-4
+        } else if model.cfg.d_trunk >= 1792 {
+            2.8e-4
+        } else if model.cfg.d_trunk >= 1536 {
+            3.2e-4
+        } else {
+            4.2e-4
+        };
     }
 
     let n_params = model.num_params();
@@ -5212,10 +7010,15 @@ pub fn run_pretrain(args: &[String]) {
             backend::sync();
             let kb_s = (bytes_processed as f64 / 1024.0) / now_s.max(1e-6);
             let gates = tr.model.avg_expert_gates();
+            let chunk_str = if tr.model.cfg.is_multiscale() {
+                format!("c1={:.2}B c2={:.2}B", tr.last_c1_bytes, tr.last_c2_bytes)
+            } else {
+                format!("chunk={:.2}B", tr.last_c1_bytes)
+            };
             println!(
-                "  [step {:>5} | {:>5.1}m | {:>6.1} MB | {:>5.1} KB/s] train_bpb={:.4} (ema={:.4}) | lr={:.2e} gn={:.2} | chunk={:.2}B | MoE=[KV {:.0}/{:.0}% TPR {:.0}/{:.0}%]",
+                "  [step {:>5} | {:>5.1}m | {:>6.1} MB | {:>5.1} KB/s] train_bpb={:.4} (ema={:.4}) | lr={:.2e} gn={:.2} | {} | MoE=[KV {:.0}/{:.0}% TPR {:.0}/{:.0}%]",
                 tr.step, now_s / 60.0, bytes_processed as f64 / 1e6, kb_s,
-                train_bpb, ema_bpb, cur_lr, gnorm, tr.last_c1_bytes,
+                train_bpb, ema_bpb, cur_lr, gnorm, chunk_str,
                 gates[0] * 100.0, gates[1] * 100.0, gates[2] * 100.0, gates[3] * 100.0
             );
             let _ = io::stdout().flush();
@@ -5787,6 +7590,7 @@ pub fn run_bench_decode(args: &[String]) {
 
     // 2. Measure 1-Byte GPU-Resident Decode (`spec_k = 1`, `temp = 0.0`)
     let mut r1 = Rng::new(42);
+    let m1_0 = st_1.s1_calls;
     let c1_0 = st_1.trunk_calls;
     let s1_0 = st_1.byte_steps;
     let t_d1 = Instant::now();
@@ -5794,7 +7598,9 @@ pub fn run_bench_decode(args: &[String]) {
     backend::sync();
     let d1_s = t_d1.elapsed().as_secs_f64().max(1e-6);
     let bps_1 = (out_1.len() as f64) / d1_s;
-    let skip_1 = 100.0 * (1.0 - (st_1.trunk_calls - c1_0) as f64 / ((st_1.byte_steps - s1_0).max(1) as f64));
+    let gen_steps_1 = (st_1.byte_steps - s1_0).max(1) as f64;
+    let skip_s1 = 100.0 * (1.0 - (st_1.s1_calls - m1_0) as f64 / gen_steps_1);
+    let skip_1 = 100.0 * (1.0 - (st_1.trunk_calls - c1_0) as f64 / gen_steps_1);
 
     // 3. Measure Multi-Byte Intra-Chunk Speculative Decode (`spec_k = K`, `temp = 0.0`)
     let mut st_k = FlagshipStreamState::new(&model);
@@ -5820,7 +7626,11 @@ pub fn run_bench_decode(args: &[String]) {
         model.cfg.tier_name.to_uppercase(), n_params as f64 / 1e6, state_mib
     );
     println!("  Prompt Prefill ({} B)         : {:>8.1} KB/s ({:.2} ms)", p_toks.len(), pf_kbs, pf_s * 1e3);
-    println!("  GPU-Resident 1-Byte (K=1)      : {:>8.1} B/s  (Trunk skip {:.1}%)", bps_1, skip_1);
+    if model.cfg.is_multiscale() {
+        println!("  GPU-Resident 1-Byte (K=1)      : {:>8.1} B/s  (Stage-1 skip {:.1}% | Core Stage-2 skip {:.1}%)", bps_1, skip_s1, skip_1);
+    } else {
+        println!("  GPU-Resident 1-Byte (K=1)      : {:>8.1} B/s  (Trunk skip {:.1}%)", bps_1, skip_1);
+    }
     println!(
         "  GPU-Resident + Speculative K={}: {:>8.1} B/s  ({:.2}x vs K=1 | draft acc {:.1}% | EXACT match)",
         spec_k, bps_k, bps_k / bps_1.max(1e-6), acc_pct
@@ -5960,6 +7770,7 @@ pub fn run_shift_bench(args: &[String]) {
     for (p_label, p_str) in &prefixes {
         let p_len = p_str.len();
         let mut resync_sum = 0.0f64;
+        let mut s2_resync_sum = 0.0f64;
         let mut lag_sum = 0.0f64;
         let mut kv_cos_sum = 0.0f64;
         let mut tpr_cos_sum = 0.0f64;
@@ -6048,6 +7859,21 @@ pub fn run_shift_bench(args: &[String]) {
             };
 
             resync_sum += resync_pct;
+            if model.cfg.is_multiscale() {
+                let sh_s2: Vec<usize> = snap_s
+                    .s2_boundaries
+                    .iter()
+                    .filter_map(|&b| if b >= p_len { Some(b - p_len) } else { None })
+                    .collect();
+                let orig_s2_post: Vec<usize> = snap_o.s2_boundaries.iter().copied().filter(|&b| b >= 96).collect();
+                let hit_s2 = orig_s2_post.iter().filter(|&&b| sh_s2.binary_search(&b).is_ok()).count();
+                let s2_pct = if orig_s2_post.is_empty() {
+                    100.0
+                } else {
+                    100.0 * (hit_s2 as f64) / (orig_s2_post.len() as f64)
+                };
+                s2_resync_sum += s2_pct;
+            }
             lag_sum += first_lock_byte.min(orig_bytes.len()) as f64;
             kv_cos_sum += best_match_bank_key_cosine(&snap_o.mes_kv_active_keys, &snap_s.mes_kv_active_keys);
 
@@ -6083,10 +7909,17 @@ pub fn run_shift_bench(args: &[String]) {
             "    Fixed-24B  (PixelOmni-style): Re-Sync={:>6.2}% | Mid-UTF8 Splits={}",
             fix24_resync_sum / 3.0, fix24_splits
         );
-        println!(
-            "    ICENet v2 x MES-MoE (Ours)  : Re-Sync={:>6.2}% (lock lag {:.1} B) | Mid-UTF8 Splits={} | MES-KV Key Cos={:.4} | DTPR-H Cos={:.4} | Tail Top-1 Agree={:.1}%",
-            resync_sum / 3.0, lag_sum / 3.0, ice_splits, kv_cos_sum / 3.0, tpr_cos_sum / 3.0, tail_agree_sum / 3.0
-        );
+        if model.cfg.is_multiscale() {
+            println!(
+                "    2-Stage Galois (Ours)       : S1 Re-Sync={:>6.2}% (lag {:.1} B) | S2 Super-Chunk Re-Sync={:>6.2}% | Mid-UTF8 Splits={} | MES-KV Cos={:.4} | DTPR-H Cos={:.4} | Tail Agree={:.1}%",
+                resync_sum / 3.0, lag_sum / 3.0, s2_resync_sum / 3.0, ice_splits, kv_cos_sum / 3.0, tpr_cos_sum / 3.0, tail_agree_sum / 3.0
+            );
+        } else {
+            println!(
+                "    ICENet v2 x MES-MoE (Ours)  : Re-Sync={:>6.2}% (lock lag {:.1} B) | Mid-UTF8 Splits={} | MES-KV Key Cos={:.4} | DTPR-H Cos={:.4} | Tail Top-1 Agree={:.1}%",
+                resync_sum / 3.0, lag_sum / 3.0, ice_splits, kv_cos_sum / 3.0, tpr_cos_sum / 3.0, tail_agree_sum / 3.0
+            );
+        }
     }
 
     // Post-Hoc Elastic Slot Scaling Check (`base_cap` -> `elastic_cap`)

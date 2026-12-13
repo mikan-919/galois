@@ -16,8 +16,10 @@
 extern cublasHandle_t g_cublas;
 extern int g_use_fast_gemm; // 1 = BF16 Tensor Core, 0 = strict IEEE FP32
 extern uint64_t g_wcache_epoch;
+extern size_t g_live_pool_bytes;
 
 cublasHandle_t get_cublas();
+extern "C" void galois_cuda_fast_train_clear_cache(void);
 
 // Zero-sync slab device memory pool & pinned host ring arena (defined in kernels/common.cu)
 void* pool_alloc(size_t bytes);
