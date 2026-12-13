@@ -1,8 +1,11 @@
 *.ckpt
 *.ckpt.tmp
+*.galois
+*.galois.tmp
 *.csv
 *.log
 checkpoints_8h/
+checkpoints_flagship/
 data
 grid_logs
 logs_8h/

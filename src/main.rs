@@ -10,6 +10,7 @@ mod data;
 mod deltastream_v11;
 mod ffn_grid;
 mod galois_engram;
+mod galois_flagship;
 mod galois_hnet;
 mod galois_omega;
 mod gga_bench;
@@ -1568,6 +1569,8 @@ fn main() {
             "omega" | "galois-omega" | "all5" => { galois_omega::run_cli(&args[2..]); return; }
             "hnet-sweet4" | "sweet4" => { hnet_sweet4::run_cli(&args[2..]); return; }
             "icenet" | "ice-net" => { icenet::run_cli(&args[2..]); return; }
+            "flagship" | "ice-moe" => { galois_flagship::run_cli(&args[2..]); return; }
+            "chat" => { galois_flagship::run_chat_cli(&args[2..]); return; }
             _ => {}
         }
     }
