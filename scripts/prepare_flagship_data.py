@@ -323,21 +323,21 @@ def main():
             f.write(cd_tr_txt.encode("utf-8"))
         print(f"  [Code Corpus] train={len(cd_tr_txt.encode('utf-8'))/1e6:.2f} MB | val={len(cd_val_txt.encode('utf-8'))/1e6:.2f} MB ({len(code_docs)} files)")
 
-    # 4. Galois Architectural Identity Q&A pairs
-    identity_pairs = [
-        (
-            "あなたは誰ですか？どんな仕組みで動いていますか？",
-            "私は Project Galois で開発されたトークナイザ不要・定数メモリ O(1) の言語モデルです。ICENet v2 の8状態 UTF-8 DFA と MDL 動的チャンク外殻に、MES-MoE の4エキスパート異種メモリ（NoPE MES-KV スロットバンク×2 ＋ Householder DTPR-H×2）を統合しており、どれだけ長い文脈でも状態メモリが一定のまま日本語・英語・Rustコードを生成できます。",
-        ),
-        (
-            "What architecture are you based on?",
-            "I am a tokenizer-free O(1)-memory language model built in Project Galois using zero-dependency Rust and custom CUDA kernels. I combine ICENet v2's 8-state UTF-8 DFA, MDL Compute-Toll dynamic chunking, and 4-Slot dechunking outer shell with MES-MoE's bank-free 4-expert heterogeneous memory trunk (Pure-NoPE MES-KV x2 + QAKS Householder DTPR-H x2).",
-        ),
-        (
-            "なぜトークナイザ（BPE）を使わずに高速に推論できるのですか？",
-            "生のUTF-8バイト列を8状態DFAで文字境界を保ったままMDLルータで平均4〜5バイトの情報量チャンクに束ねて中枢トランクを実行し、チャンク途中の約75〜88%のバイトでは20層のトランク計算を丸ごとスキップして軽量な4-Slot外殻デコーダだけで次バイトを出力するためです。",
-        ),
-    ]
+    # 4. Optional human-authored identity Q&A pairs (`data/flagship/custom_identity.jsonl`, empty by default;
+    #    zero AI-generated synthetic pairs included so Stage-2 SFT remains 100% pure open-dataset data).
+    identity_pairs = []
+    custom_id_path = os.path.join(OUT_DIR, "custom_identity.jsonl")
+    if os.path.exists(custom_id_path):
+        with open(custom_id_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                p = str(obj.get("prompt") or "").strip()
+                r = str(obj.get("response") or "").strip()
+                if p and r:
+                    identity_pairs.append((p, r))
 
     if not curate_only:
         for _ in range(25):
