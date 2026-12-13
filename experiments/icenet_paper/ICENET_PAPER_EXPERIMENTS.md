@@ -1,6 +1,6 @@
 # ICENet Standalone Paper: Unified Architecture & Experimental Verification Report
 
-- **Published Preprint**: `paper/icenet.pdf` (`paper/icenet.tex`), Zenodo DOI [`10.5281/zenodo.25141388`](https://doi.org/10.5281/zenodo.25141388)
+- **Published Preprint**: `paper/icenet.pdf` (`paper/icenet.tex`), Zenodo DOI [`10.5281/zenodo.25142663`](https://doi.org/10.5281/zenodo.25142663)
 - **Implementation**: `src/icenet.rs`, `src/bin/icenet_runner.rs`
 - **Artifacts**:
   - `experiments/icenet_paper/exp1_chunking_noise.json`

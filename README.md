@@ -1,6 +1,6 @@
 # Project Galois (`galois-rs`) — Constant-Memory Sequence Architectures in Zero-Crate Rust + Custom CUDA
 
-[![ICENet DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25141388.svg)](https://doi.org/10.5281/zenodo.25141388)
+[![ICENet DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25142663.svg)](https://doi.org/10.5281/zenodo.25142663)
 [![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
 [![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
@@ -8,7 +8,7 @@
 
 | Submodule | Focus & Core Mechanism | Runtime State | Verified Scale | Paper & Artifacts |
 | :--- | :--- | :---: | :---: | :--- |
-| **[III. ICENet](#submodule-iii-icenet-tokenizer-free-o1-byte-level-lm)** | Tokenizer-free UTF-8 DFA + MDL `ICENet-Toll` + $O(1)$ `[SWA, QAKS DTPR-H, MES-KV]` Trunk + 4-Slot Dechunking | `1.44–11.28 MiB` (`15.1×–50.4×` < BPE) | `37.5M → 260M` (`58.8 MB` EN/JA/Rust/CUDA) | [PDF](paper/icenet.pdf) · [TeX](paper/icenet.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25141388) · [Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md) |
+| **[III. ICENet](#submodule-iii-icenet-tokenizer-free-o1-byte-level-lm)** | Tokenizer-free UTF-8 DFA + MDL `ICENet-Toll` + $O(1)$ `[SWA, QAKS DTPR-H, MES-KV]` Trunk + 4-Slot Dechunking | `1.44–11.28 MiB` (`15.1×–50.4×` < BPE) | `37.5M → 260M` (`58.8 MB` EN/JA/Rust/CUDA) | [PDF](paper/icenet.pdf) · [TeX](paper/icenet.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25142663) · [Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md) |
 | **[II. MES-MoE](#submodule-ii-mes-moe-heterogeneous-kv--householder-tpr-routing)** | 4-Expert CUDA Router over `[NoPE MES-KV ×2, Pure DTPR-H ×2]` + Tied-Key Shared-Bank Looped `Z`-Core | `6.06–7.64 MB` @ `128K` | `50.7M` (`32K` prefill, `64×` extrap, $S_3$, MQAR) | [PDF](paper/mes_moe.pdf) · [TeX](paper/mes_moe.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25129971) · [Ablations](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md) |
 | **[I. MES-KV](#submodule-i-mes-kv-explicit-softmax-eviction-slot-banks)** | Shared Query-Aligned Key-Shift + Fixed-Capacity NoPE Eviction Slot Bank + `SMEM64` Rewind Kernels | `5.00–8.00 MB` @ `128K` (`-99.8%`) | `38M` (`16×` MQAR extrap, `32K` prefill, `38M–3B` CLI) | [PDF](paper/mes_kv.pdf) · [TeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605) |
 
@@ -18,7 +18,7 @@ All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 506
 
 ## Submodule III: ICENet (Tokenizer-Free $O(1)$ Byte-Level LM)
 
-**ICENet (*Iso-information Causal Elastic Network*)** ([`10.5281/zenodo.25141388`](https://doi.org/10.5281/zenodo.25141388), `src/icenet.rs`, `src/bin/icenet_runner.rs`) resolves four failure modes of static BPE tokenizers and dynamic byte-patching architectures — **mid-codepoint UTF-8 fractures**, the **entropy-routing noise-explosion paradox** (`99.95%` Trunk invocations on incompressible binary/Base64), **$O(M^2)$ Trunk KV growth**, and **cold-router bootstrapping collapse** when scaling the Trunk past `90%` of total parameters:
+**ICENet (*Iso-information Causal Elastic Network*)** ([`10.5281/zenodo.25142663`](https://doi.org/10.5281/zenodo.25142663), `src/icenet.rs`, `src/bin/icenet_runner.rs`) resolves four failure modes of static BPE tokenizers and dynamic byte-patching architectures — **mid-codepoint UTF-8 fractures**, the **entropy-routing noise-explosion paradox** (`99.95%` Trunk invocations on incompressible binary/Base64), **$O(M^2)$ Trunk KV growth**, and **cold-router bootstrapping collapse** when scaling the Trunk past `90%` of total parameters:
 
 - **Core Architecture**:
   1. **8-State RFC-3629 `Utf8Dfa` & Iso-Information Causal Routing**: Adapts the 8-state UTF-8 transition table and sampling logit mask of **SummerAIO Research's [`PixelOmni`](https://github.com/Summer110622/PixelOmni)** (`pixel_omni/omni.py:_utf8_transitions`), extending its ground-state invariant ($\sigma_t = 0$) into a fault-recovering dynamic chunk-boundary router gate over causal local byte surprisal $\sum H^{\mathrm{loc}}_t \ge H^*$ from a parameter-amortized `384d` byte shell (`FactorEngram` + `2× LocalSWA(64)`, shrinking to `7.9%` of parameters at `260M`) — eliminating mid-character cuts (`2,327 -> 0`) and masking illegal continuation bytes during generation (`0 / 6,144` `U+FFFD` across `T ∈ {0.8, 1.0, 1.5}`).
@@ -167,8 +167,8 @@ cargo build --release --features cuda
   title        = {ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling},
   year         = {2026},
   publisher    = {Zenodo},
-  doi          = {10.5281/zenodo.25141388},
-  url          = {https://doi.org/10.5281/zenodo.25141388}
+  doi          = {10.5281/zenodo.25142663},
+  url          = {https://doi.org/10.5281/zenodo.25142663}
 }
 
 @misc{mikan919_2026_mesmoe,
