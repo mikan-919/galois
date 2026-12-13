@@ -3,7 +3,7 @@ name = "galois"
 version = "0.1.0"
 edition = "2021"
 default-run = "galois"
-description = "Project Galois (TPR + MES-KV + MLA) in pure Rust + custom CUDA kernels (zero crate dependencies)"
+description = "Project Galois: zero-dependency Rust + custom CUDA C++ R&D engine for O(1)-memory language models (ICENet, MES-MoE, MES-KV)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mikan-919/galois"
 

@@ -4,43 +4,54 @@
 [![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
 [![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
-**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for constant-memory ($O(1)$-state) language models, housing modular sequence-modeling submodules and reproducible RTX 5060 Ti benchmarks:
+**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for strictly constant-memory ($O(1)$-state) language models. Built from scratch on `std` + `nvcc` FFI with analytic backward kernels and IEEE FP32 finite-difference rigor gates, `galois-rs` serves as the unified engine behind three standalone published preprints:
 
-> **Published Preprints:**
-> - **ICENet (Dec 2026):** [ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling (PDF)](paper/icenet.pdf) ([LaTeX](paper/icenet.tex) · [Zenodo `10.5281/zenodo.25141388`](https://doi.org/10.5281/zenodo.25141388) · [Experiment Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md))
-> - **MES-MoE (Dec 2026):** [MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models (PDF)](paper/mes_moe.pdf) ([LaTeX](paper/mes_moe.tex) · [Zenodo `10.5281/zenodo.25129971`](https://doi.org/10.5281/zenodo.25129971) · [Ablation Report](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md))
-> - **MES-KV (Dec 2026):** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex) · [Zenodo `10.5281/zenodo.25060605`](https://doi.org/10.5281/zenodo.25060605))
-> - **License:** MIT OR Apache-2.0
+| Submodule | Focus & Core Mechanism | Runtime State | Verified Scale | Paper & Artifacts |
+| :--- | :--- | :---: | :---: | :--- |
+| **[III. ICENet](#submodule-iii-icenet-tokenizer-free-o1-byte-level-lm)** | Tokenizer-free UTF-8 DFA + MDL `ICENet-Toll` + $O(1)$ `[SWA, QAKS DTPR-H, MES-KV]` Trunk + 4-Slot Dechunking | `1.44–11.28 MiB` (`15.1×–50.4×` < BPE) | `37.5M → 260M` (`58.8 MB` EN/JA/Rust/CUDA) | [PDF](paper/icenet.pdf) · [TeX](paper/icenet.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25141388) · [Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md) |
+| **[II. MES-MoE](#submodule-ii-mes-moe-heterogeneous-kv--householder-tpr-routing)** | 4-Expert CUDA Router over `[NoPE MES-KV ×2, Pure DTPR-H ×2]` + Tied-Key Shared-Bank Looped `Z`-Core | `6.06–7.64 MB` @ `128K` | `50.7M` (`32K` prefill, `64×` extrap, $S_3$, MQAR) | [PDF](paper/mes_moe.pdf) · [TeX](paper/mes_moe.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25129971) · [Ablations](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md) |
+| **[I. MES-KV](#submodule-i-mes-kv-explicit-softmax-eviction-slot-banks)** | Shared Query-Aligned Key-Shift + Fixed-Capacity NoPE Eviction Slot Bank + `SMEM64` Rewind Kernels | `5.00–8.00 MB` @ `128K` (`-99.8%`) | `38M` (`16×` MQAR extrap, `32K` prefill, `38M–3B` CLI) | [PDF](paper/mes_kv.pdf) · [TeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605) |
 
-All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`), a 58.8 MB non-repeating multilingual + Rust/CUDA scaling corpus, and synthetic associative recall / algebraic state-tracking benchmarks.
+All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, CUDA 13.5)** with `0%` background GPU utilization verified prior to timed runs. Licensed under **MIT OR Apache-2.0**.
 
 ---
 
-## Submodule III: ICENet (`Utf8Dfa` + MDL `ICENet-Toll` + $O(1)$ Hybrid Trunk + 4-Slot Sub-Chunk Dechunking)
+## Submodule III: ICENet (Tokenizer-Free $O(1)$ Byte-Level LM)
 
-Resolves four structural failure modes of static BPE and dynamic byte-patching models — **mid-codepoint UTF-8 fractures**, the **entropy-routing noise-explosion paradox** (`99.95%` Trunk invocations on incompressible binary/Base64), **$O(M^2)$ Trunk KV growth**, and **cold-router bootstrapping collapse** (`>90%` Trunk parameter share):
+**ICENet (*Iso-information Causal Elastic Network*)** ([`10.5281/zenodo.25141388`](https://doi.org/10.5281/zenodo.25141388), `src/icenet.rs`, `src/bin/icenet_runner.rs`) resolves four failure modes of static BPE tokenizers and dynamic byte-patching architectures — **mid-codepoint UTF-8 fractures**, the **entropy-routing noise-explosion paradox** (`99.95%` Trunk invocations on incompressible binary/Base64), **$O(M^2)$ Trunk KV growth**, and **cold-router bootstrapping collapse** when scaling the Trunk past `90%` of total parameters:
 
-- **Architecture (`src/icenet.rs`, `src/bin/icenet_runner.rs`)**: Pairs a parameter-amortized `384d` byte shell (`FactorEngram` + `2× LocalSWA(64)`, shrinking to `7.9%` of params at `260M`) with an exact 8-state RFC-3629 **`Utf8Dfa`**, an **MDL Uniform-Capped Compute-Toll (`ICENet-Toll`, $H_0 = 5.6\text{ bits}$)**, a strictly $O(1)$-memory **`[SWA(256), Dyn-SwiGLU QAKS-R1Only DTPR-H, SWA(128) ∪ NoPE MES-KV(64)]`** Trunk, **Decoupled Router Warmup**, and **4-Slot Sub-Chunk Dechunking (`W_down: d_trk -> 4 × 384d`)** with exact 1-byte Trunk-skipping streaming decode.
-- **Headline RTX 5060 Ti Results (`galois icenet verify` / `icenet_runner`)**:
-  - **Zero UTF-8 Fractures & `2.06×` Trunk-Skipping Streaming Decode**: Eliminates all mid-UTF-8 cuts (`2,327 -> 0` in training; **`0 / 6,144` `U+FFFD`** across `T ∈ {0.8, 1.0, 1.5}` vs. `2–122` unmasked), matches parallel logits to `2.86e-6` (`2.98e-7` with 4-Slot+2Dec), and skips **`72.2%`** of Trunk calls (`350.2 -> 722.3 B/s`).
-  - **MDL Noise Immunity & $O(1)$ Equivalence**: Cuts wasted Trunk calls on binary/Base64 noise from `99.95%` (`Raw-Entropy`) to **`8.58%–12.20%`** (`+16.6%` to `+28.7%` faster on 30%-noisy streams), and matches $O(M^2)$ `FullCausal+DTPR` convergence to **`0.0000 BPB`** at `240s` (`1.7685` vs. `1.7685`, Japanese **`-0.1513 BPB`** vs. `BPE-32K`) in a strictly constant **`1.44 MiB`** state+KV footprint at `37.4M` (**`50.4×` smaller** than `BPE-32K` `72.64 MiB` at `T = 16K`).
-  - **3-Point Iso-Parameter Scaling Laws (`37.5M -> 102M -> 260M`, `58.8 MB` Non-Repeating EN + JA + Rust/CUDA Corpus)**:
-    - **Unbroken `2.80 MB` Iso-Data Superiority**: **`-0.1334 BPB`** at `37.5M` (`2.0394` vs. `2.1728`), **`-0.1221 BPB`** at `102M` (`102.8M ICENet-1` `1.9681` beats `2.53×` larger `260.3M BPE-32K` `2.0692` by **`-0.1011 BPB`**; `96.8M ICENet-v2 4-Slot` `1.9784` sweeps all 4 domains including Japanese `2.1044 < 2.1162`), and **`-0.0946 BPB`** at `260M` (`261.6M ICENet-4Slot` **`1.9746`** vs. `260.3M BPE-32K` `2.0692`, **`-0.1976 BPB` on Rust+CUDA** `1.5459` vs. `1.7435`, in **`15.1×` smaller** `8K` state+KV `11.28` vs. `170.16 MiB`).
-    - **Scale-Adaptive Patch Growth vs. 2-Stage Hourglass**: At `260M`, 1-stage `ICENet-Adapt` (`246.6M`, `H* = 6.1b + 4-Slot`) boosts throughput **`+34.5%`** (`9.7 -> 13.0 KB/s`), narrows the `180s` short-window Wall-Clock gap `>2.3×` (`2.0793` vs. `2.0622`, winning `EN` and `Rust+CUDA` inside `180s`), and outperforms 2-stage Symmetric Hourglass (`M1 -> M2 -> M1`, `13.2 KB/s`) by **`-0.1702 BPB`** (`2.0491` vs. `2.2193`) by avoiding causal macro-boundary lag.
+- **Core Architecture**:
+  1. **8-State RFC-3629 `Utf8Dfa` & Iso-Information Causal Routing**: Accumulates causal local byte surprisal $\sum H^{\mathrm{loc}}_t \ge H^*$ from a parameter-amortized `384d` byte shell (`FactorEngram` + `2× LocalSWA(64)`, shrinking to `7.9%` of parameters at `260M`) and restricts chunk closures to exact Unicode codepoint boundaries ($\sigma_t = 0$), eliminating mid-character cuts (`2,327 -> 0`) and masking illegal continuation bytes during generation (`0 / 6,144` `U+FFFD` across `T ∈ {0.8, 1.0, 1.5}`).
+  2. **MDL Uniform-Capped Compute-Toll (`ICENet-Toll`, $H_0 = 5.6\text{ bits}$)**: Caps local reference surprisal at an incompressible uniform ceiling so out-of-domain binary/Base64 spans coalesce into `6.5–14.2 B` chunks, eliminating **`87.8%–91.4%`** of wasted Trunk calls (`99.95% -> 8.58%`) and speeding up 30%-noisy training by `+16.6%` to `+28.7%`.
+  3. **Strictly $O(1)$ Hybrid Trunk & Decoupled Router Warmup**: Repeats `[SWA(256), Dyn-SwiGLU QAKS-R1Only DTPR-H, SWA(128) ∪ NoPE MES-KV(64)]` triads (`0.0000 BPB` convergence gap vs. $O(M^2)$ `FullCausal+DTPR` at `240s`: `1.7685` vs. `1.7685`, Japanese **`-0.1513 BPB`** vs. `BPE-32K`) in **`1.44 MiB`** constant state+KV at `37.4M` (**`50.4×` smaller** than `BPE-32K` `72.64 MiB` at `16K`), with scale-invariant unit-clipped auxiliary router warmup (`with_decoupled_aux`).
+  4. **4-Slot Sub-Chunk Dechunking (`W_down: d_trk -> 4 × 384d`) & `2.06×` Trunk-Skipping Decode**: Projects each Trunk vector to 4 offset-specialized byte slots aligned 1-to-1 with 1–4 byte UTF-8 codepoints (`0` extra per-byte Trunk FLOPs), while skipping **`72.2%`** of Trunk calls during 1-byte streaming generation (`350.2 -> 722.3 B/s`, parallel-vs-streaming logit diff `2.98e-7`).
+
+### 3-Point Iso-Parameter Scaling Laws (`37.5M → 102M → 260M`, `58.8 MB` Non-Repeating EN + JA + Rust/CUDA Corpus)
+
+| Scale Tier | Architecture | Params | State+KV @ `8K` | Iso-`2.80MB` BPB ↓ | $\Delta$ vs. `BPE-32K` & Highlights |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| `37.5M` | `BPE-32K (8L 512d FC+DTPR)` | 37.59M | 35.02 MiB | 2.1728 | baseline (`60s` WallClk `1.8179`) |
+| `37.5M` | **`ICENet-1 O(1) (3L 768d, H*=3.2b)`** | 37.37M | **1.44 MiB (`24.3×`)** | **2.0394** | **`-0.1334`** (`60s` WallClk **`1.7718`**, wins all domains) |
+| `102M` | `BPE-32K (13L 768d FC+DTPR)` | 100.51M | 75.07 MiB | 2.0902 | baseline (`2.0886` in 5D) |
+| `102M` | **`ICENet-1 O(1) (8L 1024d, H*=3.2b)`** | 102.76M | **5.43 MiB (`13.8×`)** | **1.9681** | **`-0.1221`** (**beats `2.53×` larger `260M BPE` by `-0.1011`!**) |
+| `102M` | **`ICENet-v2 O(1) (8L 1024d, 4Slot+2Dec)`** | **96.78M** | 5.53 MiB (`13.6×`) | **1.9784** | **`-0.1102`** (**sweeps EN, JA [`2.1044 < 2.1162`], Rust & Typo**) |
+| `260M` | `BPE-32K (22L 1024d FC+DTPR)` | 260.28M | 170.16 MiB | 2.0692 | baseline (`180s` WallClk `2.0622` @ `15.6 KB/s`) |
+| `260M` | **`ICENet-4Slot O(1) (15L 1280d, H*=3.3b)`** | 261.57M | **11.28 MiB (`15.1×`)** | **1.9746** | **`-0.0946`** (**`+43%` over 1-Slot; Rust/CUDA `-0.1976`, EN `-0.1235`**) |
+| `260M` | **`ICENet-Adapt O(1) (14L 1280d, H*=6.1b)`** | **246.61M** | **11.24 MiB (`15.1×`)** | 2.0491 | **`+34.5%` speed (`13.0 KB/s`)**, `180s` WallClk **`2.0793`** (`-0.1702` vs. 2-Stage Hourglass) |
 
 ```bash
-# Build and run ICENet numerical rigor gate + benchmark suites
+# Build and run ICENet numerical rigor gate (causality, gradcheck, UTF-8 DFA, streaming skip) & scaling suites
 nix develop -c cargo build --release --features cuda --bin icenet_runner
 nix develop -c ./target/release/icenet_runner verify
 ```
 
 ---
 
-## Submodule II: MES-MoE (`[NoPE MES-KV ×2, Pure DTPR-H ×2]` + Looped `Z`-Core)
+## Submodule II: MES-MoE (Heterogeneous KV + Householder TPR Routing)
 
-Resolves the structural three-way conflict across **1-token atomic episodic recall** (requires neighbor-invariant NoPE keys), **2-token relational induction** (requires Query-Aligned Key Shift, QAKS), and **non-abelian $S_3$ group state tracking** (requires dense $\det = -1$ orthogonal reflections):
+**MES-MoE** ([`10.5281/zenodo.25129971`](https://doi.org/10.5281/zenodo.25129971), `src/mes_moe.rs`, `kernels/deltastream_v11.cu`) resolves the three-way representational conflict in homogeneous $O(1)$ memories across **1-token atomic episodic recall** (requires neighbor-invariant NoPE keys), **2-token relational induction** (requires unit-sphere Query-Aligned Key Shift, QAKS, credited to Altena 2026, *DeltaStream v1.1* [`10.5281/zenodo.25110505`](https://doi.org/10.5281/zenodo.25110505)), and **non-abelian $S_3$ group state tracking** (requires dense $\det = -1$ orthogonal Householder reflections):
 
-- **Orthogonal Division of Labor (`src/mes_moe.rs`, `kernels/deltastream_v11.cu`)**: Pairs two symmetric even/odd head-sharded **NoPE MES-KV** eviction slot banks ($C = 64 \to 256$ zero-shot test-time elastic scaling) with two bank-free **Pure `DTPR-H`** ($16^3$ Householder tensor-product trackers with Role-1-isolated `Dyn-SwiGLU QAKS-R1Only`), governed by a **Key-Query Aligned 4-Expert CUDA Router** with negative-only write shard attenuation and an optional **Tied-Key Shared-Bank Looped `Z`-Core** (`0.10M` params).
+- **Orthogonal Division of Labor**: Pairs two symmetric head-sharded **NoPE MES-KV** eviction slot banks ($C = 64 \to 256$ zero-shot test-time elastic scaling) with two bank-free **Pure `DTPR-H`** ($16^3$ Householder tensor-product trackers with Role-1-isolated `Dyn-SwiGLU QAKS-R1Only`), governed by a **Key-Query Aligned 4-Expert CUDA Router** with negative-only write shard attenuation and an optional **Tied-Key Shared-Bank Looped `Z`-Core** (`0.10M` params, building on Altena's `FixedPointZCore`).
 - **Headline RTX 5060 Ti Results (`galois mes-moe all`)**:
   - **50.7M `32K` Prefill & $O(1)$ State**: **`83,345 tok/s`** (`393.2 ms`, **`7.64 MB`** state at `128K`) in `5:1` SWA256 hybrid (**`1.92×` faster** than 3D-bank `[MES-KV + MES-TPR]`, **`2.55×` faster** than `DeltaStream v1.1`) and **`27,562 tok/s`** (`6.06 MB`, **`2.48×` faster**) in full 16L MoE.
   - **Equal Wall-Clock LM (`15s`, `6L`, `T=512`) & `64×` Extrapolation**: `SWA256 + [MESKV + PureDTPR-H] (5:1)` overtakes `RoPE + FlashAttention-2` (**`2.1473` vs. `2.1727 BPB`**) while extrapolating `64×` zero-shot to `32K` without degradation (**`2.1998` vs. `4.8811 BPB`**).
@@ -54,19 +65,17 @@ nix develop -c ./target/release/mes_moe_runner all
 
 ---
 
-## Core Idea
+## Submodule I: MES-KV (Explicit Softmax Eviction Slot Banks)
+
+**MES-KV** ([`10.5281/zenodo.25060605`](https://doi.org/10.5281/zenodo.25060605), `src/mes_paper_bench.rs`, `kernels/galois_kernels.cu`) introduces constant-memory explicit Softmax KV retrieval via three primitives:
 
 1. **Shared Query-Aligned Key-Shift (1-Layer Induction Primitive)**
    $$k^{\text{mes}}_t = \cos\!\left(\tfrac{\pi}{2} s_t\right) k_t + \sin\!\left(\tfrac{\pi}{2} s_t\right) q_{t-1}, \qquad s_t = \sigma(W_s h_t)$$
    Strictly causal ($q_{t-1}$ only) and shared across both the local SWA and global MES-KV branches (zero extra parameters). In a $2\times 4$ factorial confounder check, Key-Shift improves 6L LM by `-0.0831` (Full Causal) and `-0.0910` (Hybrid-MES-KV), improves 38M Full Causal by `-0.1433`, and lifts MQAR-64 from `3.9%` to `100.0%` — **but gives zero benefit to Gated DeltaNet (`+0.0012` LM, `1.3%` MQAR)**, showing that Key-Shift requires sharp Softmax explicit KV memory.
 2. **Fixed-Capacity NoPE Eviction Slot Bank (`bank_cap = 256`)**
-   Stores compressed $(K, V)$ slots without RoPE, updated chunk-wise with learned write importance $\beta_t = \sigma(W_\beta h_t)$, cosine similarity threshold $\tau = 0.85$, and utility-based eviction. Yields strictly $O(1)$ recurrent/KV memory (**8.00 MB** at 10/12 layers or **5.00 MB** at 4/12 `3:1` stride vs **3,072 MB** for Full Causal at 128K, **-99.7% / -99.8%**) and **100.0% zero-shot length extrapolation** up to `16×` training length (`512 -> 8192`).
+   Stores compressed $(K, V)$ slots without RoPE, updated chunk-wise with learned write importance $\beta_t = \sigma(W_\beta h_t)$, cosine similarity threshold $\tau = 0.85$, and utility-based eviction. Yields strictly $O(1)$ recurrent/KV memory (**8.00 MB** at 10/12 layers or **5.00 MB** at 4/12 `3:1` stride vs. **3,072 MB** for Full Causal at 128K, **-99.7% / -99.8%**) and **100.0% zero-shot length extrapolation** up to `16×` training length (`512 -> 8192`).
 3. **Custom `SMEM64` & Sync-Free Rewind CUDA Kernels (`kernels/galois_kernels.cu`)**
    XOR-swizzled bank-conflict-free unit-normalized BF16x2 SMEM keys (`k_mes_update_chunk_smem64`), 8-warp deferred Value-bank updates, and sync-free slot-partitioned backward rewind (`k_mes_rewind_chunk_bwd_waves64`). Achieves **31,622 tok/s** training at 38M (`4/12`, **93.7%** of FullCausal) and **2.62× faster prefill than FullCausal at 32K** (crossover at `~9K` for `4/12`, `~19–20K` for `10/12`).
-
----
-
-## Key Results
 
 ### 1. Flagship 38M Language Modeling (`d=512, H=8 [hd=64], 12L, seq=1024, W=128, B=4, 1000 steps`)
 
@@ -79,9 +88,7 @@ nix develop -c ./target/release/mes_moe_runner all
 | **Hybrid-MES-KV-38M (10/12, +KS)** | 38.15M | **27,430** | **1.2192** | **+0.0040** | 1.4634 | 1.3240 | **8.00 MB (-99.7%)** |
 | **Hybrid-MES-KV-38M (4/12, 3:1, +KS)** | 38.15M | **31,622** | **1.2231** | **+0.0079** | **1.4150** | **1.2879** | **5.00 MB (-99.8%)** |
 
-At `seq=1024`, `Hybrid-MES-KV (10/12, +KS)` recovers **94.8%** of the `SWA → FullCausal` gap (`+0.0040` from `FullCausal (+KS)`) and beats `Hybrid-GDN (+KS)` by **`-0.1680`**. At `4/12 (3:1)`, it runs at **93.7%** of `FullCausal (+KS)` training speed while recovering **89.7%** of the gap.
-
-### 2. Real-Corpus 38M Zero-Shot Extrapolation, Normalized Utility Eviction & Test-Time Bank Scaling (`train L=1024, C_train=256`, all +KS)
+### 2. Real-Corpus 38M Zero-Shot Extrapolation & Test-Time Bank Scaling (`train L=1024, C_train=256`, all +KS)
 
 Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk_sz`) eliminates bank freezing (`Drop`: `58.9% -> 11.1%` at `8K`), enabling **both `10/12` and `4/12` (3:1) to beat `FullCausal-38M (+KS)` at `1×`, `4×`, and `8×` even at fixed `C=256` (`5.00–8.00 MB`)**. Zero-shot test-time expansion to `C=1024` pushes `8K` down to `1.2496` with `0.0%` drops:
 
@@ -94,9 +101,6 @@ Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk
 | &nbsp;&nbsp;↳ zero-shot **`C=1024`** | **1.2126** | 1.2394 | **1.2496** | 26.8% | **0.0%** |
 | **Hybrid-MES-KV (`4/12`, 3:1, `C=256`, norm. util)** | **1.2150** | **1.2376** | 1.2591 | 41.8% | 15.0% |
 | &nbsp;&nbsp;↳ zero-shot **`C=1024`** | **1.2142** | 1.2397 | **1.2529** | 28.6% | **0.0%** |
-
-- **Inverted Compression Pyramid (`mes-paper-merge`)**: At `C=1024`, shallow MES layers merge heavily (`L02`: `56.5%` at `1×` / `74.2%` at `8×` in `10/12`; `62.6%` / `80.1%` in `4/12`), while deep contextual layers produce more orthogonal keys and demand more slots (`L10–L11`: `39.2–39.8%` / `52.4–53.4%` in `10/12`; `35.8%` / `45.7%` in `4/12`).
-- **Eviction vs. Needle Trade-off (`mes-paper-s2 mes-only`)**: Normalized `0.92` decay preserves **100.0% `MQAR-32` 16× extrapolation (`512 -> 8192`)** and **100.0% `MQAR-64 @512` (`94.8% @2048`)**, while reducing `MQAR-64 @4096` to `25.0%` due to decay over 64 chunks against the `0.10` base incoming utility.
 
 ### 3. Long-Context Prefill Crossover (`38M, d=512, H=8 [hd=64], 12L, W=128, B=1, RTX 5060 Ti`)
 
@@ -118,88 +122,39 @@ Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk
 | **Hybrid-MES-KV (`4/6`, Shared KS)** | **1.3767** | **1.2857** | **-0.0910** | **100.0%** | **100.0%** |
 | **Hybrid-MES-KV (`2/6`, 3:1, Shared KS)** | — | **1.2854** | — | — | — |
 
-- **Shared KS + AddGate vs. Variants (6L, all +KS)**: `SharedKS + AddGate` (`1.2857`) outperforms `SharedKS + LSE-Merge` (`1.2870`), `IndepKS + AddGate` (`1.2871`), and `IndepKS + LSE-Merge` (`1.2886`).
-- **Zero-Shot Length Extrapolation (`MQAR-32`, train `seq=512` → eval `512..8192`)**: MES-KV achieves **100.0% / 100.0% / 100.0% / 100.0% / 100.0%** across `512 / 1024 / 2048 / 4096 / 8192` (FullCausal: `5.9% → 2.1%`, GDN: `5.2% → 1.0%`). Requires `>= 2` MES-KV layers for multi-hop recall (`3/4` layers: `98.4%/96.9%/97.9%`; `1/4` layer collapses to `1.6%`).
-- **Zero-Shot Capacity Scaling (`MQAR-64` trained with `C=256` → eval `MQAR-128 @ L=1024`)**: **100.0%** at `C=256`, `C=512`, and `C=1024`.
+---
+
+## Honest Limitations, Progression & Related Work Notes
+
+1. **Why MES-KV Evolved into MES-MoE and ICENet**:
+   - *Algebraic State Overwrites*: Standalone `MES-KV` blends cosine-similar slots via EMA (`9.4%–14.1%` on 6-overwrite state tracking), and adding Key-Shift to a homogeneous NoPE bank trades off 1-token atomic recall (`65.62% -> 20.70%` on Hard-MQAR). **MES-MoE** resolves both by routing atomic episodic keys to position-free `NoPE MES-KV` banks and state composition / 2-token induction to bank-free `QAKS DTPR-H` Householder tensor states (`78.32%` on $S_3$ group tracking).
+   - *Short-Window Wall-Clock Crossover at `260M`*: While **ICENet** wins `2.80 MB` Iso-Data BPB across every scale (`37.5M` `-0.1334`, `102M` `-0.1221`, `260M` `-0.0946` vs. `BPE-32K`) and wins `60s` Equal Wall-Clock at `37.5M`, short-window (`T = 1,024`) `180s` Equal Wall-Clock at `260M` still retains a narrow `+0.0171 BPB` aggregate edge for `BPE-32K` (`2.0622` vs. `246.6M ICENet-Adapt` `2.0793` at `13.0 KB/s`, though `ICENet-Adapt` already leads on English and Rust/CUDA inside `180s`). Multi-GPU scaling beyond `1B` parameters remains future work.
+2. **Related Work Attribution**:
+   - Closest to **MES-KV** is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv.org/abs/2605.09877)); MES-KV differs via online $\tau$-thresholded merge/insert with utility-based dynamic eviction, exact snapshot-rewind backpropagation, Shared Query-Aligned Key-Shift, and zero-shot test-time `C` expansion.
+   - Unit-sphere L2-renormalized Query-Aligned Key Shift (`QAKS`, Theorem 10) and `FixedPointZCore` iterative consolidation used in **MES-MoE** and **ICENet** build on **Altena (2026), *DeltaStream v1.1*** ([`10.5281/zenodo.25110505`](https://doi.org/10.5281/zenodo.25110505)).
 
 ---
 
-## Honest Limitations & Caveats
-
-1. **In-Distribution Gap vs. `FullCausal (+KS)`**: At `38M, seq=1024` (4:1 slot compression), `FullCausal (+KS)` retains a small `0.0040` validation edge (`1.2152` vs `1.2192` for 10/12; `1.2231` for 4/12) and `1.07×` faster training vs `4/12`; MES-KV trades this tiny short-context gap for `O(1)` memory (`-99.8%` at 128K), `2.62×` faster 32K prefill, and `16×` zero-shot length extrapolation.
-2. **Multi-Overwrite State Tracking (`16 keys × 6 overwrites = 96 writes`)**: Remains low across all 4-layer models (`MES-KV: 9.4% @512 / 14.1% @2048`, `GDN: 6.0%`, `FullCausal: 2.3%`). Cosine slot merging blends old and new values rather than performing exact key-value replacement.
-3. **Scale & Tokenization**: Current experiments evaluate byte-level (`vocab=256`) models up to `38M` parameters. BPE tokenization, `100M+` scaling, and combining MES-KV with channel-compression methods such as MLA remain future work.
-
----
-
-## Reproduce
+## Unified CLI & Large-Scale Benchmarking (`galois`, 38M–3B+)
 
 ```bash
-# Build (zero external Rust crate dependencies)
+# Build unified engine (zero external Rust crate dependencies; run inside `nix develop -c` on NixOS)
 cargo build --release --features cuda
 
-# Stage 1: Real-corpus LM showdown (1A: 5M Medium, 1B: 38M Scaled-Up)
-./target/release/galois-rs mes-paper-s1
+# Run Submodule III (ICENet), Submodule II (MES-MoE), or Submodule I (MES-KV) suites directly:
+./target/release/galois icenet verify
+./target/release/galois mes-moe all
+./target/release/galois mes-paper-38m
+./target/release/galois mes-paper-extrap 38m
 
-# Stage 2: MQAR capacity ceiling, Multi-Overwrite, and 16x Zero-Shot Extrapolation
-./target/release/galois-rs mes-paper-s2
-
-# Stage 3: 1-component ablation table (LM + MQAR-64 + Multi-Overwrite)
-./target/release/galois-rs mes-paper-s3
-
-# Stage 4: Prefill latency (1K..8K) and analytical KV/state memory (1K..128K)
-./target/release/galois-rs mes-paper-s4
-
-# Key-Shift 2x4 confounder isolation
-./target/release/galois-rs mes-paper-ks
-
-# Flagship 38M showdown (Equal tokens + Wall-Clock @45s / @90s)
-./target/release/galois-rs mes-paper-38m
-
-# Real-corpus zero-shot length extrapolation + test-time C=256/512/1024 scaling
-./target/release/galois-rs mes-paper-extrap 38m
-
-# Layer-wise KV merge / insert / evict / drop compression analysis
-./target/release/galois-rs mes-paper-merge 38m
-```
-
-### Custom & Large-Scale Benchmarking (`bench`, 38M–3B+)
-
-Use `bench` to benchmark **FullCausal**, **SWA-Only**, and **Hybrid-MES-KV** on any raw little-endian binary token shard (`u8`, `u16`, or `u32`). Built-in presets (`38m`, `114m`, `500m`, `1b`, `3b`) keep `head_dim = 64` so the custom SMEM64 / Flash-style kernels run at full speed; override any architecture or optimizer flag via CLI (`--help` for all options). If `--val` is omitted, the last 5% of `--train` is held out automatically.
-
-```bash
-# Show all flags and presets
-./target/release/galois-rs bench --help
-
-# 114M byte-level (u8, auto 5% validation split) on a 16 GB GPU
-./target/release/galois-rs bench \
-  --preset 114m --train /path/to/train.bin --steps 500 --eval-every 250
-
-# 1B BPE (u16, vocab=50257) on an 80 GB GPU
-./target/release/galois-rs bench \
-  --preset 1b --train /path/to/train.u16 --val /path/to/val.u16 \
+# Generic large-scale benchmarking (`bench`, presets: 38m, 114m, 500m, 1b, 3b on u8/u16/u32 shards)
+./target/release/galois bench --help
+./target/release/galois bench --preset 114m --train /path/to/train.bin --steps 500 --eval-every 250
+./target/release/galois bench --preset 1b --train /path/to/train.u16 --val /path/to/val.u16 \
   --dtype u16 --vocab 50257 --steps 2000 --eval-every 500
-
-# 3B BPE (u16, vocab=50257) with gradient accumulation and checkpointing on an 80 GB GPU
-./target/release/galois-rs bench \
-  --preset 3b --train /path/to/train.u16 --val /path/to/val.u16 \
-  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 2000 --eval-every 500 \
-  --save ./ckpts --save-every 500
-
-# Resume from saved checkpoints to continue training (e.g. step 2000 -> 4000)
-./target/release/galois-rs bench \
-  --preset 3b --train /path/to/train.u16 --val /path/to/val.u16 \
-  --dtype u16 --vocab 50257 --seq 4096 --batch 1 --accum 8 --steps 4000 --eval-every 500 \
-  --resume ./ckpts --save ./ckpts --save-every 500
 ```
 
 > **Note for non-native GPU builds:** `build.rs` compiles with `-arch=native` by default. To target a specific compute capability (e.g., H100 `sm_90` or A100 `sm_80`), pass `CUDA_ARCH=sm_90 cargo build --release --features cuda`.
-
----
-
-## Related Work Note
-
-Closest to MES-KV is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv.org/abs/2605.09877)), which also pairs sliding-window attention with cosine-similarity KV slot merging. MES-KV differs via online $\tau$-thresholded merge/insert with utility-based dynamic eviction (no fixed attention sinks), EMA slot updates with exact $O(1)$-state snapshot-rewind backpropagation, zero-parameter Shared Query-Aligned Key-Shift with `3:1` sparse hybridization, and zero-shot test-time `C` scaling from fixed-`C` training.
 
 ---
 
