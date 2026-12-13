@@ -8,18 +8,22 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unordered_map>
 #include <vector>
 
-// Global cuBLAS handle & fast GEMM toggle (defined in kernels/common.cu)
+// Global cuBLAS handle, fast GEMM toggle & weight-cache epoch (defined in kernels/common.cu)
 extern cublasHandle_t g_cublas;
 extern int g_use_fast_gemm; // 1 = BF16 Tensor Core, 0 = strict IEEE FP32
+extern uint64_t g_wcache_epoch;
 
 cublasHandle_t get_cublas();
 
-// Zero-sync slab device memory pool (defined in kernels/common.cu)
+// Zero-sync slab device memory pool & pinned host ring arena (defined in kernels/common.cu)
 void* pool_alloc(size_t bytes);
 void  pool_free(void* ptr);
+void* get_pinned_scratch(size_t bytes);
+void  reset_pinned_scratch();
 
 template <typename T>
 inline T* ensure_buf(T*& ptr, size_t& cap, size_t n) {
@@ -63,20 +67,58 @@ extern __nv_bfloat16* g_tc_ds; extern size_t g_tc_ds_cap;
 extern __nv_bfloat16* g_unb_bk16; extern size_t g_unb_bk16_cap;
 extern __nv_bfloat16* g_unb_bv16; extern size_t g_unb_bv16_cap;
 
+// 64-byte cache-line-aligned multi-tensor AdamW descriptor (matches Rust CudaAdamWDesc)
+// use_aux_norm: 0 = main norm clip, 1 = decoupled aux norm clip, 2 = unclipped fixed eff = 1.0f
+struct AdamWDesc {
+    float* p;
+    const float* g;
+    float* m;
+    float* v;
+    __nv_bfloat16* bf16_w;
+    int n;
+    float lr;
+    float wd;
+    int use_aux_norm;
+    int start_blk;
+    int _pad;
+};
+static_assert(sizeof(AdamWDesc) == 64, "AdamWDesc must be exactly 64 bytes");
+
 // Cross-TU core FFI ops (defined in kernels/core_ops.cu)
 extern "C" {
 void galois_cuda_linear_f32(const float* A, const float* B, float* C, int M, int K, int N);
 void galois_cuda_linear_bwd_f32(const float* dy, const float* x, const float* w, float* dx, float* dw, int M, int K, int N);
+void galois_cuda_linear_bwd_accum_f32(const float* dy, const float* x, const float* w, float* dx, float* dw, int M, int K, int N, float dx_beta);
 void galois_cuda_relu2_f32(const float* x, float* out, size_t n);
 void galois_cuda_relu2_bwd_f32(const float* x, const float* dout, float* dx, size_t n);
 void galois_cuda_gather_rows_f32(const float* src, const int* indices_host, float* dst, int n_idx, int dim);
 void galois_cuda_scatter_add_rows_f32(const float* src, const int* indices_host, float* dst, int n_idx, int dim);
+
+void galois_cuda_multi_zero_f32(float* const* ptrs_host, const int* lens_host, int count);
+void galois_cuda_multi_grad_norm2_f32(
+    const float* const* main_ptrs, const int* main_lens, int main_cnt,
+    const float* const* aux_ptrs, const int* aux_lens, int aux_cnt,
+    float* out_two_sq_dev);
+void galois_cuda_read_grad_norm2_f32(float* main_sq_out, float* aux_sq_out);
+const float* galois_cuda_grad_norm2_dev_ptr();
+void galois_cuda_multi_adamw_f32(
+    const AdamWDesc* descs_host, int count, const float* norm_sq_dev_ptr,
+    float beta1, float beta2, float eps, float bc1, float bc2,
+    float grad_scale, float max_grad_norm, float aux_weight, float aux_max_norm);
+void galois_cuda_normuon_batched_clipped_f32(
+    float* const* p_ptrs_host, const float* const* g_ptrs_host,
+    float* const* m_ptrs_host, float* const* v_ptrs_host,
+    int count, int rows, int cols,
+    float lr, float beta1, float beta2, float wd, float bc2,
+    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm);
 }
 
-// FP32 -> BF16 vectorized cast & persistent BF16 weight cache (defined in kernels/common.cu)
+// FP32 -> BF16 vectorized cast & persistent O(1) BF16 weight cache (defined in kernels/common.cu)
 void cast_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n);
 void evict_w_bf16(const void* p);
 __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n);
+__nv_bfloat16* lookup_cached_w_bf16_buf(const float* w);
+__nv_bfloat16* peek_valid_or_alloc_w_bf16_slot(const float* w, size_t n);
 void invalidate_w_bf16(const float* p);
 void invalidate_all_w_bf16();
 

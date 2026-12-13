@@ -33,7 +33,7 @@
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -487,6 +487,7 @@ impl Opt2D {
             use_normuon,
         }
     }
+    #[allow(dead_code)]
     fn step(&mut self, p: &mut Buf, g: &Buf, lr: f32, wd: f32, s: usize, eff: f32) {
         if self.use_normuon {
             backend::normuon_step(p, g, &mut self.m, &mut self.v, self.rows, self.cols, lr * 6.0, wd, s, eff);
@@ -504,6 +505,7 @@ impl Opt1D {
     fn new(len: usize) -> Self {
         Self { m: Buf::zeros(len), v: Buf::zeros(len) }
     }
+    #[allow(dead_code)]
     fn step(&mut self, p: &mut Buf, g: &Buf, lr: f32, wd: f32, s: usize, eff: f32) {
         backend::adamw_step(p, g, &mut self.m, &mut self.v, lr, 0.9, 0.95, 1e-8, wd, s, eff);
     }
@@ -714,6 +716,7 @@ impl LocalGrads {
             engram_gate: Buf::zeros(b.engram_gate.len()),
         }
     }
+    #[allow(dead_code)]
     fn zero_fill(&mut self) {
         self.norm1.zero_fill(); self.qkv_w.zero_fill(); self.q_norm.zero_fill(); self.k_norm.zero_fill();
         self.ks_w.zero_fill(); self.gate_w.zero_fill(); self.out_proj_w.zero_fill();
@@ -725,6 +728,14 @@ impl LocalGrads {
             &self.norm1, &self.qkv_w, &self.q_norm, &self.k_norm,
             &self.ks_w, &self.gate_w, &self.out_proj_w, &self.canon_w,
             &self.norm2, &self.w1, &self.w2, &self.engram_proj, &self.engram_gate,
+        ]);
+    }
+    #[cfg(feature = "cuda")]
+    fn collect_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Buf>) {
+        out.extend([
+            &mut self.norm1, &mut self.qkv_w, &mut self.q_norm, &mut self.k_norm,
+            &mut self.ks_w, &mut self.gate_w, &mut self.out_proj_w, &mut self.canon_w,
+            &mut self.norm2, &mut self.w1, &mut self.w2, &mut self.engram_proj, &mut self.engram_gate,
         ]);
     }
 }
@@ -752,6 +763,7 @@ impl LocalOpt {
             engram_gate: Opt1D::new(d),
         }
     }
+    #[allow(dead_code)]
     fn step(&mut self, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32, s: usize, eff: f32) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
         let swa_lr = lr * 2.0;
@@ -991,7 +1003,37 @@ impl FlagshipTrunkBlock {
         out.extend([&mut self.o_w, &mut self.ffn_w1, &mut self.ffn_w2]);
     }
 
-    fn forward(&self, x_in: &Buf, batch: usize, seq_len: usize, keep_tape: bool, update_balance: bool) -> (Buf, Option<TrunkBlockTape>) {
+    fn apply_moe_balance_means(&self, mg: [f32; 4]) {
+        self.last_gates.set(mg);
+        let pk_mean = mg[0] + mg[1];
+        let pt_mean = mg[2] + mg[3];
+        let kv0_frac = mg[0] / pk_mean.max(1e-4);
+        let tpr0_frac = mg[2] / pt_mean.max(1e-4);
+        let bf_cur = self.bal_fam.get();
+        let bf_next = if pk_mean < 0.05 {
+            (bf_cur + 0.15 * (0.05 - pk_mean)).clamp(-2.5, 2.5)
+        } else if pk_mean > 0.95 {
+            (bf_cur + 0.15 * (0.95 - pk_mean)).clamp(-2.5, 2.5)
+        } else {
+            bf_cur * 0.98
+        };
+        self.bal_fam.set(bf_next);
+        if pk_mean > 0.04 {
+            self.bal_kv.set((self.bal_kv.get() + 0.12 * (0.5 - kv0_frac)).clamp(-2.0, 2.0));
+        }
+        if pt_mean > 0.04 {
+            self.bal_tpr.set((self.bal_tpr.get() + 0.12 * (0.5 - tpr0_frac)).clamp(-2.0, 2.0));
+        }
+    }
+
+    fn forward(
+        &self,
+        x_in: &Buf,
+        batch: usize,
+        seq_len: usize,
+        keep_tape: bool,
+        update_balance_slot: Option<usize>,
+    ) -> (Buf, Option<TrunkBlockTape>) {
         let rows = batch * seq_len;
         let d = self.dim;
         let nh = self.n_heads;
@@ -1021,33 +1063,62 @@ impl FlagshipTrunkBlock {
             let d_tpr = d / 2;
             let h_tpr = d_tpr / 16;
 
-            // 1. Pure-NoPE MES-KV #0 & #1
-            let qkv_kv = backend::linear(&h1, self.kv_qkv.as_ref().unwrap(), rows, d, 3 * d_kv);
-            let (q_pre_kv, k_pre_kv, v_pre_kv) = backend::qkv_split(&qkv_kv, rows, d_kv);
+            // 1 & 2. Fused 8-in-1 BF16 Super-GEMM across all Pure-NoPE MES-KV + QAKS DTPR-H + Router projections
+            let (q_pre_kv, k_pre_kv, v_pre_kv, beta_kv_raw, gloc_kv, gglb_kv, proj_tpr, gates_tpr, gv_tpr, z_fam_raw) =
+                if backend::is_fast_gemm() {
+                    let (mut qp, mut kp, mut vp) = (Buf::uninit(rows * d_kv), Buf::uninit(rows * d_kv), Buf::uninit(rows * d_kv));
+                    let (mut bk, mut gl, mut gg) = (Buf::uninit(rows * h_kv), Buf::uninit(rows * h_kv), Buf::uninit(rows * h_kv));
+                    let (mut pt, mut gt, mut gv, mut zf) = (
+                        Buf::uninit(rows * 5 * d_tpr),
+                        Buf::uninit(rows * 2 * h_tpr),
+                        Buf::uninit(rows * 2 * h_tpr),
+                        Buf::uninit(rows),
+                    );
+                    let ws = [
+                        (self.kv_qkv.as_ref().unwrap(), 3 * d_kv),
+                        (self.kv_beta.as_ref().unwrap(), h_kv),
+                        (self.kv_gloc.as_ref().unwrap(), h_kv),
+                        (self.kv_gglb.as_ref().unwrap(), h_kv),
+                        (self.tpr_main.as_ref().unwrap(), 5 * d_tpr),
+                        (self.tpr_gates.as_ref().unwrap(), 2 * h_tpr),
+                        (self.tpr_qaks.as_ref().unwrap(), 2 * h_tpr),
+                        (self.r_wfam.as_ref().unwrap(), 1),
+                    ];
+                    let mut os = [
+                        (&mut qp, d_kv), (&mut kp, d_kv), (&mut vp, d_kv),
+                        (&mut bk, h_kv), (&mut gl, h_kv), (&mut gg, h_kv),
+                        (&mut pt, 5 * d_tpr), (&mut gt, 2 * h_tpr), (&mut gv, 2 * h_tpr), (&mut zf, 1),
+                    ];
+                    backend::multi_linear_fwd_bf16(&h1, &ws, &mut os, rows, d);
+                    (qp, kp, vp, bk, gl, gg, pt, gt, gv, zf)
+                } else {
+                    let qkv_kv = backend::linear(&h1, self.kv_qkv.as_ref().unwrap(), rows, d, 3 * d_kv);
+                    let (qp, kp, vp) = backend::qkv_split(&qkv_kv, rows, d_kv);
+                    let bk = backend::linear(&h1, self.kv_beta.as_ref().unwrap(), rows, d, h_kv);
+                    let gl = backend::linear(&h1, self.kv_gloc.as_ref().unwrap(), rows, d, h_kv);
+                    let gg = backend::linear(&h1, self.kv_gglb.as_ref().unwrap(), rows, d, h_kv);
+                    let pt = backend::linear(&h1, self.tpr_main.as_ref().unwrap(), rows, d, 5 * d_tpr);
+                    let gt = backend::linear(&h1, self.tpr_gates.as_ref().unwrap(), rows, d, 2 * h_tpr);
+                    let gv = backend::linear(&h1, self.tpr_qaks.as_ref().unwrap(), rows, d, 2 * h_tpr);
+                    let zf = backend::linear(&h1, self.r_wfam.as_ref().unwrap(), rows, d, 1);
+                    (qp, kp, vp, bk, gl, gg, pt, gt, gv, zf)
+                };
+
             let q_norm_kv = backend::rmsnorm(&q_pre_kv, self.kv_qn.as_ref().unwrap(), rows * h_kv, hd_kv, 1e-6);
             let k_norm_kv = backend::rmsnorm(&k_pre_kv, self.kv_kn.as_ref().unwrap(), rows * h_kv, hd_kv, 1e-6);
-            let beta_kv_raw = backend::linear(&h1, self.kv_beta.as_ref().unwrap(), rows, d, h_kv);
-            let gloc_kv = backend::linear(&h1, self.kv_gloc.as_ref().unwrap(), rows, d, h_kv);
-            let gglb_kv = backend::linear(&h1, self.kv_gglb.as_ref().unwrap(), rows, d, h_kv);
-
-            // 2. Bank-Free Pure DTPR-H #0 & #1 + Dyn-SwiGLU QAKS-R1Only
-            let proj_tpr = backend::linear(&h1, self.tpr_main.as_ref().unwrap(), rows, d, 5 * d_tpr);
-            let gates_tpr = backend::linear(&h1, self.tpr_gates.as_ref().unwrap(), rows, d, 2 * h_tpr);
             let (r1, r1_inv, r2, r2_inv, q1, q1_inv, q2, q2_inv, f, gamma, beta_tpr_raw) =
                 backend::tpr_prep_fwd(&proj_tpr, &gates_tpr, rows, h_tpr, 1, 0);
-            let gv_tpr = backend::linear(&h1, self.tpr_qaks.as_ref().unwrap(), rows, d, 2 * h_tpr);
             let (r1_sh, r1_sh_inv) = backend::qaks_swiglu_fwd(&r1, &q1, &gv_tpr, None, batch, seq_len, h_tpr);
 
-            // 3. Key-Query Aligned 4-Expert CUDA Router
-            let sample_gates = if update_balance {
+            // 3. Key-Query Aligned 4-Expert CUDA Router (zero-sync async device gate accumulation)
+            let sample_slot = if let Some(slot) = update_balance_slot {
                 let tick = self.fwd_tick.get();
                 self.fwd_tick.set(tick + 1);
-                tick % 4 == 0
+                if tick % 4 == 0 { Some(slot) } else { None }
             } else {
-                false
+                None
             };
-            let z_fam_raw = backend::linear(&h1, self.r_wfam.as_ref().unwrap(), rows, d, 1);
-            let (probs4, beta_kv_routed, mean_gates_opt) = backend::moe4_prep_fwd(
+            let (probs4, beta_kv_routed, _) = backend::moe4_prep_fwd(
                 &z_fam_raw,
                 self.r_bfam.as_ref().unwrap(),
                 &k_norm_kv,
@@ -1059,34 +1130,25 @@ impl FlagshipTrunkBlock {
                 self.bal_fam.get(),
                 self.bal_kv.get(),
                 self.bal_tpr.get(),
-                sample_gates,
+                false,
                 rows,
                 d_kv,
                 h_kv,
                 d_tpr,
             );
-            if let Some(mg) = mean_gates_opt {
-                self.last_gates.set(mg);
-                if update_balance {
-                    let pk_mean = mg[0] + mg[1];
-                    let pt_mean = mg[2] + mg[3];
-                    let kv0_frac = mg[0] / pk_mean.max(1e-4);
-                    let tpr0_frac = mg[2] / pt_mean.max(1e-4);
-                    let bf_cur = self.bal_fam.get();
-                    let bf_next = if pk_mean < 0.05 {
-                        (bf_cur + 0.15 * (0.05 - pk_mean)).clamp(-2.5, 2.5)
-                    } else if pk_mean > 0.95 {
-                        (bf_cur + 0.15 * (0.95 - pk_mean)).clamp(-2.5, 2.5)
-                    } else {
-                        bf_cur * 0.98
-                    };
-                    self.bal_fam.set(bf_next);
-                    if pk_mean > 0.04 {
-                        self.bal_kv.set((self.bal_kv.get() + 0.12 * (0.5 - kv0_frac)).clamp(-2.0, 2.0));
+            if let Some(slot) = sample_slot {
+                #[cfg(feature = "cuda")]
+                backend::moe4_gates_accum_async(&probs4, rows, slot);
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = slot;
+                    let pv = probs4.to_vec();
+                    let mut sums = [0.0f32; 4];
+                    for r in 0..rows {
+                        for k in 0..4 { sums[k] += pv[r * 4 + k]; }
                     }
-                    if pt_mean > 0.04 {
-                        self.bal_tpr.set((self.bal_tpr.get() + 0.12 * (0.5 - tpr0_frac)).clamp(-2.0, 2.0));
-                    }
+                    let inv = 1.0 / (rows.max(1) as f32);
+                    self.apply_moe_balance_means([sums[0] * inv, sums[1] * inv, sums[2] * inv, sums[3] * inv]);
                 }
             }
 
@@ -1126,15 +1188,23 @@ impl FlagshipTrunkBlock {
 
         let o_in_d = if self.is_moe { d + d / 2 } else { d };
         let o_proj = backend::linear(&y_comb, &self.o_w, rows, o_in_d, d);
-        let o_sand = backend::rmsnorm(&o_proj, &self.post_norm1, rows, d, 1e-6);
-        let x_mid = backend::axpy(x_in, &o_sand, 1.0);
+        let x_mid = backend::rmsnorm_add(&o_proj, &self.post_norm1, x_in, rows, d, 1e-6);
 
         let h2 = backend::rmsnorm(&x_mid, &self.norm2, rows, d, 1e-6);
-        let f1 = backend::linear(&h2, &self.ffn_w1, rows, d, self.ffn_d);
-        let f_act = backend::relu2(&f1);
-        let f2 = backend::linear(&f_act, &self.ffn_w2, rows, self.ffn_d, d);
-        let f_sand = backend::rmsnorm(&f2, &self.post_norm2, rows, d, 1e-6);
-        let x_out = backend::axpy(&x_mid, &f_sand, 1.0);
+        let (f2, u_bf16, f1, f_act) = if keep_tape && backend::is_fast_gemm() {
+            let (f2_b, u_b) = backend::ffn_relu2_nores_fwd_bf16(&h2, &self.ffn_w1, &self.ffn_w2, rows, d, self.ffn_d);
+            (f2_b, Some(u_b), None, None)
+        } else {
+            let f1_b = backend::linear(&h2, &self.ffn_w1, rows, d, self.ffn_d);
+            let fa_b = backend::relu2(&f1_b);
+            let f2_b = backend::linear(&fa_b, &self.ffn_w2, rows, self.ffn_d, d);
+            if keep_tape {
+                (f2_b, None, Some(f1_b), Some(fa_b))
+            } else {
+                (f2_b, None, None, None)
+            }
+        };
+        let x_out = backend::rmsnorm_add(&f2, &self.post_norm2, &x_mid, rows, d, 1e-6);
 
         let tape = if keep_tape {
             Some(TrunkBlockTape {
@@ -1148,6 +1218,7 @@ impl FlagshipTrunkBlock {
                 o_proj,
                 x_mid,
                 h2,
+                u_bf16,
                 f1,
                 f_act,
                 f2,
@@ -1167,9 +1238,16 @@ impl FlagshipTrunkBlock {
         let hd = d / nh;
 
         let df2 = backend::rmsnorm_backward(&tp.f2, &self.post_norm2, dx_out, &mut g.post_norm2, rows, d, 1e-6);
-        let df_act = backend::linear_backward(&df2, &tp.f_act, &self.ffn_w2, &mut g.ffn_w2, rows, self.ffn_d, d);
-        let df1 = backend::relu2_backward(&tp.f1, &df_act);
-        let dh2 = backend::linear_backward(&df1, &tp.h2, &self.ffn_w1, &mut g.ffn_w1, rows, d, self.ffn_d);
+        let dh2 = if let Some(ref u_b) = tp.u_bf16 {
+            backend::ffn_relu2_nores_bwd_bf16(
+                &df2, &tp.h2, u_b, &self.ffn_w1, &self.ffn_w2,
+                &mut g.ffn_w1, &mut g.ffn_w2, rows, d, self.ffn_d,
+            )
+        } else {
+            let df_act = backend::linear_backward(&df2, tp.f_act.as_ref().unwrap(), &self.ffn_w2, &mut g.ffn_w2, rows, self.ffn_d, d);
+            let df1 = backend::relu2_backward(tp.f1.as_ref().unwrap(), &df_act);
+            backend::linear_backward(&df1, &tp.h2, &self.ffn_w1, &mut g.ffn_w1, rows, d, self.ffn_d)
+        };
         let dx_mid_n = backend::rmsnorm_backward(&tp.x_mid, &self.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx_mid = backend::axpy(dx_out, &dx_mid_n, 1.0);
 
@@ -1244,9 +1322,6 @@ impl FlagshipTrunkBlock {
                     *h_kv,
                     *d_tpr,
                 );
-                let dh1_router = backend::linear_backward(
-                    &dz_fam, &tp.h1, self.r_wfam.as_ref().unwrap(), g.r_wfam.as_mut().unwrap(), rows, d, 1,
-                );
 
                 let dq_pre_kv_g = backend::rmsnorm_backward(
                     q_pre_kv, self.kv_qn.as_ref().unwrap(), &dq_norm_kv_g, g.kv_qn.as_mut().unwrap(), rows * *h_kv, *hd_kv, 1e-6,
@@ -1254,23 +1329,6 @@ impl FlagshipTrunkBlock {
                 let dk_pre_kv_g = backend::rmsnorm_backward(
                     k_pre_kv, self.kv_kn.as_ref().unwrap(), &dk_norm_kv_g, g.kv_kn.as_mut().unwrap(), rows * *h_kv, *hd_kv, 1e-6,
                 );
-                let dqkv_kv_g = backend::qkv_merge(&dq_pre_kv_g, &dk_pre_kv_g, &dv_kv_g, rows, *d_kv);
-                let mut dh1_acc = backend::linear_backward(
-                    &dqkv_kv_g, &tp.h1, self.kv_qkv.as_ref().unwrap(), g.kv_qkv.as_mut().unwrap(), rows, d, 3 * *d_kv,
-                );
-                let dh1_bkv = backend::linear_backward(
-                    &dbeta_kv_routed, &tp.h1, self.kv_beta.as_ref().unwrap(), g.kv_beta.as_mut().unwrap(), rows, d, *h_kv,
-                );
-                let dh1_gl = backend::linear_backward(
-                    &dgloc, &tp.h1, self.kv_gloc.as_ref().unwrap(), g.kv_gloc.as_mut().unwrap(), rows, d, *h_kv,
-                );
-                let dh1_gg = backend::linear_backward(
-                    &dgglb, &tp.h1, self.kv_gglb.as_ref().unwrap(), g.kv_gglb.as_mut().unwrap(), rows, d, *h_kv,
-                );
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_bkv, 1.0);
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_gl, 1.0);
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_gg, 1.0);
-
                 let (dr1_n, dgv_tpr) = backend::qaks_swiglu_bwd_accum(
                     r1, q1, r1_sh, r1_sh_inv, gv_tpr, None, &dr1_eff_g, &mut dq1_g, None, batch, seq_len, *h_tpr,
                 );
@@ -1279,20 +1337,44 @@ impl FlagshipTrunkBlock {
                     &dr1_n, &dr2_g, &dq1_g, &dq2_g, &df_g, &dgam_g, &dbeta_tpr_raw,
                     rows, *h_tpr, 1, 0,
                 );
-                let dh1_tm = backend::linear_backward(
-                    &dproj_tpr, &tp.h1, self.tpr_main.as_ref().unwrap(), g.tpr_main.as_mut().unwrap(), rows, d, 5 * *d_tpr,
-                );
-                let dh1_tg = backend::linear_backward(
-                    &dgates_tpr, &tp.h1, self.tpr_gates.as_ref().unwrap(), g.tpr_gates.as_mut().unwrap(), rows, d, 2 * *h_tpr,
-                );
-                let dh1_tq = backend::linear_backward(
-                    &dgv_tpr, &tp.h1, self.tpr_qaks.as_ref().unwrap(), g.tpr_qaks.as_mut().unwrap(), rows, d, 2 * *h_tpr,
-                );
 
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_tm, 1.0);
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_tg, 1.0);
-                dh1_acc = backend::axpy(&dh1_acc, &dh1_tq, 1.0);
-                backend::axpy(&dh1_acc, &dh1_router, 1.0)
+                if backend::is_fast_gemm() {
+                    let mut dh = Buf::uninit(rows * d);
+                    let mut wg = [
+                        (self.kv_qkv.as_ref().unwrap(), g.kv_qkv.as_mut().unwrap(), 3 * *d_kv),
+                        (self.kv_beta.as_ref().unwrap(), g.kv_beta.as_mut().unwrap(), *h_kv),
+                        (self.kv_gloc.as_ref().unwrap(), g.kv_gloc.as_mut().unwrap(), *h_kv),
+                        (self.kv_gglb.as_ref().unwrap(), g.kv_gglb.as_mut().unwrap(), *h_kv),
+                        (self.tpr_main.as_ref().unwrap(), g.tpr_main.as_mut().unwrap(), 5 * *d_tpr),
+                        (self.tpr_gates.as_ref().unwrap(), g.tpr_gates.as_mut().unwrap(), 2 * *h_tpr),
+                        (self.tpr_qaks.as_ref().unwrap(), g.tpr_qaks.as_mut().unwrap(), 2 * *h_tpr),
+                        (self.r_wfam.as_ref().unwrap(), g.r_wfam.as_mut().unwrap(), 1),
+                    ];
+                    let douts = [
+                        (&dq_pre_kv_g, *d_kv), (&dk_pre_kv_g, *d_kv), (&dv_kv_g, *d_kv),
+                        (&dbeta_kv_routed, *h_kv), (&dgloc, *h_kv), (&dgglb, *h_kv),
+                        (&dproj_tpr, 5 * *d_tpr), (&dgates_tpr, 2 * *h_tpr), (&dgv_tpr, 2 * *h_tpr), (&dz_fam, 1),
+                    ];
+                    backend::multi_linear_bwd_bf16(&tp.h1, &mut wg, &douts, &mut dh, 0.0, rows, d);
+                    dh
+                } else {
+                    let dqkv_kv_g = backend::qkv_merge(&dq_pre_kv_g, &dk_pre_kv_g, &dv_kv_g, rows, *d_kv);
+                    let mut dh1_acc = backend::linear_backward(
+                        &dqkv_kv_g, &tp.h1, self.kv_qkv.as_ref().unwrap(), g.kv_qkv.as_mut().unwrap(), rows, d, 3 * *d_kv,
+                    );
+                    for tmp in [
+                        backend::linear_backward(&dbeta_kv_routed, &tp.h1, self.kv_beta.as_ref().unwrap(), g.kv_beta.as_mut().unwrap(), rows, d, *h_kv),
+                        backend::linear_backward(&dgloc, &tp.h1, self.kv_gloc.as_ref().unwrap(), g.kv_gloc.as_mut().unwrap(), rows, d, *h_kv),
+                        backend::linear_backward(&dgglb, &tp.h1, self.kv_gglb.as_ref().unwrap(), g.kv_gglb.as_mut().unwrap(), rows, d, *h_kv),
+                        backend::linear_backward(&dproj_tpr, &tp.h1, self.tpr_main.as_ref().unwrap(), g.tpr_main.as_mut().unwrap(), rows, d, 5 * *d_tpr),
+                        backend::linear_backward(&dgates_tpr, &tp.h1, self.tpr_gates.as_ref().unwrap(), g.tpr_gates.as_mut().unwrap(), rows, d, 2 * *h_tpr),
+                        backend::linear_backward(&dgv_tpr, &tp.h1, self.tpr_qaks.as_ref().unwrap(), g.tpr_qaks.as_mut().unwrap(), rows, d, 2 * *h_tpr),
+                        backend::linear_backward(&dz_fam, &tp.h1, self.r_wfam.as_ref().unwrap(), g.r_wfam.as_mut().unwrap(), rows, d, 1),
+                    ] {
+                        dh1_acc = backend::axpy(&dh1_acc, &tmp, 1.0);
+                    }
+                    dh1_acc
+                }
             }
         };
 
@@ -1327,8 +1409,9 @@ struct TrunkBlockTape {
     o_proj: Buf,
     x_mid: Buf,
     h2: Buf,
-    f1: Buf,
-    f_act: Buf,
+    u_bf16: Option<Buf>,
+    f1: Option<Buf>,
+    f_act: Option<Buf>,
     f2: Buf,
 }
 
@@ -1361,6 +1444,7 @@ impl TrunkBlockGrads {
         }
     }
 
+    #[allow(dead_code)]
     fn zero_fill(&mut self) {
         self.norm1.zero_fill(); self.post_norm1.zero_fill();
         self.norm2.zero_fill(); self.post_norm2.zero_fill();
@@ -1388,6 +1472,21 @@ impl TrunkBlockGrads {
             if let Some(ref x) = opt { out.push(x); }
         }
         out.extend([&self.o_w, &self.ffn_w1, &self.ffn_w2]);
+    }
+
+    #[cfg(feature = "cuda")]
+    fn collect_mut<'a>(&'a mut self, out: &mut Vec<&'a mut Buf>) {
+        out.extend([&mut self.norm1, &mut self.post_norm1, &mut self.norm2, &mut self.post_norm2]);
+        for opt in [
+            &mut self.swa_qkv, &mut self.swa_qn, &mut self.swa_kn,
+            &mut self.kv_qkv, &mut self.kv_qn, &mut self.kv_kn,
+            &mut self.kv_beta, &mut self.kv_gloc, &mut self.kv_gglb,
+            &mut self.tpr_main, &mut self.tpr_gates, &mut self.tpr_qaks,
+            &mut self.r_wfam, &mut self.r_bfam, &mut self.r_wkv_sh, &mut self.r_wtpr_sh,
+        ] {
+            if let Some(ref mut x) = opt { out.push(x); }
+        }
+        out.extend([&mut self.o_w, &mut self.ffn_w1, &mut self.ffn_w2]);
     }
 }
 
@@ -1449,6 +1548,7 @@ impl TrunkBlockOpt {
         }
     }
 
+    #[allow(dead_code)]
     fn step_non_batched(&mut self, b: &mut FlagshipTrunkBlock, g: &TrunkBlockGrads, lr: f32, wd: f32, s: usize, eff: f32, skip_batched_nm: bool) {
         self.norm1.step(&mut b.norm1, &g.norm1, lr, 0.0, s, eff);
         self.post_norm1.step(&mut b.post_norm1, &g.post_norm1, lr, 0.0, s, eff);
@@ -1850,6 +1950,18 @@ impl FlagshipModel {
         Ok((model, step, val_bpb))
     }
 
+    pub fn sync_and_update_moe_balances(&self) {
+        #[cfg(feature = "cuda")]
+        {
+            let (means, cnts) = backend::moe4_gates_sync_read(self.trunk_blocks.len());
+            for (l, tb) in self.trunk_blocks.iter().enumerate() {
+                if tb.is_moe && cnts[l] > 0 {
+                    tb.apply_moe_balance_means(means[l]);
+                }
+            }
+        }
+    }
+
     fn fwd_local(b: &LocalBlock, eraw: &Buf, x: &Buf, batch: usize, seq_len: usize, keep_tape: bool) -> (Buf, Option<LocalTape>) {
         let rows = batch * seq_len;
         let d = b.dim;
@@ -1858,23 +1970,40 @@ impl FlagshipModel {
 
         let h1 = backend::rmsnorm(x, &b.norm1, rows, d, 1e-6);
         let c4 = backend::canon4_fwd_batched(&h1, &b.canon_w, batch, seq_len, d);
-        let qkv = backend::linear(&h1, &b.qkv_w, rows, d, 3 * d);
-        let (q_raw, k_raw, v) = backend::qkv_split(&qkv, rows, d);
+        let (q_raw, k_raw, v, ks_logit, g_swa) = if backend::is_fast_gemm() {
+            let (mut qr, mut kr, mut vb, mut ks, mut gs) = (
+                Buf::uninit(rows * d),
+                Buf::uninit(rows * d),
+                Buf::uninit(rows * d),
+                Buf::uninit(rows * nh),
+                Buf::uninit(rows * nh),
+            );
+            backend::multi_linear_fwd_bf16(
+                &h1,
+                &[(&b.qkv_w, 3 * d), (&b.ks_w, nh), (&b.gate_w, nh)],
+                &mut [(&mut qr, d), (&mut kr, d), (&mut vb, d), (&mut ks, nh), (&mut gs, nh)],
+                rows,
+                d,
+            );
+            (qr, kr, vb, ks, gs)
+        } else {
+            let qkv = backend::linear(&h1, &b.qkv_w, rows, d, 3 * d);
+            let (qr, kr, vb) = backend::qkv_split(&qkv, rows, d);
+            let ks = backend::linear(&h1, &b.ks_w, rows, d, nh);
+            let gs = backend::linear(&h1, &b.gate_w, rows, d, nh);
+            (qr, kr, vb, ks, gs)
+        };
         let q_n = backend::rmsnorm(&q_raw, &b.q_norm, rows * nh, hd, 1e-6);
         let k_n = backend::rmsnorm(&k_raw, &b.k_norm, rows * nh, hd, 1e-6);
-        let ks_logit = backend::linear(&h1, &b.ks_w, rows, d, nh);
         let k_ks = backend::mes_key_shift_fwd(&k_n, &q_n, &ks_logit, batch, seq_len, nh, hd);
         let mut q_rope = clone_buf(&q_n);
         let mut k_rope = clone_buf(&k_ks);
         backend::rope_qk_inplace_batched(&mut q_rope, &mut k_rope, batch, seq_len, nh, hd, 0, 10000.0);
         let (o_swa, lse_swa) = backend::online_sdpa_fwd_lse_batched(&q_rope, &k_rope, &v, batch, seq_len, nh, hd, Some(b.swa_window));
-        let g_swa = backend::linear(&h1, &b.gate_w, rows, d, nh);
         let attn_comb = backend::head_gate_fwd(&o_swa, &g_swa, rows, nh, hd);
         let attn_out = backend::linear(&attn_comb, &b.out_proj_w, rows, d, d);
-        let x1_a = backend::axpy(x, &attn_out, 1.0);
-        let x1 = backend::axpy(&x1_a, &c4, 1.0);
+        let (x1, h2) = backend::flagship_add3_rmsnorm(x, &attn_out, &c4, &b.norm2, rows, d, 1e-6);
 
-        let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
         let (x_plus_ffn, ffn_u, ffn_a, ffn_bf16) =
             if keep_tape && backend::is_fast_gemm() && (rows * d * 2 * d) >= 4_000_000 && (rows * 2 * d) % 2 == 0 {
                 let mut x_pf = clone_buf(&x1);
@@ -1908,8 +2037,7 @@ impl FlagshipModel {
         let hd = b.head_dim;
 
         let (dh2_eg, de_proj) = backend::ctx_gate_bwd(&t.h2, &t.e_proj, &b.engram_gate, dout, &mut g.engram_gate, rows, d);
-        let de_local = backend::linear_backward(&de_proj, eraw, &b.engram_proj, &mut g.engram_proj, rows, b.eg_in, d);
-        *d_eraw = backend::axpy(d_eraw, &de_local, 1.0);
+        backend::linear_backward_accum(&de_proj, eraw, &b.engram_proj, d_eraw, &mut g.engram_proj, rows, b.eg_in, d, 1.0);
         let dh2_ffn = if t.ffn_bf16 {
             backend::ffn_relu2_bwd_bf16(dout, &t.h2, &t.ffn_u, &b.w1, &b.w2, &mut g.w1, &mut g.w2, rows, d, 2 * d)
         } else {
@@ -1921,10 +2049,9 @@ impl FlagshipModel {
         let dx1_ffn = backend::rmsnorm_backward(&t.x1, &b.norm2, &dh2, &mut g.norm2, rows, d, 1e-6);
         let dx1 = backend::axpy(dout, &dx1_ffn, 1.0);
 
-        let dh1_c4 = backend::canon4_bwd_batched(&t.h1, &b.canon_w, &dx1, &mut g.canon_w, t.batch, t.seq_len, d);
+        let mut dh1 = backend::canon4_bwd_batched(&t.h1, &b.canon_w, &dx1, &mut g.canon_w, t.batch, t.seq_len, d);
         let d_comb = backend::linear_backward(&dx1, &t.attn_comb, &b.out_proj_w, &mut g.out_proj_w, rows, d, d);
         let (do_swa, dg_swa) = backend::head_gate_bwd(&t.o_swa, &t.g_swa, &d_comb, rows, nh, hd);
-        let dh1_g = backend::linear_backward(&dg_swa, &t.h1, &b.gate_w, &mut g.gate_w, rows, d, nh);
         let (mut dq_rope, mut dk_rope, dv) = backend::online_sdpa_backward_batched(
             &t.q_rope, &t.k_rope, &t.v, &t.o_swa, &do_swa, &t.lse_swa,
             t.batch, t.seq_len, nh, hd, Some(b.swa_window),
@@ -1935,14 +2062,31 @@ impl FlagshipModel {
         let dks_logit = backend::mes_key_shift_bwd(
             &t.k_n, &t.q_n, &t.ks_logit, &dk_rope, &mut dk_n, &mut dq_n, t.batch, t.seq_len, nh, hd,
         );
-        let dh1_ks = backend::linear_backward(&dks_logit, &t.h1, &b.ks_w, &mut g.ks_w, rows, d, nh);
         let dq_raw = backend::rmsnorm_backward(&t.q_raw, &b.q_norm, &dq_n, &mut g.q_norm, rows * nh, hd, 1e-6);
         let dk_raw = backend::rmsnorm_backward(&t.k_raw, &b.k_norm, &dk_n, &mut g.k_norm, rows * nh, hd, 1e-6);
-        let dqkv = backend::qkv_merge(&dq_raw, &dk_raw, &dv, rows, d);
-        let dh1_qkv = backend::linear_backward(&dqkv, &t.h1, &b.qkv_w, &mut g.qkv_w, rows, d, 3 * d);
-        let mut dh1 = backend::axpy(&dh1_c4, &dh1_qkv, 1.0);
-        dh1 = backend::axpy(&dh1, &dh1_g, 1.0);
-        dh1 = backend::axpy(&dh1, &dh1_ks, 1.0);
+        if backend::is_fast_gemm() {
+            backend::multi_linear_bwd_bf16(
+                &t.h1,
+                &mut [
+                    (&b.qkv_w, &mut g.qkv_w, 3 * d),
+                    (&b.ks_w, &mut g.ks_w, nh),
+                    (&b.gate_w, &mut g.gate_w, nh),
+                ],
+                &[(&dq_raw, d), (&dk_raw, d), (&dv, d), (&dks_logit, nh), (&dg_swa, nh)],
+                &mut dh1,
+                1.0,
+                rows,
+                d,
+            );
+        } else {
+            let dh1_g = backend::linear_backward(&dg_swa, &t.h1, &b.gate_w, &mut g.gate_w, rows, d, nh);
+            let dh1_ks = backend::linear_backward(&dks_logit, &t.h1, &b.ks_w, &mut g.ks_w, rows, d, nh);
+            let dqkv = backend::qkv_merge(&dq_raw, &dk_raw, &dv, rows, d);
+            let dh1_qkv = backend::linear_backward(&dqkv, &t.h1, &b.qkv_w, &mut g.qkv_w, rows, d, 3 * d);
+            dh1 = backend::axpy(&dh1, &dh1_qkv, 1.0);
+            dh1 = backend::axpy(&dh1, &dh1_g, 1.0);
+            dh1 = backend::axpy(&dh1, &dh1_ks, 1.0);
+        }
 
         let dx_norm = backend::rmsnorm_backward(&t.x_in, &b.norm1, &dh1, &mut g.norm1, rows, d, 1e-6);
         backend::axpy(&dx1, &dx_norm, 1.0)
@@ -2141,7 +2285,7 @@ impl FlagshipModel {
         let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &self.span_gate, total_m1, dt);
 
         for tb in &self.trunk_blocks {
-            let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, false);
+            let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, None);
             c_cur = nx;
         }
 
@@ -2170,6 +2314,131 @@ impl FlagshipModel {
 // =============================================================================
 // 7. Trainer (`FlagshipTrainer`) with Bit-Exact Layer-Wise Activation Checkpointing
 // =============================================================================
+
+#[cfg(feature = "cuda")]
+struct NorMuonBatchGroup {
+    rows: usize,
+    cols: usize,
+    lr: f32,
+    wd: f32,
+    p_ptrs: Vec<*mut f32>,
+    g_ptrs: Vec<*const f32>,
+    m_ptrs: Vec<*mut f32>,
+    v_ptrs: Vec<*mut f32>,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+struct FlagshipOptScratch {
+    zero_ptrs: Vec<*mut f32>,
+    zero_lens: Vec<i32>,
+    main_g_ptrs: Vec<*const f32>,
+    main_g_lens: Vec<i32>,
+    aux_g_ptrs: Vec<*const f32>,
+    aux_g_lens: Vec<i32>,
+    adam_descs: Vec<backend::CudaAdamWDesc>,
+    nm_groups: Vec<NorMuonBatchGroup>,
+}
+
+#[cfg(feature = "cuda")]
+impl FlagshipOptScratch {
+    #[inline]
+    fn clear_step(&mut self) {
+        self.main_g_ptrs.clear();
+        self.main_g_lens.clear();
+        self.aux_g_ptrs.clear();
+        self.aux_g_lens.clear();
+        self.adam_descs.clear();
+        for grp in &mut self.nm_groups {
+            grp.p_ptrs.clear();
+            grp.g_ptrs.clear();
+            grp.m_ptrs.clear();
+            grp.v_ptrs.clear();
+        }
+    }
+
+    #[inline]
+    fn push_1d(&mut self, o: &mut Opt1D, p: &mut Buf, g: &Buf, lr: f32, wd: f32, mode: i32) {
+        self.adam_descs.push(backend::CudaAdamWDesc::new(p, g, &mut o.m, &mut o.v, lr, wd, mode));
+    }
+
+    #[inline]
+    fn push_2d(&mut self, o: &mut Opt2D, p: &mut Buf, g: &Buf, lr: f32, wd: f32, mode: i32) {
+        if o.use_normuon && mode == 0 {
+            let nm_lr = lr * 6.0;
+            let lr_bits = nm_lr.to_bits();
+            let wd_bits = wd.to_bits();
+            if let Some(grp) = self.nm_groups.iter_mut().find(|x| {
+                x.rows == o.rows && x.cols == o.cols && x.lr.to_bits() == lr_bits && x.wd.to_bits() == wd_bits
+            }) {
+                grp.p_ptrs.push(p.as_mut_ptr());
+                grp.g_ptrs.push(g.as_ptr());
+                grp.m_ptrs.push(o.m.as_mut_ptr());
+                grp.v_ptrs.push(o.v.as_mut_ptr());
+            } else {
+                self.nm_groups.push(NorMuonBatchGroup {
+                    rows: o.rows,
+                    cols: o.cols,
+                    lr: nm_lr,
+                    wd,
+                    p_ptrs: vec![p.as_mut_ptr()],
+                    g_ptrs: vec![g.as_ptr()],
+                    m_ptrs: vec![o.m.as_mut_ptr()],
+                    v_ptrs: vec![o.v.as_mut_ptr()],
+                });
+            }
+        } else {
+            self.adam_descs.push(backend::CudaAdamWDesc::new(p, g, &mut o.m, &mut o.v, lr, wd, mode));
+        }
+    }
+
+    fn push_local(&mut self, o: &mut LocalOpt, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32) {
+        let swa_lr = lr * 2.0;
+        self.push_1d(&mut o.norm1, &mut b.norm1, &g.norm1, lr, 0.0, 0);
+        self.push_2d(&mut o.qkv_w, &mut b.qkv_w, &g.qkv_w, swa_lr, wd, 0);
+        self.push_1d(&mut o.q_norm, &mut b.q_norm, &g.q_norm, lr, 0.0, 0);
+        self.push_1d(&mut o.k_norm, &mut b.k_norm, &g.k_norm, lr, 0.0, 0);
+        self.push_2d(&mut o.ks_w, &mut b.ks_w, &g.ks_w, swa_lr, wd, 0);
+        self.push_2d(&mut o.gate_w, &mut b.gate_w, &g.gate_w, swa_lr, wd, 0);
+        self.push_2d(&mut o.out_proj_w, &mut b.out_proj_w, &g.out_proj_w, swa_lr, wd, 0);
+        self.push_1d(&mut o.canon_w, &mut b.canon_w, &g.canon_w, lr * 2.0, 0.0, 0);
+        self.push_1d(&mut o.norm2, &mut b.norm2, &g.norm2, lr, 0.0, 0);
+        self.push_2d(&mut o.w1, &mut b.w1, &g.w1, lr, wd, 0);
+        self.push_2d(&mut o.w2, &mut b.w2, &g.w2, lr, wd, 0);
+        self.push_2d(&mut o.engram_proj, &mut b.engram_proj, &g.engram_proj, lr, wd, 0);
+        self.push_1d(&mut o.engram_gate, &mut b.engram_gate, &g.engram_gate, lr, 0.0, 0);
+    }
+
+    fn push_trunk(&mut self, o: &mut TrunkBlockOpt, b: &mut FlagshipTrunkBlock, g: &TrunkBlockGrads, lr: f32, wd: f32) {
+        self.push_1d(&mut o.norm1, &mut b.norm1, &g.norm1, lr, 0.0, 0);
+        self.push_1d(&mut o.post_norm1, &mut b.post_norm1, &g.post_norm1, lr, 0.0, 0);
+        self.push_1d(&mut o.norm2, &mut b.norm2, &g.norm2, lr, 0.0, 0);
+        self.push_1d(&mut o.post_norm2, &mut b.post_norm2, &g.post_norm2, lr, 0.0, 0);
+        if !b.is_moe {
+            self.push_2d(o.swa_qkv.as_mut().unwrap(), b.swa_qkv.as_mut().unwrap(), g.swa_qkv.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0);
+            self.push_1d(o.swa_qn.as_mut().unwrap(), b.swa_qn.as_mut().unwrap(), g.swa_qn.as_ref().unwrap(), lr, 0.0, 0);
+            self.push_1d(o.swa_kn.as_mut().unwrap(), b.swa_kn.as_mut().unwrap(), g.swa_kn.as_ref().unwrap(), lr, 0.0, 0);
+        } else {
+            self.push_2d(o.kv_qkv.as_mut().unwrap(), b.kv_qkv.as_mut().unwrap(), g.kv_qkv.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(o.tpr_main.as_mut().unwrap(), b.tpr_main.as_mut().unwrap(), g.tpr_main.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(&mut o.o_w, &mut b.o_w, &g.o_w, lr, wd, 0);
+            self.push_1d(o.kv_qn.as_mut().unwrap(), b.kv_qn.as_mut().unwrap(), g.kv_qn.as_ref().unwrap(), lr, 0.0, 0);
+            self.push_1d(o.kv_kn.as_mut().unwrap(), b.kv_kn.as_mut().unwrap(), g.kv_kn.as_ref().unwrap(), lr, 0.0, 0);
+            self.push_2d(o.kv_beta.as_mut().unwrap(), b.kv_beta.as_mut().unwrap(), g.kv_beta.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(o.kv_gloc.as_mut().unwrap(), b.kv_gloc.as_mut().unwrap(), g.kv_gloc.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(o.kv_gglb.as_mut().unwrap(), b.kv_gglb.as_mut().unwrap(), g.kv_gglb.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(o.tpr_gates.as_mut().unwrap(), b.tpr_gates.as_mut().unwrap(), g.tpr_gates.as_ref().unwrap(), lr, wd, 0);
+            self.push_2d(o.tpr_qaks.as_mut().unwrap(), b.tpr_qaks.as_mut().unwrap(), g.tpr_qaks.as_ref().unwrap(), lr, wd, 0);
+            self.push_1d(o.r_wfam.as_mut().unwrap(), b.r_wfam.as_mut().unwrap(), g.r_wfam.as_ref().unwrap(), lr * 4.0, 0.0, 0);
+            self.push_1d(o.r_bfam.as_mut().unwrap(), b.r_bfam.as_mut().unwrap(), g.r_bfam.as_ref().unwrap(), lr * 4.0, 0.0, 0);
+            self.push_1d(o.r_wkv_sh.as_mut().unwrap(), b.r_wkv_sh.as_mut().unwrap(), g.r_wkv_sh.as_ref().unwrap(), lr * 2.0, 0.0, 0);
+            self.push_1d(o.r_wtpr_sh.as_mut().unwrap(), b.r_wtpr_sh.as_mut().unwrap(), g.r_wtpr_sh.as_ref().unwrap(), lr * 2.0, 0.0, 0);
+        }
+        self.push_2d(&mut o.ffn_w1, &mut b.ffn_w1, &g.ffn_w1, lr, wd, 0);
+        self.push_2d(&mut o.ffn_w2, &mut b.ffn_w2, &g.ffn_w2, lr, wd, 0);
+    }
+}
 
 pub struct FlagshipTrainer {
     pub model: FlagshipModel,
@@ -2224,6 +2493,13 @@ pub struct FlagshipTrainer {
     o_out_engram_gate: Opt1D,
     o_norm_f: Opt1D,
     o_lm_head: Opt2D,
+
+    tok_i32_scratch: Vec<i32>,
+    tgt_i32_scratch: Vec<i32>,
+    router1_host_scratch: Vec<f32>,
+    surp_final_scratch: Vec<f32>,
+    #[cfg(feature = "cuda")]
+    opt_scratch: FlagshipOptScratch,
 }
 
 impl FlagshipTrainer {
@@ -2295,31 +2571,64 @@ impl FlagshipTrainer {
             o_span, o_w_span_proj, o_span_gate, o_pool_norm, o_pool_scale, o_w_up,
             o_trunk, o_w_down, o_coarse_scale, o_chunk_pos_emb, o_dec,
             o_out_engram_proj, o_out_engram_gate, o_norm_f, o_lm_head,
+            tok_i32_scratch: Vec::new(),
+            tgt_i32_scratch: Vec::new(),
+            router1_host_scratch: Vec::new(),
+            surp_final_scratch: Vec::new(),
+            #[cfg(feature = "cuda")]
+            opt_scratch: FlagshipOptScratch::default(),
         }
     }
 
     pub fn zero_grad(&mut self) {
-        self.g_emb.zero_fill();
-        for g in &mut self.g_engram_tables { g.zero_fill(); }
-        for g in &mut self.g_span_tables { g.zero_fill(); }
-        self.g_enc.zero_fill();
-        self.g_aux_norm.zero_fill();
-        self.g_w_aux.zero_fill();
-        self.g_w_route1.zero_fill();
-        self.g_w_span_proj.zero_fill();
-        self.g_span_gate.zero_fill();
-        self.g_pool_norm.zero_fill();
-        self.g_pool_scale.zero_fill();
-        self.g_w_up.zero_fill();
-        for g in &mut self.g_trunk { g.zero_fill(); }
-        self.g_w_down.zero_fill();
-        self.g_coarse_scale.zero_fill();
-        self.g_chunk_pos_emb.zero_fill();
-        for g in &mut self.g_dec { g.zero_fill(); }
-        self.g_out_engram_proj.zero_fill();
-        self.g_out_engram_gate.zero_fill();
-        self.g_norm_f.zero_fill();
-        self.g_lm_head.zero_fill();
+        backend::moe4_gates_reset();
+        #[cfg(feature = "cuda")]
+        {
+            self.opt_scratch.zero_ptrs.clear();
+            self.opt_scratch.zero_lens.clear();
+            let mut gs: Vec<&mut Buf> = Vec::with_capacity(280);
+            gs.push(&mut self.g_emb);
+            for g in &mut self.g_engram_tables { gs.push(g); }
+            for g in &mut self.g_span_tables { gs.push(g); }
+            self.g_enc.collect_mut(&mut gs);
+            gs.extend([
+                &mut self.g_aux_norm, &mut self.g_w_aux, &mut self.g_w_route1,
+                &mut self.g_w_span_proj, &mut self.g_span_gate, &mut self.g_pool_norm, &mut self.g_pool_scale,
+                &mut self.g_w_up, &mut self.g_w_down, &mut self.g_coarse_scale, &mut self.g_chunk_pos_emb,
+            ]);
+            for tg in &mut self.g_trunk { tg.collect_mut(&mut gs); }
+            for dg in &mut self.g_dec { dg.collect_mut(&mut gs); }
+            gs.extend([&mut self.g_out_engram_proj, &mut self.g_out_engram_gate, &mut self.g_norm_f, &mut self.g_lm_head]);
+            for b in gs {
+                self.opt_scratch.zero_ptrs.push(b.as_mut_ptr());
+                self.opt_scratch.zero_lens.push(b.len() as i32);
+            }
+            backend::multi_zero_ptrs(&self.opt_scratch.zero_ptrs, &self.opt_scratch.zero_lens);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.g_emb.zero_fill();
+            for g in &mut self.g_engram_tables { g.zero_fill(); }
+            for g in &mut self.g_span_tables { g.zero_fill(); }
+            self.g_enc.zero_fill();
+            self.g_aux_norm.zero_fill();
+            self.g_w_aux.zero_fill();
+            self.g_w_route1.zero_fill();
+            self.g_w_span_proj.zero_fill();
+            self.g_span_gate.zero_fill();
+            self.g_pool_norm.zero_fill();
+            self.g_pool_scale.zero_fill();
+            self.g_w_up.zero_fill();
+            for g in &mut self.g_trunk { g.zero_fill(); }
+            self.g_w_down.zero_fill();
+            self.g_coarse_scale.zero_fill();
+            self.g_chunk_pos_emb.zero_fill();
+            for g in &mut self.g_dec { g.zero_fill(); }
+            self.g_out_engram_proj.zero_fill();
+            self.g_out_engram_gate.zero_fill();
+            self.g_norm_f.zero_fill();
+            self.g_lm_head.zero_fill();
+        }
     }
 
     /// Forward + backward accumulation supporting both dense pretraining (`scored_rows = None`)
@@ -2334,28 +2643,58 @@ impl FlagshipTrainer {
         loss_scale: f32,
         update_router_sup: bool,
     ) -> f32 {
+        self.forward_backward_accum_ex(tokens, targets, scored_override, batch, seq_len, loss_scale, update_router_sup, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_accum_ex(
+        &mut self,
+        tokens: &[usize],
+        targets: &[usize],
+        scored_override: Option<(&[i32], &[usize])>,
+        batch: usize,
+        seq_len: usize,
+        loss_scale: f32,
+        update_router_sup: bool,
+        defer_loss_read: bool,
+    ) -> f32 {
         let rows = batch * seq_len;
         let dl = self.model.cfg.d_local;
         let dt = self.model.cfg.d_trunk;
         let eg_in = 4 * self.model.cfg.engram_hd;
         let ks = self.model.cfg.dechunk_slots;
 
-        let x0 = backend::embed_lookup(&self.model.tok_emb, tokens, dl);
-        let eg_idx4 = hash_byte_engram_flat(tokens, batch, seq_len, self.model.cfg.engram_slots);
-        let eraw = backend::engram4_gather(&self.model.engram_tables, &eg_idx4, rows, self.model.cfg.engram_hd);
+        let _valid_main = backend::stage_tokens_targets_reuse(
+            tokens, targets, VOCAB_PAD, &mut self.tok_i32_scratch, &mut self.tgt_i32_scratch,
+        );
+        let x0 = backend::embed_lookup_staged(&self.model.tok_emb, tokens, rows, dl, IN_VOCAB);
+        let eraw = backend::engram4_build_and_gather_4tbl_staged(
+            &self.model.engram_tables, tokens, batch, seq_len, self.model.cfg.engram_hd, self.model.cfg.engram_slots,
+        );
         let (x_enc, enc_tape_opt) = FlagshipModel::fwd_local(&self.model.enc_block, &eraw, &x0, batch, seq_len, true);
         let enc_tape = enc_tape_opt.unwrap();
 
         let h_aux = backend::rmsnorm(&x_enc, &self.model.aux_norm, rows, dl, 1e-6);
-        let aux_logits = backend::linear(&h_aux, &self.model.w_aux, rows, dl, 256);
-        let surp1_cpu = backend::byte_surprisal_causal(&aux_logits, tokens, batch, seq_len);
-        let r1_proj4 = if self.model.cfg.use_toll {
-            Some(backend::linear(&h_aux, &self.model.w_route1, rows, dl, 4).to_vec())
-        } else {
-            None
-        };
+        let use_toll = self.model.cfg.use_toll;
+        backend::router1_prep_into(
+            &h_aux,
+            &self.model.w_aux,
+            if use_toll { Some(&self.model.w_route1) } else { None },
+            tokens,
+            batch,
+            seq_len,
+            dl,
+            &mut self.router1_host_scratch,
+        );
+        let (surp1_cpu, r1_proj4_slice) = self.router1_host_scratch.split_at(rows);
 
-        let route1 = self.model.run_router1(tokens, &surp1_cpu, r1_proj4.as_deref(), batch, seq_len);
+        let route1 = self.model.run_router1(
+            tokens,
+            surp1_cpu,
+            if use_toll { Some(r1_proj4_slice) } else { None },
+            batch,
+            seq_len,
+        );
         let m1_step = route1.m1_step;
         let total_m1 = batch * m1_step;
         self.last_m1_step = m1_step;
@@ -2382,16 +2721,16 @@ impl FlagshipTrainer {
 
         if self.grad_ckpt {
             ckpt_inputs.reserve(n_trunk);
-            for tb in &self.model.trunk_blocks {
+            for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
                 let bal_snap = [tb.bal_fam.get(), tb.bal_kv.get(), tb.bal_tpr.get()];
                 ckpt_inputs.push((clone_buf(&c_cur), bal_snap));
-                let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, true);
+                let (nx, _) = tb.forward(&c_cur, batch, m1_step, false, Some(l_idx));
                 c_cur = nx;
             }
         } else {
             full_tapes.reserve(n_trunk);
-            for tb in &self.model.trunk_blocks {
-                let (nx, tp) = tb.forward(&c_cur, batch, m1_step, true, true);
+            for (l_idx, tb) in self.model.trunk_blocks.iter().enumerate() {
+                let (nx, tp) = tb.forward(&c_cur, batch, m1_step, true, Some(l_idx));
                 c_cur = nx;
                 full_tapes.push(tp.unwrap());
             }
@@ -2420,33 +2759,21 @@ impl FlagshipTrainer {
         let x_final = backend::ctx_gate_add_fwd(&x_dec, &x_dec, &out_e_proj, &self.model.out_engram_gate, rows, dl);
         let h_f = backend::rmsnorm(&x_final, &self.model.norm_f, rows, dl, 1e-6);
 
-        // MDL Uniform-Capped Profit-vs-Toll Router Supervision
+        // MDL Uniform-Capped Profit-vs-Toll Router Supervision (16 KB GPU surprisal D2H + cached lm_logits!)
         self.last_did_route1_sup = false;
         let do_route_sup = update_router_sup
-            && self.model.cfg.use_toll
+            && use_toll
             && (seq_len <= 512 || self.step < 240 || (self.step % 4 == 0));
 
         if do_route_sup {
-            let final_logits_272 = backend::linear(&h_f, &self.model.lm_head, rows, dl, VOCAB_PAD).to_vec();
-            let mut surp_final = vec![0.0f32; rows];
-            for bi in 0..batch {
-                let base = bi * seq_len;
-                for t in 1..seq_len {
-                    let row = base + t;
-                    let prev_lg = &final_logits_272[(row - 1) * VOCAB_PAD..(row - 1) * VOCAB_PAD + 256];
-                    let mut mx = f32::NEG_INFINITY;
-                    for &v in prev_lg { if v > mx { mx = v; } }
-                    let mut sum_e = 0.0f32;
-                    for &v in prev_lg { sum_e += (v - mx).exp(); }
-                    let tgt = tokens[row] & 0xFF;
-                    surp_final[row] = (-(prev_lg[tgt] - mx - (sum_e + 1e-12).ln())).clamp(0.0, 8.0);
-                }
-            }
+            backend::lm_logits_surp_into(
+                &h_f, &self.model.lm_head, tokens, batch, seq_len, dl, VOCAB_PAD, &mut self.surp_final_scratch,
+            );
+            let surp_final = &self.surp_final_scratch[..rows];
 
             self.last_did_route1_sup = true;
             let warm = (self.toll_warmup_frac / 0.15).clamp(0.0, 1.0);
             let eff_l1 = 0.05 * (1.0 - warm) + self.model.cfg.toll_bits * warm;
-            let p4_vec = r1_proj4.as_ref().unwrap();
             let mut d_p4 = vec![0.0f32; rows * 4];
             let (mut gw1, mut gb1, mut gw2, mut gb2) = ([0.0f32; 16 * 7], [0.0f32; 16], [0.0f32; 16], 0.0f32);
             let mut cnt = 0.0f32;
@@ -2474,7 +2801,7 @@ impl FlagshipTrainer {
                     let g_bits = gain1 + 0.5 * gain2;
                     let target_u = (1.0 / (1.0 + (-(g_bits - eff_l1) / 0.14).exp())).clamp(0.002, 0.99);
 
-                    let p4 = &p4_vec[row * 4..row * 4 + 4];
+                    let p4 = &r1_proj4_slice[row * 4..row * 4 + 4];
                     let (feat, h, u_t) = self.model.mlp1.eval(p4, s_bits, s_ema4, (run_l as f32) * 0.0625);
                     let dlogit = u_t - target_u;
                     gb2 += dlogit;
@@ -2496,8 +2823,11 @@ impl FlagshipTrainer {
             self.model.mlp1.adam_step(&gw1, &gb1, &gw2, gb2, inv_n, self.step);
         }
 
-        // Main Cross-Entropy Loss (either full batch or SFT response-masked rows)
-        backend::loss_reset();
+        // Main Cross-Entropy Loss (either full batch reusing cached `lm_logits` or SFT response-masked rows)
+        if !defer_loss_read {
+            backend::fast_loss_reset();
+            backend::loss_reset();
+        }
         let (main_loss, dh_f) = if let Some((s_rows, s_tgts)) = scored_override {
             let n_sc = s_rows.len().max(1);
             let h_sc = backend::gather_rows(&h_f, s_rows, dl);
@@ -2505,24 +2835,31 @@ impl FlagshipTrainer {
                 &h_sc, &self.model.lm_head, s_tgts, &mut self.g_lm_head,
                 n_sc, dl, VOCAB_PAD, loss_scale, loss_scale,
             );
-            let ml = if cfg!(feature = "cuda") { backend::loss_read() } else { l_cpu };
+            let ml = if cfg!(feature = "cuda") {
+                if defer_loss_read { 0.0 } else { backend::loss_read() }
+            } else {
+                l_cpu
+            };
             let mut dh_full = Buf::zeros(rows * dl);
             backend::scatter_add_rows(&dh_sc, s_rows, &mut dh_full, dl);
             (ml, dh_full)
         } else {
-            let (l_cpu, dh_full) = backend::lm_head_cross_entropy_backward_weighted(
+            let s = if rows > 0 { loss_scale / (rows as f32) } else { 0.0 };
+            let (l_cpu, dh_full) = backend::lm_ce_bwd_reuse(
                 &h_f, &self.model.lm_head, targets, &mut self.g_lm_head,
-                rows, dl, VOCAB_PAD, loss_scale, loss_scale,
+                rows, dl, VOCAB_PAD, VOCAB_PAD, s, s,
             );
-            let ml = if cfg!(feature = "cuda") { backend::loss_read() } else { l_cpu };
+            let ml = if cfg!(feature = "cuda") {
+                if defer_loss_read { 0.0 } else { backend::fast_loss_read() }
+            } else {
+                l_cpu
+            };
             (ml, dh_full)
         };
 
-        // Aux Byte-Surprisal Head Loss (clamped to 0..255 byte targets)
-        let aux_targets: Vec<usize> = targets.iter().map(|&t| if t < 256 { t } else { b'\n' as usize }).collect();
-        let (_aux_l, dh_aux) = backend::lm_head_cross_entropy_backward_weighted(
-            &h_aux, &self.model.w_aux, &aux_targets, &mut self.g_w_aux,
-            rows, dl, 256, AUX_LOSS_WEIGHT * loss_scale, loss_scale,
+        // Aux Byte-Surprisal Head Loss (reuses cached `aux_logits` from `router1_prep_into`!)
+        let dh_aux = backend::aux_ce_bwd_from_cached(
+            &h_aux, &self.model.w_aux, targets, &mut self.g_w_aux, rows, dl, loss_scale,
         );
 
         // === Analytical Backward ===
@@ -2560,7 +2897,7 @@ impl FlagshipTrainer {
             &c1_out, &c1_bar, &p1_buf, &route1.seq_offs, &d_c1_bar, batch, total_m1, dt,
         );
 
-        // Trunk backward (recomputing 1 layer at a time if `grad_ckpt == true`)
+        // Trunk backward (recomputing 1 layer at a time if `grad_ckpt == true`, with `None` balance slot!)
         if self.grad_ckpt {
             for l in (0..n_trunk).rev() {
                 let tb = &self.model.trunk_blocks[l];
@@ -2569,7 +2906,7 @@ impl FlagshipTrainer {
                 tb.bal_fam.set(bal_snap[0]);
                 tb.bal_kv.set(bal_snap[1]);
                 tb.bal_tpr.set(bal_snap[2]);
-                let (_re_out, tp_opt) = tb.forward(x_in_l, batch, m1_step, true, false);
+                let (_re_out, tp_opt) = tb.forward(x_in_l, batch, m1_step, true, None);
                 tb.bal_fam.set(post_bal[0]);
                 tb.bal_kv.set(post_bal[1]);
                 tb.bal_tpr.set(post_bal[2]);
@@ -2607,174 +2944,207 @@ impl FlagshipTrainer {
         backend::scatter_add_rows(&dc1_bnd, &route1.sel_idx, &mut dx_enc, dl);
 
         let dx0 = FlagshipModel::bwd_local(&self.model.enc_block, &eraw, &enc_tape, &dx_enc, &mut self.g_enc, &mut d_eraw);
-        backend::engram4_scatter_add(&mut self.g_engram_tables, &eg_idx4, &d_eraw, rows, self.model.cfg.engram_hd);
-        backend::embed_backward(&dx0, tokens, &mut self.g_emb, dl);
+        backend::engram4_scatter_add_4tbl_staged(
+            &mut self.g_engram_tables, tokens, &d_eraw, batch, seq_len, self.model.cfg.engram_hd, self.model.cfg.engram_slots,
+        );
+        backend::embed_bwd_staged(&dx0, tokens, &mut self.g_emb, rows, dl, IN_VOCAB);
 
         main_loss
     }
 
     pub fn step_opt(&mut self, lr: f32, wd: f32, grad_scale: f32, max_grad_norm: f32) -> f32 {
+        self.step_opt_ex(lr, wd, grad_scale, max_grad_norm, true)
+    }
+
+    pub fn step_opt_ex(&mut self, lr: f32, wd: f32, grad_scale: f32, max_grad_norm: f32, read_gnorm: bool) -> f32 {
         self.step += 1;
         let s = self.step;
+        self.model.sync_and_update_moe_balances();
 
-        let mut all_g: Vec<&Buf> = Vec::with_capacity(256);
-        all_g.push(&self.g_emb);
-        for g in &self.g_engram_tables { all_g.push(g); }
-        for g in &self.g_span_tables { all_g.push(g); }
-        self.g_enc.collect(&mut all_g);
-        if !self.decouple_aux_opt {
-            all_g.extend([&self.g_aux_norm, &self.g_w_aux]);
-        }
-        all_g.extend([
-            &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
-            &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
-        ]);
-        for tg in &self.g_trunk { tg.collect(&mut all_g); }
-        for dg in &self.g_dec { dg.collect(&mut all_g); }
-        all_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
-
-        let gnorm = backend::global_grad_norm(&all_g, grad_scale);
-        let clip = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / gnorm } else { 1.0 };
-        let eff = grad_scale * clip;
-
-        self.o_emb.step(&mut self.model.tok_emb, &self.g_emb, lr * 2.0, 0.0, s, eff);
-        for i in 0..self.model.engram_tables.len() {
-            self.o_engram[i].step(&mut self.model.engram_tables[i], &self.g_engram_tables[i], lr * 3.5, 0.005, s, eff);
-        }
-        for i in 0..self.model.span_tables.len() {
-            self.o_span[i].step(&mut self.model.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, s, eff);
-        }
-        self.o_enc.step(&mut self.model.enc_block, &self.g_enc, lr, wd, s, eff);
-
-        if self.decouple_aux_opt {
-            let aux_gn = (backend::global_grad_norm(&[&self.g_aux_norm, &self.g_w_aux], grad_scale) / AUX_LOSS_WEIGHT).max(1e-6);
-            let aux_clip = if aux_gn > 1.0 { 1.0 / aux_gn } else { 1.0 };
-            let eff_aux = (grad_scale / AUX_LOSS_WEIGHT) * aux_clip;
-            let lr_aux = (lr * 4.0).max(2.0e-3);
-            self.o_aux_norm.step(&mut self.model.aux_norm, &self.g_aux_norm, lr_aux, 0.0, s, eff_aux);
-            self.o_w_aux.step(&mut self.model.w_aux, &self.g_w_aux, lr_aux, wd, s, eff_aux);
-        } else {
-            self.o_aux_norm.step(&mut self.model.aux_norm, &self.g_aux_norm, lr, 0.0, s, eff);
-            self.o_w_aux.step(&mut self.model.w_aux, &self.g_w_aux, lr * 2.0, wd, s, eff);
-        }
-        if self.last_did_route1_sup {
-            self.o_w_route1.step(&mut self.model.w_route1, &self.g_w_route1, lr * 5.0, 0.01, s, 1.0);
-        }
-
-        self.o_w_span_proj.step(&mut self.model.w_span_proj, &self.g_w_span_proj, lr, wd, s, eff);
-        self.o_span_gate.step(&mut self.model.span_gate, &self.g_span_gate, lr, 0.0, s, eff);
-        self.o_pool_norm.step(&mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
-        self.o_pool_scale.step(&mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
-        self.o_w_up.step(&mut self.model.w_up, &self.g_w_up, lr, wd, s, eff);
-        self.o_w_down.step(&mut self.model.w_down, &self.g_w_down, lr, wd, s, eff);
-        self.o_coarse_scale.step(&mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, s, eff);
-        self.o_chunk_pos_emb.step(&mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, s, eff);
-
-        let use_batched_nm = backend::is_fast_gemm() && self.model.trunk_blocks.len() > 1;
-        for i in 0..self.model.trunk_blocks.len() {
-            self.o_trunk[i].step_non_batched(&mut self.model.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff, use_batched_nm);
-        }
-        if use_batched_nm {
-            let nm_lr = lr * 6.0;
-            let (mut pp, mut gp, mut mp, mut vp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-
-            // 1. Batched SWA QKV & o_w
-            let mut sh = (0usize, 0usize);
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if !b.is_moe {
-                    let oq = o.swa_qkv.as_mut().unwrap();
-                    if oq.use_normuon {
-                        sh = (oq.rows, oq.cols);
-                        pp.push(b.swa_qkv.as_mut().unwrap().as_mut_ptr());
-                        gp.push(g.swa_qkv.as_ref().unwrap().as_ptr());
-                        mp.push(oq.m.as_mut_ptr());
-                        vp.push(oq.v.as_mut_ptr());
-                    }
+        #[cfg(feature = "cuda")]
+        {
+            self.opt_scratch.clear_step();
+            {
+                let mut main_g: Vec<&Buf> = Vec::with_capacity(256);
+                main_g.push(&self.g_emb);
+                for g in &self.g_engram_tables { main_g.push(g); }
+                for g in &self.g_span_tables { main_g.push(g); }
+                self.g_enc.collect(&mut main_g);
+                if !self.decouple_aux_opt {
+                    main_g.extend([&self.g_aux_norm, &self.g_w_aux]);
+                }
+                main_g.extend([
+                    &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
+                    &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
+                ]);
+                for tg in &self.g_trunk { tg.collect(&mut main_g); }
+                for dg in &self.g_dec { dg.collect(&mut main_g); }
+                main_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
+                for b in main_g {
+                    self.opt_scratch.main_g_ptrs.push(b.as_ptr());
+                    self.opt_scratch.main_g_lens.push(b.len() as i32);
+                }
+                if self.decouple_aux_opt {
+                    self.opt_scratch.aux_g_ptrs.extend([self.g_aux_norm.as_ptr(), self.g_w_aux.as_ptr()]);
+                    self.opt_scratch.aux_g_lens.extend([self.g_aux_norm.len() as i32, self.g_w_aux.len() as i32]);
                 }
             }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
 
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if !b.is_moe && o.o_w.use_normuon {
-                    sh = (o.o_w.rows, o.o_w.cols);
-                    pp.push(b.o_w.as_mut_ptr()); gp.push(g.o_w.as_ptr());
-                    mp.push(o.o_w.m.as_mut_ptr()); vp.push(o.o_w.v.as_mut_ptr());
+            let norm_sq_dev = backend::multi_grad_norm2_ptrs(
+                &self.opt_scratch.main_g_ptrs,
+                &self.opt_scratch.main_g_lens,
+                &self.opt_scratch.aux_g_ptrs,
+                &self.opt_scratch.aux_g_lens,
+            );
+
+            let sc = &mut self.opt_scratch;
+            sc.push_1d(&mut self.o_emb, &mut self.model.tok_emb, &self.g_emb, lr * 2.0, 0.0, 0);
+            for i in 0..self.model.engram_tables.len() {
+                sc.push_1d(&mut self.o_engram[i], &mut self.model.engram_tables[i], &self.g_engram_tables[i], lr * 3.5, 0.005, 0);
+            }
+            for i in 0..self.model.span_tables.len() {
+                sc.push_1d(&mut self.o_span[i], &mut self.model.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, 0);
+            }
+            sc.push_local(&mut self.o_enc, &mut self.model.enc_block, &self.g_enc, lr, wd);
+
+            if self.decouple_aux_opt {
+                let lr_aux = (lr * 4.0).max(2.0e-3);
+                sc.push_1d(&mut self.o_aux_norm, &mut self.model.aux_norm, &self.g_aux_norm, lr_aux, 0.0, 1);
+                sc.push_2d(&mut self.o_w_aux, &mut self.model.w_aux, &self.g_w_aux, lr_aux, wd, 1);
+            } else {
+                sc.push_1d(&mut self.o_aux_norm, &mut self.model.aux_norm, &self.g_aux_norm, lr, 0.0, 0);
+                sc.push_2d(&mut self.o_w_aux, &mut self.model.w_aux, &self.g_w_aux, lr * 2.0, wd, 0);
+            }
+            if self.last_did_route1_sup {
+                sc.push_1d(&mut self.o_w_route1, &mut self.model.w_route1, &self.g_w_route1, lr * 5.0, 0.01, 2);
+            }
+
+            sc.push_2d(&mut self.o_w_span_proj, &mut self.model.w_span_proj, &self.g_w_span_proj, lr, wd, 0);
+            sc.push_1d(&mut self.o_span_gate, &mut self.model.span_gate, &self.g_span_gate, lr, 0.0, 0);
+            sc.push_1d(&mut self.o_pool_norm, &mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, 0);
+            sc.push_1d(&mut self.o_pool_scale, &mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, 0);
+            sc.push_2d(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr, wd, 0);
+            sc.push_2d(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr, wd, 0);
+            sc.push_1d(&mut self.o_coarse_scale, &mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, 0);
+            sc.push_1d(&mut self.o_chunk_pos_emb, &mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, 0);
+
+            for i in 0..self.model.trunk_blocks.len() {
+                sc.push_trunk(&mut self.o_trunk[i], &mut self.model.trunk_blocks[i], &self.g_trunk[i], lr, wd);
+            }
+            for i in 0..self.model.dec_blocks.len() {
+                sc.push_local(&mut self.o_dec[i], &mut self.model.dec_blocks[i], &self.g_dec[i], lr, wd);
+            }
+            sc.push_2d(&mut self.o_out_engram_proj, &mut self.model.out_engram_proj, &self.g_out_engram_proj, lr, wd, 0);
+            sc.push_1d(&mut self.o_out_engram_gate, &mut self.model.out_engram_gate, &self.g_out_engram_gate, lr, 0.0, 0);
+            sc.push_1d(&mut self.o_norm_f, &mut self.model.norm_f, &self.g_norm_f, lr, 0.0, 0);
+            sc.push_2d(&mut self.o_lm_head, &mut self.model.lm_head, &self.g_lm_head, lr * 2.0, wd, 0);
+
+            backend::multi_adamw_clipped(
+                &sc.adam_descs,
+                norm_sq_dev,
+                0.9,
+                0.95,
+                1e-8,
+                s,
+                grad_scale,
+                max_grad_norm,
+                AUX_LOSS_WEIGHT,
+                1.0,
+            );
+            for grp in &sc.nm_groups {
+                if !grp.p_ptrs.is_empty() {
+                    backend::normuon_step_batched_clipped(
+                        &grp.p_ptrs,
+                        &grp.g_ptrs,
+                        &grp.m_ptrs,
+                        &grp.v_ptrs,
+                        grp.rows,
+                        grp.cols,
+                        grp.lr,
+                        grp.wd,
+                        s,
+                        norm_sq_dev,
+                        grad_scale,
+                        max_grad_norm,
+                    );
                 }
             }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
-
-            // 2. Batched MoE kv_qkv, tpr_main, o_w
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if b.is_moe {
-                    let okv = o.kv_qkv.as_mut().unwrap();
-                    if okv.use_normuon {
-                        sh = (okv.rows, okv.cols);
-                        pp.push(b.kv_qkv.as_mut().unwrap().as_mut_ptr());
-                        gp.push(g.kv_qkv.as_ref().unwrap().as_ptr());
-                        mp.push(okv.m.as_mut_ptr());
-                        vp.push(okv.v.as_mut_ptr());
-                    }
-                }
+            backend::invalidate_multi_w_cache();
+            if read_gnorm {
+                backend::read_grad_norm2(grad_scale).0
+            } else {
+                0.0
             }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
-
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if b.is_moe {
-                    let ot = o.tpr_main.as_mut().unwrap();
-                    if ot.use_normuon {
-                        sh = (ot.rows, ot.cols);
-                        pp.push(b.tpr_main.as_mut().unwrap().as_mut_ptr());
-                        gp.push(g.tpr_main.as_ref().unwrap().as_ptr());
-                        mp.push(ot.m.as_mut_ptr());
-                        vp.push(ot.v.as_mut_ptr());
-                    }
-                }
-            }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
-
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if b.is_moe && o.o_w.use_normuon {
-                    sh = (o.o_w.rows, o.o_w.cols);
-                    pp.push(b.o_w.as_mut_ptr()); gp.push(g.o_w.as_ptr());
-                    mp.push(o.o_w.m.as_mut_ptr()); vp.push(o.o_w.v.as_mut_ptr());
-                }
-            }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
-
-            // 3. Batched FFN w1 & w2 across all Trunk layers!
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if o.ffn_w1.use_normuon {
-                    sh = (o.ffn_w1.rows, o.ffn_w1.cols);
-                    pp.push(b.ffn_w1.as_mut_ptr()); gp.push(g.ffn_w1.as_ptr());
-                    mp.push(o.ffn_w1.m.as_mut_ptr()); vp.push(o.ffn_w1.v.as_mut_ptr());
-                }
-            }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
-
-            pp.clear(); gp.clear(); mp.clear(); vp.clear();
-            for ((o, b), g) in self.o_trunk.iter_mut().zip(self.model.trunk_blocks.iter_mut()).zip(self.g_trunk.iter()) {
-                if o.ffn_w2.use_normuon {
-                    sh = (o.ffn_w2.rows, o.ffn_w2.cols);
-                    pp.push(b.ffn_w2.as_mut_ptr()); gp.push(g.ffn_w2.as_ptr());
-                    mp.push(o.ffn_w2.m.as_mut_ptr()); vp.push(o.ffn_w2.v.as_mut_ptr());
-                }
-            }
-            if !pp.is_empty() { backend::normuon_step_batched(&pp, &gp, &mp, &vp, sh.0, sh.1, nm_lr, wd, s, eff); }
         }
 
-        for i in 0..self.model.dec_blocks.len() {
-            self.o_dec[i].step(&mut self.model.dec_blocks[i], &self.g_dec[i], lr, wd, s, eff);
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = read_gnorm;
+            let mut all_g: Vec<&Buf> = Vec::with_capacity(256);
+            all_g.push(&self.g_emb);
+            for g in &self.g_engram_tables { all_g.push(g); }
+            for g in &self.g_span_tables { all_g.push(g); }
+            self.g_enc.collect(&mut all_g);
+            if !self.decouple_aux_opt {
+                all_g.extend([&self.g_aux_norm, &self.g_w_aux]);
+            }
+            all_g.extend([
+                &self.g_w_span_proj, &self.g_span_gate, &self.g_pool_norm, &self.g_pool_scale,
+                &self.g_w_up, &self.g_w_down, &self.g_coarse_scale, &self.g_chunk_pos_emb,
+            ]);
+            for tg in &self.g_trunk { tg.collect(&mut all_g); }
+            for dg in &self.g_dec { dg.collect(&mut all_g); }
+            all_g.extend([&self.g_out_engram_proj, &self.g_out_engram_gate, &self.g_norm_f, &self.g_lm_head]);
+
+            let gnorm = backend::global_grad_norm(&all_g, grad_scale);
+            let clip = if max_grad_norm > 0.0 && gnorm > max_grad_norm { max_grad_norm / gnorm } else { 1.0 };
+            let eff = grad_scale * clip;
+
+            self.o_emb.step(&mut self.model.tok_emb, &self.g_emb, lr * 2.0, 0.0, s, eff);
+            for i in 0..self.model.engram_tables.len() {
+                self.o_engram[i].step(&mut self.model.engram_tables[i], &self.g_engram_tables[i], lr * 3.5, 0.005, s, eff);
+            }
+            for i in 0..self.model.span_tables.len() {
+                self.o_span[i].step(&mut self.model.span_tables[i], &self.g_span_tables[i], lr * 3.5, 0.005, s, eff);
+            }
+            self.o_enc.step(&mut self.model.enc_block, &self.g_enc, lr, wd, s, eff);
+
+            if self.decouple_aux_opt {
+                let aux_gn = (backend::global_grad_norm(&[&self.g_aux_norm, &self.g_w_aux], grad_scale) / AUX_LOSS_WEIGHT).max(1e-6);
+                let aux_clip = if aux_gn > 1.0 { 1.0 / aux_gn } else { 1.0 };
+                let eff_aux = (grad_scale / AUX_LOSS_WEIGHT) * aux_clip;
+                let lr_aux = (lr * 4.0).max(2.0e-3);
+                self.o_aux_norm.step(&mut self.model.aux_norm, &self.g_aux_norm, lr_aux, 0.0, s, eff_aux);
+                self.o_w_aux.step(&mut self.model.w_aux, &self.g_w_aux, lr_aux, wd, s, eff_aux);
+            } else {
+                self.o_aux_norm.step(&mut self.model.aux_norm, &self.g_aux_norm, lr, 0.0, s, eff);
+                self.o_w_aux.step(&mut self.model.w_aux, &self.g_w_aux, lr * 2.0, wd, s, eff);
+            }
+            if self.last_did_route1_sup {
+                self.o_w_route1.step(&mut self.model.w_route1, &self.g_w_route1, lr * 5.0, 0.01, s, 1.0);
+            }
+
+            self.o_w_span_proj.step(&mut self.model.w_span_proj, &self.g_w_span_proj, lr, wd, s, eff);
+            self.o_span_gate.step(&mut self.model.span_gate, &self.g_span_gate, lr, 0.0, s, eff);
+            self.o_pool_norm.step(&mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, s, eff);
+            self.o_pool_scale.step(&mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, s, eff);
+            self.o_w_up.step(&mut self.model.w_up, &self.g_w_up, lr, wd, s, eff);
+            self.o_w_down.step(&mut self.model.w_down, &self.g_w_down, lr, wd, s, eff);
+            self.o_coarse_scale.step(&mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, s, eff);
+            self.o_chunk_pos_emb.step(&mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, s, eff);
+
+            for i in 0..self.model.trunk_blocks.len() {
+                self.o_trunk[i].step_non_batched(&mut self.model.trunk_blocks[i], &self.g_trunk[i], lr, wd, s, eff, false);
+            }
+            for i in 0..self.model.dec_blocks.len() {
+                self.o_dec[i].step(&mut self.model.dec_blocks[i], &self.g_dec[i], lr, wd, s, eff);
+            }
+            self.o_out_engram_proj.step(&mut self.model.out_engram_proj, &self.g_out_engram_proj, lr, wd, s, eff);
+            self.o_out_engram_gate.step(&mut self.model.out_engram_gate, &self.g_out_engram_gate, lr, 0.0, s, eff);
+            self.o_norm_f.step(&mut self.model.norm_f, &self.g_norm_f, lr, 0.0, s, eff);
+            self.o_lm_head.step(&mut self.model.lm_head, &self.g_lm_head, lr * 2.0, wd, s, eff);
+            gnorm
         }
-        self.o_out_engram_proj.step(&mut self.model.out_engram_proj, &self.g_out_engram_proj, lr, wd, s, eff);
-        self.o_out_engram_gate.step(&mut self.model.out_engram_gate, &self.g_out_engram_gate, lr, 0.0, s, eff);
-        self.o_norm_f.step(&mut self.model.norm_f, &self.g_norm_f, lr, 0.0, s, eff);
-        self.o_lm_head.step(&mut self.model.lm_head, &self.g_lm_head, lr * 2.0, wd, s, eff);
-        gnorm
     }
 }
 
@@ -2782,7 +3152,12 @@ impl FlagshipTrainer {
 // 8. True O(1)-Memory, Zero-PCIe GPU-Resident Streaming & Multi-Byte Speculative Engine
 // =============================================================================
 
+const AUX_ROUTE_PAD: usize = 264;
+const B_PREFILL: usize = 2048;
+
 struct LocalStreamState {
+    w_attn_all: Buf,   // [p_stride * dim] pre-concatenated `[qkv_w (3d); ks_w (nh); gate_w (nh); pad_to_8]`
+    p_stride: usize,
     canon_ring: Buf,   // [16 * dim] rollback-safe 16-slot ring indexed by `pos & 15`
     prev_qn_ring: Buf, // [16 * dim] rollback-safe 16-slot ring indexed by `pos & 15`
     k_ring: Buf,       // [ring_cap * dim] where `ring_cap = swa_window + 16`
@@ -2793,8 +3168,16 @@ struct LocalStreamState {
 impl LocalStreamState {
     fn new(b: &LocalBlock) -> Self {
         let d = b.dim;
+        let nh = b.n_heads;
+        let p_stride = ((3 * d + 2 * nh) + 7) & !7;
+        let mut w_attn_all = Buf::zeros(p_stride * d);
+        w_attn_all.copy_range_from(0, &b.qkv_w, 0, 3 * d * d);
+        w_attn_all.copy_range_from(3 * d * d, &b.ks_w, 0, nh * d);
+        w_attn_all.copy_range_from((3 * d + nh) * d, &b.gate_w, 0, nh * d);
         let ring_cap = b.swa_window.max(1) + 16;
         Self {
+            w_attn_all,
+            p_stride,
             canon_ring: Buf::zeros(16 * d),
             prev_qn_ring: Buf::zeros(16 * d),
             k_ring: Buf::zeros(ring_cap * d),
@@ -2803,8 +3186,9 @@ impl LocalStreamState {
         }
     }
 
-    /// Runs `rows` (`1..=16`) causal steps starting at `start_pos` 100% on GPU.
-    /// Rollback of up to 12 speculative steps requires zero memory copies (`ring_cap = win + 16`)!
+    /// Runs `rows` causal steps starting at `start_pos` 100% on GPU:
+    /// - `rows <= 16`: rollback-safe ring path (`ring_cap = win + 16`) for 1-byte & speculative decode (`spec_k <= 8`).
+    /// - `rows > 16`: fully parallel multi-block prefill path across up to `B_PREFILL = 2048` rows in one sweep!
     fn step_rows(&mut self, b: &LocalBlock, eraw: &Buf, x_in: &Buf, start_pos: usize, rows: usize) -> Buf {
         let d = b.dim;
         let nh = b.n_heads;
@@ -2812,56 +3196,87 @@ impl LocalStreamState {
         let win = b.swa_window;
 
         let h1_buf = backend::rmsnorm(x_in, &b.norm1, rows, d, 1e-6);
-        let qkv = backend::linear(&h1_buf, &b.qkv_w, rows, d, 3 * d);
-        let (q_raw, k_raw, v_buf) = backend::qkv_split(&qkv, rows, d);
-        let q_n = backend::rmsnorm(&q_raw, &b.q_norm, rows * nh, hd, 1e-6);
-        let k_n = backend::rmsnorm(&k_raw, &b.k_norm, rows * nh, hd, 1e-6);
-        let ks_logit = backend::linear(&h1_buf, &b.ks_w, rows, d, nh);
+        let proj_all = backend::linear(&h1_buf, &self.w_attn_all, rows, d, self.p_stride);
 
-        let (c4, q_rope) = backend::flagship_local_prep_ring(
-            &h1_buf,
-            &b.canon_w,
-            &q_n,
-            &k_n,
-            &v_buf,
-            &ks_logit,
-            &mut self.canon_ring,
-            &mut self.prev_qn_ring,
-            &mut self.k_ring,
-            &mut self.v_ring,
-            start_pos,
-            rows,
-            d,
-            nh,
-            hd,
-            self.ring_cap,
-        );
+        let (c4, attn_comb) = if rows <= 16 {
+            let (c4, q_rope, g_swa) = backend::flagship_local_fused_prep_ring(
+                &h1_buf,
+                &proj_all,
+                &b.q_norm,
+                &b.k_norm,
+                &b.canon_w,
+                &mut self.canon_ring,
+                &mut self.prev_qn_ring,
+                &mut self.k_ring,
+                &mut self.v_ring,
+                start_pos,
+                rows,
+                d,
+                nh,
+                hd,
+                self.p_stride,
+                self.ring_cap,
+                1e-6,
+            );
+            let (ac, _) = backend::flagship_ring_sdpa_gated(
+                &q_rope,
+                &self.k_ring,
+                &self.v_ring,
+                Some(&g_swa),
+                start_pos,
+                rows,
+                nh,
+                hd,
+                win,
+                self.ring_cap,
+                false,
+            );
+            (c4, ac)
+        } else {
+            let pcnt = start_pos.min(win.saturating_sub(1));
+            let (c4, q_rope, ke, ve, g_swa) = backend::flagship_local_prefill_ring(
+                &h1_buf,
+                &proj_all,
+                &b.q_norm,
+                &b.k_norm,
+                &b.canon_w,
+                &mut self.canon_ring,
+                &mut self.prev_qn_ring,
+                &mut self.k_ring,
+                &mut self.v_ring,
+                start_pos,
+                pcnt,
+                rows,
+                d,
+                nh,
+                hd,
+                self.p_stride,
+                self.ring_cap,
+                1e-6,
+            );
+            let (ac, _) = backend::flagship_ring_sdpa_prefill(
+                &q_rope,
+                &ke,
+                &ve,
+                Some(&g_swa),
+                pcnt,
+                rows,
+                nh,
+                hd,
+                win,
+                false,
+            );
+            (c4, ac)
+        };
 
-        let (o_swa, _) = backend::flagship_ring_sdpa(
-            &q_rope,
-            &self.k_ring,
-            &self.v_ring,
-            start_pos,
-            rows,
-            nh,
-            hd,
-            win,
-            self.ring_cap,
-            false,
-        );
-        let g_swa = backend::linear(&h1_buf, &b.gate_w, rows, d, nh);
-        let attn_comb = backend::head_gate_fwd(&o_swa, &g_swa, rows, nh, hd);
         let attn_out = backend::linear(&attn_comb, &b.out_proj_w, rows, d, d);
-        let x1_a = backend::axpy(x_in, &attn_out, 1.0);
-        let x1 = backend::axpy(&x1_a, &c4, 1.0);
+        let (x1, h2) = backend::flagship_add3_rmsnorm(x_in, &attn_out, &c4, &b.norm2, rows, d, 1e-6);
 
-        let h2 = backend::rmsnorm(&x1, &b.norm2, rows, d, 1e-6);
         let u = backend::linear(&h2, &b.w1, rows, d, 2 * d);
         let a = backend::relu2(&u);
         let ffn_out = backend::linear(&a, &b.w2, rows, 2 * d, d);
-        let x_plus_ffn = backend::axpy(&x1, &ffn_out, 1.0);
         let e_proj = backend::linear(eraw, &b.engram_proj, rows, b.eg_in, d);
-        backend::ctx_gate_add_fwd(&x_plus_ffn, &h2, &e_proj, &b.engram_gate, rows, d)
+        backend::flagship_axpy_ctx_gate_add(&x1, &ffn_out, &h2, &e_proj, &b.engram_gate, rows, d)
     }
 }
 
@@ -2872,6 +3287,9 @@ enum TrunkStreamLayer {
         ring_cap: usize,
     },
     MesMoe {
+        // Pre-concatenated 8-in-1 `[moe_stride, dt]` super-projection for cached BF16 Tensor Core GEMM
+        w_moe_all: Buf,
+        moe_stride: usize,
         // SWA(chunk_kv) sliding window over Pure-NoPE KV on GPU
         swa_k_ring: Buf,
         swa_v_ring: Buf,
@@ -2983,7 +3401,26 @@ impl FlagshipStreamState {
                     let ckv = tb.chunk_kv.max(1);
                     let swa_ring_cap = ckv + 4;
                     let cap = tb.cap_kv.max(1);
+                    let raw_moe = 3 * d_kv + 3 * h_kv + 5 * d_tpr + 4 * h_tpr + 1;
+                    let moe_stride = (raw_moe + 7) & !7;
+                    let mut w_moe_all = Buf::zeros(moe_stride * dt);
+                    let mut r_off = 0usize;
+                    for (w_opt, n_rows) in [
+                        (tb.kv_qkv.as_ref().unwrap(), 3 * d_kv),
+                        (tb.kv_beta.as_ref().unwrap(), h_kv),
+                        (tb.kv_gloc.as_ref().unwrap(), h_kv),
+                        (tb.kv_gglb.as_ref().unwrap(), h_kv),
+                        (tb.tpr_main.as_ref().unwrap(), 5 * d_tpr),
+                        (tb.tpr_gates.as_ref().unwrap(), 2 * h_tpr),
+                        (tb.tpr_qaks.as_ref().unwrap(), 2 * h_tpr),
+                        (tb.r_wfam.as_ref().unwrap(), 1),
+                    ] {
+                        w_moe_all.copy_range_from(r_off * dt, w_opt, 0, n_rows * dt);
+                        r_off += n_rows;
+                    }
                     TrunkStreamLayer::MesMoe {
+                        w_moe_all,
+                        moe_stride,
                         swa_k_ring: Buf::zeros(swa_ring_cap * d_kv),
                         swa_v_ring: Buf::zeros(swa_ring_cap * d_kv),
                         swa_ring_cap,
@@ -3009,7 +3446,7 @@ impl FlagshipStreamState {
             })
             .collect();
 
-        let mut w_aux_route = Buf::uninit(260 * dl);
+        let mut w_aux_route = Buf::zeros(AUX_ROUTE_PAD * dl);
         w_aux_route.copy_range_from(0, &model.w_aux, 0, 256 * dl);
         w_aux_route.copy_range_from(256 * dl, &model.w_route1, 0, 4 * dl);
 
@@ -3102,7 +3539,7 @@ impl FlagshipStreamState {
         };
 
         let h_aux = backend::rmsnorm(&x_enc, &model.aux_norm, 1, dl, 1e-6);
-        let aux_and_p4 = backend::linear(&h_aux, &self.w_aux_route, 1, dl, 260).to_vec();
+        let aux_and_p4 = backend::linear(&h_aux, &self.w_aux_route, 1, dl, AUX_ROUTE_PAD).to_vec();
         let mut next_aux = [0.0f32; 256];
         next_aux.copy_from_slice(&aux_and_p4[..256]);
         self.prev_aux_logits = Some(next_aux);
@@ -3281,36 +3718,31 @@ impl FlagshipStreamState {
         (logits, want_fire)
     }
 
-    /// Fast 16-Byte Batched GPU-Resident Prompt Prefill:
-    /// Batches `tok_emb + engram4 + enc_block + aux_norm + w_aux_route` 16 bytes at a time (`16x` fewer
-    /// kernel launches & PCIe syncs!), batches consecutive intra-chunk spans through `dec_blocks`, and
-    /// skips all intermediate `out_engram + norm_f + lm_head` projections until the final prompt byte!
+    /// Parallel Batched `B_PREFILL = 2048` GPU-Resident Prompt Prefill:
+    /// Evaluates up to 2,048 prompt bytes per sweep in parallel through `tok_emb + engram4 + enc_block + w_aux_route`,
+    /// batches ALL triggered Trunk chunk fires (`m_fire`) in ONE parallel multi-step pass across all Trunk layers,
+    /// batches ALL `blk` bytes through `dec_blocks` in ONE parallel pass, and computes `lm_head` ONLY on the final byte!
     pub fn prefill(&mut self, model: &FlagshipModel, toks: &[usize]) -> Vec<f32> {
         if toks.is_empty() {
             return vec![0.0f32; VOCAB_PAD];
         }
         let dl = model.cfg.d_local;
+        let dt = model.cfg.d_trunk;
+        let ks = model.cfg.dechunk_slots;
         let eg_hd = model.cfg.engram_hd;
         let eg_in = 4 * eg_hd;
         let mask_eg = (model.cfg.engram_slots - 1) as u64;
-
-        let blk_max = 16usize;
-        let mut xenc_span = Buf::uninit(blk_max * dl);
-        let mut eraw_span = Buf::uninit(blk_max * eg_in);
-        let mut xenc_1 = Buf::uninit(dl);
-        let mut eraw_1 = Buf::uninit(eg_in);
-        let mut cpos_span = [0i32; 16];
 
         let n = toks.len();
         let mut base = 0usize;
         let mut last_lg = Vec::new();
 
         while base < n {
-            let blk = (n - base).min(blk_max);
+            let blk = (n - base).min(B_PREFILL);
             let t_blk0 = self.byte_steps;
             let slice = &toks[base..base + blk];
 
-            // 1. Batched `[blk]` embedding + head-major `[4, blk]` engram4 + `enc_block` (`blk <= 16` rows!)
+            // 1. Parallel `[blk]` embedding + head-major `[4, blk]` engram4 + `enc_block` + `aux_route`
             let x0_blk = backend::embed_lookup(&model.tok_emb, slice, dl);
             let mut idx4 = vec![0i32; 4 * blk];
             for r in 0..blk {
@@ -3331,16 +3763,24 @@ impl FlagshipStreamState {
             let eraw_blk = backend::engram4_gather(&model.engram_tables, &idx4, blk, eg_hd);
             let xenc_blk = self.enc_state.step_rows(&model.enc_block, &eraw_blk, &x0_blk, t_blk0, blk);
             let h_aux_blk = backend::rmsnorm(&xenc_blk, &model.aux_norm, blk, dl, 1e-6);
-            let aux_p4_blk = backend::linear(&h_aux_blk, &self.w_aux_route, blk, dl, 260).to_vec();
+            let aux_p4_blk = backend::linear(&h_aux_blk, &self.w_aux_route, blk, dl, AUX_ROUTE_PAD).to_vec();
 
-            // 2. Evaluate causal router across the `blk` rows & flush coalesced intra-chunk spans to `dec_blocks`
-            let mut span_len = 0usize;
-            let mut span_t0 = t_blk0;
+            // 2. Exact causal Router-1 scan on CPU across `blk` rows
+            let had_prior_trunk = self.trunk_calls > 0;
+            let mut fire_rows: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
+            let mut fire_peff: Vec<f32> = Vec::with_capacity(blk / 2 + 2);
+            let mut fire_sh0: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
+            let mut fire_sh1: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
+            let mut seg_starts: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
+            let mut seg_ends: Vec<i32> = Vec::with_capacity(blk / 2 + 2);
+            let mut cur_seg_start = 0usize;
+            let mut srow = vec![0i32; blk];
+            let mut cpos = vec![0i32; blk];
+            let mut cur_fire_idx = 0usize;
 
             for r in 0..blk {
                 let t_cur = t_blk0 + r;
                 let tk = slice[r];
-                let is_last_in_prompt = base + r + 1 == n;
 
                 let s_nats = if let Some(ref prev_lg) = self.prev_aux_logits {
                     let mut mx = f32::NEG_INFINITY;
@@ -3359,7 +3799,7 @@ impl FlagshipStreamState {
                     0.0
                 };
 
-                let row_ap = &aux_p4_blk[r * 260..(r + 1) * 260];
+                let row_ap = &aux_p4_blk[r * AUX_ROUTE_PAD..(r + 1) * AUX_ROUTE_PAD];
                 let mut next_aux = [0.0f32; 256];
                 next_aux.copy_from_slice(&row_ap[..256]);
                 self.prev_aux_logits = Some(next_aux);
@@ -3395,49 +3835,119 @@ impl FlagshipStreamState {
                     (fire, p)
                 };
 
-                xenc_1.copy_range_from(0, &xenc_blk, r * dl, dl);
-                eraw_1.copy_range_from(0, &eraw_blk, r * eg_in, eg_in);
-
                 if want_fire {
-                    if span_len > 0 {
-                        let _ = self.run_dec_batch(model, &xenc_span, &eraw_span, &cpos_span[..span_len], span_t0, span_len, 0);
-                        span_len = 0;
+                    if self.record_boundaries {
+                        self.recorded_boundaries.push(t_cur);
+                        if self.dfa_state != 0 && t_cur > 0 {
+                            self.recorded_mid_utf8_splits += 1;
+                        }
                     }
-                    self.execute_trunk_fire(model, &xenc_1, tk, t_cur, p_raw);
-                    let cp0 = [self.cur_chunk_pos as i32];
-                    last_lg = self.run_dec_batch(
-                        model,
-                        &xenc_1,
-                        &eraw_1,
-                        &cp0,
-                        t_cur,
-                        1,
-                        if is_last_in_prompt { 1 } else { 0 },
-                    );
-                    span_t0 = t_cur + 1;
+                    let m_idx = self.trunk_calls + cur_fire_idx;
+                    let p_eff = if m_idx == 0 { 1.0 } else { p_raw.clamp(0.05, 0.995) };
+                    self.pending_span_toks.push(tk);
+                    let (sh0, sh1) = hash_span_2head(&self.pending_span_toks, model.cfg.span_slots);
+                    fire_rows.push(r as i32);
+                    fire_peff.push(p_eff);
+                    fire_sh0.push(sh0);
+                    fire_sh1.push(sh1);
+                    seg_starts.push(cur_seg_start as i32);
+                    seg_ends.push(r as i32);
+
+                    self.accum = 0.0;
+                    self.run_len = 0;
+                    self.cur_chunk_pos = 0;
+                    cur_fire_idx += 1;
+
+                    srow[r] = cur_fire_idx as i32;
+                    cpos[r] = 0;
+                    if t_cur == 0 {
+                        // At byte 0, `pending_pool_sum` seeds `x_enc[0]` for fire 1 and `pending_span_toks` retains `tok[0]`.
+                        cur_seg_start = 0;
+                    } else {
+                        cur_seg_start = r + 1;
+                        self.pending_span_toks.clear();
+                    }
                 } else {
-                    if span_len == 0 {
-                        span_t0 = t_cur;
-                    }
-                    self.execute_non_fire_pool(&xenc_1, tk, dl);
-                    xenc_span.copy_range_from(span_len * dl, &xenc_1, 0, dl);
-                    eraw_span.copy_range_from(span_len * eg_in, &eraw_1, 0, eg_in);
-                    cpos_span[span_len] = self.cur_chunk_pos as i32;
-                    span_len += 1;
+                    self.cur_chunk_pos = (self.cur_chunk_pos + 1).min(MAX_S1_CHUNK - 1);
+                    self.pending_span_toks.push(tk);
+                    srow[r] = cur_fire_idx as i32;
+                    cpos[r] = self.cur_chunk_pos as i32;
                 }
             }
+            seg_starts.push(cur_seg_start as i32);
+            seg_ends.push(blk as i32);
 
-            if span_len > 0 {
-                let ends_prompt = base + blk == n;
-                last_lg = self.run_dec_batch(
-                    model,
-                    &xenc_span,
-                    &eraw_span,
-                    &cpos_span[..span_len],
-                    span_t0,
-                    span_len,
-                    if ends_prompt { 1 } else { 0 },
-                );
+            // 3. Deterministic Sequential-Order GPU Pool Accumulation + Batched `m_fire` Trunk Pass!
+            let m_fire = cur_fire_idx;
+            let pool_sums = backend::flagship_prefill_pool_segs(
+                &xenc_blk,
+                &self.pending_pool_sum,
+                &seg_starts,
+                &seg_ends,
+                m_fire + 1,
+                dl,
+                had_prior_trunk,
+            );
+            self.pending_pool_sum.copy_range_from(0, &pool_sums, m_fire * dl, dl);
+
+            let dechunk_table = if m_fire > 0 {
+                let c1_bnd = backend::gather_rows(&xenc_blk, &fire_rows, dl);
+                let c1_pool_norm = backend::rmsnorm(&pool_sums, &model.pool_norm, m_fire, dl, 1e-6);
+                let c1_byte = backend::vec_scale_add_fwd(&c1_bnd, &c1_pool_norm, &model.pool_scale, m_fire, dl);
+                let c1_up = backend::linear(&c1_byte, &model.w_up, m_fire, dl, dt);
+
+                let s0 = backend::gather_rows(&model.span_tables[0], &fire_sh0, model.cfg.span_hd);
+                let s1 = backend::gather_rows(&model.span_tables[1], &fire_sh1, model.cfg.span_hd);
+                let s_raw = backend::concat_halves(&s0, &s1, m_fire, model.cfg.span_hd);
+                let s_proj = backend::linear(&s_raw, &model.w_span_proj, m_fire, 2 * model.cfg.span_hd, dt);
+                let mut c_cur = backend::ctx_gate_add_fwd(&c1_up, &c1_up, &s_proj, &model.span_gate, m_fire, dt);
+
+                let m_start = self.trunk_calls;
+                for (l_idx, tb) in model.trunk_blocks.iter().enumerate() {
+                    c_cur = Self::step_trunk_layer_rows(&mut self.trunk_states[l_idx], tb, &c_cur, m_start, m_fire);
+                }
+
+                let p_eff_buf = Buf::from_slice(&fire_peff);
+                let c1_bar_all = backend::flagship_c1_ema_scan(&c_cur, &p_eff_buf, &mut self.c1_bar_state, m_fire, dt);
+                let new_dechunks = backend::linear(&c1_bar_all, &model.w_down, m_fire, dt, ks * dl);
+
+                let mut dtab = Buf::uninit((1 + m_fire) * ks * dl);
+                dtab.copy_range_from(0, &self.cur_dechunk_slots, 0, ks * dl);
+                dtab.copy_range_from(ks * dl, &new_dechunks, 0, m_fire * ks * dl);
+                self.cur_dechunk_slots.copy_range_from(0, &new_dechunks, (m_fire - 1) * ks * dl, ks * dl);
+                self.trunk_calls += m_fire;
+                dtab
+            } else {
+                let mut dtab = Buf::uninit(ks * dl);
+                dtab.copy_range_from(0, &self.cur_dechunk_slots, 0, ks * dl);
+                dtab
+            };
+
+            // 4. Parallel `[blk]` Decoder Sweep + Final-Byte `lm_head` Only at End of Prompt!
+            let mut x_dec = backend::flagship_dechunk_pos_batched(
+                &xenc_blk,
+                &dechunk_table,
+                &model.coarse_scale,
+                &model.chunk_pos_emb,
+                &srow,
+                &cpos,
+                blk,
+                dl,
+                ks,
+            );
+            for (d_idx, db) in model.dec_blocks.iter().enumerate() {
+                x_dec = self.dec_states[d_idx].step_rows(db, &eraw_blk, &x_dec, t_blk0, blk);
+            }
+
+            if base + blk == n {
+                let mut last_x = Buf::uninit(dl);
+                last_x.copy_range_from(0, &x_dec, (blk - 1) * dl, dl);
+                let mut last_e = Buf::uninit(eg_in);
+                last_e.copy_range_from(0, &eraw_blk, (blk - 1) * eg_in, eg_in);
+                let out_e_proj = backend::linear(&last_e, &model.out_engram_proj, 1, eg_in, dl);
+                let x_final = backend::ctx_gate_add_fwd(&last_x, &last_x, &out_e_proj, &model.out_engram_gate, 1, dl);
+                let h_f = backend::rmsnorm(&x_final, &model.norm_f, 1, dl, 1e-6);
+                last_lg = backend::linear(&h_f, &model.lm_head, 1, dl, VOCAB_PAD).to_vec();
             }
 
             self.byte_steps += blk;
@@ -3578,7 +4088,7 @@ impl FlagshipStreamState {
             let mut k_eff = 1usize;
             while k_eff < max_rows {
                 let Some(aux_lg) = self.prev_aux_logits else { break };
-                let hat_tok = draft_greedy_utf8_aux(&aux_lg, self.dfa_state, rep_pen, &sim_recent);
+                let Some(hat_tok) = draft_greedy_utf8_aux(&aux_lg, self.dfa_state, rep_pen, &sim_recent) else { break };
                 let pre_draft_snap = self.snap_outer_scalars();
 
                 let tr = t0 + k_eff;
@@ -3709,24 +4219,63 @@ impl FlagshipStreamState {
         }
     }
 
+    #[inline]
     fn step_trunk_layer(st: &mut TrunkStreamLayer, tb: &FlagshipTrunkBlock, x_1: &Buf, m_pos: usize) -> Buf {
+        Self::step_trunk_layer_rows(st, tb, x_1, m_pos, 1)
+    }
+
+    fn step_trunk_layer_rows(
+        st: &mut TrunkStreamLayer,
+        tb: &FlagshipTrunkBlock,
+        x_in: &Buf,
+        m_start: usize,
+        rows: usize,
+    ) -> Buf {
         let d = tb.dim;
         let nh = tb.n_heads;
         let hd = d / nh;
-        let h1 = backend::rmsnorm(x_1, &tb.norm1, 1, d, 1e-6);
+        let h1 = backend::rmsnorm(x_in, &tb.norm1, rows, d, 1e-6);
 
         let y_comb = match st {
             TrunkStreamLayer::Swa { k_ring, v_ring, ring_cap } => {
-                let qkv = backend::linear(&h1, tb.swa_qkv.as_ref().unwrap(), 1, d, 3 * d);
-                let (q_pre, k_pre, v_pre) = backend::qkv_split(&qkv, 1, d);
-                let q_n = backend::rmsnorm(&q_pre, tb.swa_qn.as_ref().unwrap(), nh, hd, 1e-6);
-                let k_n = backend::rmsnorm(&k_pre, tb.swa_kn.as_ref().unwrap(), nh, hd, 1e-6);
-                let q_attn = backend::flagship_trunk_ring_write(
-                    &q_n, &k_n, &v_pre, k_ring, v_ring, m_pos, d, hd, *ring_cap, true,
-                );
-                backend::flagship_ring_sdpa(&q_attn, k_ring, v_ring, m_pos, 1, nh, hd, tb.swa_win, *ring_cap, false).0
+                let qkv = backend::linear(&h1, tb.swa_qkv.as_ref().unwrap(), rows, d, 3 * d);
+                if rows == 1 {
+                    let q_attn = backend::flagship_trunk_swa_single_ring(
+                        &qkv,
+                        tb.swa_qn.as_ref().unwrap(),
+                        tb.swa_kn.as_ref().unwrap(),
+                        k_ring,
+                        v_ring,
+                        m_start,
+                        d,
+                        nh,
+                        hd,
+                        *ring_cap,
+                        1e-6,
+                    );
+                    backend::flagship_ring_sdpa(&q_attn, k_ring, v_ring, m_start, 1, nh, hd, tb.swa_win, *ring_cap, false).0
+                } else {
+                    let pcnt = m_start.min(tb.swa_win.saturating_sub(1));
+                    let (q_attn, ke, ve) = backend::flagship_trunk_swa_prefill_ring(
+                        &qkv,
+                        tb.swa_qn.as_ref().unwrap(),
+                        tb.swa_kn.as_ref().unwrap(),
+                        k_ring,
+                        v_ring,
+                        m_start,
+                        pcnt,
+                        rows,
+                        d,
+                        nh,
+                        hd,
+                        *ring_cap,
+                        1e-6,
+                    );
+                    backend::flagship_ring_sdpa_prefill(&q_attn, &ke, &ve, None, pcnt, rows, nh, hd, tb.swa_win, false).0
+                }
             }
             TrunkStreamLayer::MesMoe {
+                w_moe_all, moe_stride,
                 swa_k_ring, swa_v_ring, swa_ring_cap,
                 bk, bv, bk16, bv16, bmass, butil, udelta, bpos_i32_bits, act_i32_bits,
                 pend_k, pend_v, pend_beta, h_kv, hd_kv, cap_kv,
@@ -3740,21 +4289,25 @@ impl FlagshipStreamState {
                 let h_tpr = d_tpr / 16;
                 let ckv = tb.chunk_kv;
 
-                let qkv_kv = backend::linear(&h1, tb.kv_qkv.as_ref().unwrap(), 1, d, 3 * d_kv);
-                let (q_pre_kv, k_pre_kv, v_pre_kv) = backend::qkv_split(&qkv_kv, 1, d_kv);
-                let q_norm_kv = backend::rmsnorm(&q_pre_kv, tb.kv_qn.as_ref().unwrap(), h_kv, hd_kv, 1e-6);
-                let k_norm_kv = backend::rmsnorm(&k_pre_kv, tb.kv_kn.as_ref().unwrap(), h_kv, hd_kv, 1e-6);
-                let beta_kv_raw = backend::linear(&h1, tb.kv_beta.as_ref().unwrap(), 1, d, h_kv);
-                let gloc_kv = backend::linear(&h1, tb.kv_gloc.as_ref().unwrap(), 1, d, h_kv);
-                let gglb_kv = backend::linear(&h1, tb.kv_gglb.as_ref().unwrap(), 1, d, h_kv);
+                let pm = backend::linear(&h1, w_moe_all, rows, d, *moe_stride);
+                let (q_norm_kv, k_norm_kv, v_pre_kv, beta_kv_raw, gloc_kv, gglb_kv, proj_tpr, gates_tpr, gv_tpr, z_fam_raw) =
+                    backend::flagship_moe_unpack_norm(
+                        &pm,
+                        tb.kv_qn.as_ref().unwrap(),
+                        tb.kv_kn.as_ref().unwrap(),
+                        rows,
+                        d_kv,
+                        h_kv,
+                        hd_kv,
+                        d_tpr,
+                        h_tpr,
+                        *moe_stride,
+                        1e-6,
+                    );
 
-                let proj_tpr = backend::linear(&h1, tb.tpr_main.as_ref().unwrap(), 1, d, 5 * d_tpr);
-                let gates_tpr = backend::linear(&h1, tb.tpr_gates.as_ref().unwrap(), 1, d, 2 * h_tpr);
                 let (r1_b, _, r2_b, _, q1_b, _, q2_b, _, f_b, gam_b, bet_b) =
-                    backend::tpr_prep_fwd(&proj_tpr, &gates_tpr, 1, h_tpr, 1, 0);
-                let gv_tpr = backend::linear(&h1, tb.tpr_qaks.as_ref().unwrap(), 1, d, 2 * h_tpr);
+                    backend::tpr_prep_fwd(&proj_tpr, &gates_tpr, rows, h_tpr, 1, 0);
 
-                let z_fam_raw = backend::linear(&h1, tb.r_wfam.as_ref().unwrap(), 1, d, 1);
                 let (probs4, beta_kv_routed, _) = backend::moe4_prep_fwd(
                     &z_fam_raw,
                     tb.r_bfam.as_ref().unwrap(),
@@ -3768,20 +4321,31 @@ impl FlagshipStreamState {
                     tb.bal_kv.get(),
                     tb.bal_tpr.get(),
                     false,
-                    1,
+                    rows,
                     d_kv,
                     h_kv,
                     d_tpr,
                 );
 
-                // KV Expert #0 + #1: 100% GPU-resident NoPE SWA(chunk_kv) + MES-KV Bank query & commit
-                let q_kv_ring = backend::flagship_trunk_ring_write(
-                    &q_norm_kv, &k_norm_kv, &v_pre_kv, swa_k_ring, swa_v_ring, m_pos, d_kv, hd_kv, *swa_ring_cap, false,
-                );
-                let (o_swa_kv, lse_swa_opt) = backend::flagship_ring_sdpa(
-                    &q_kv_ring, swa_k_ring, swa_v_ring, m_pos, 1, h_kv, hd_kv, ckv, *swa_ring_cap, true,
-                );
-                let (o_lm_kv, lse_lm_kv) = backend::flagship_mes_bank_step(
+                // KV Expert #0 + #1: 100% GPU-resident NoPE SWA(chunk_kv) + multi-step MES-KV Bank query & commit
+                let (o_swa_kv, lse_swa_opt) = if rows == 1 {
+                    let q_kv_ring = backend::flagship_trunk_ring_write(
+                        &q_norm_kv, &k_norm_kv, &v_pre_kv, swa_k_ring, swa_v_ring, m_start, d_kv, hd_kv, *swa_ring_cap, false,
+                    );
+                    backend::flagship_ring_sdpa(
+                        &q_kv_ring, swa_k_ring, swa_v_ring, m_start, 1, h_kv, hd_kv, ckv, *swa_ring_cap, true,
+                    )
+                } else {
+                    let pcnt = m_start.min(ckv.saturating_sub(1));
+                    if let Some((ke, ve)) = backend::flagship_ring_kv_prefill_prep(
+                        &k_norm_kv, &v_pre_kv, swa_k_ring, swa_v_ring, m_start, pcnt, rows, d_kv, *swa_ring_cap,
+                    ) {
+                        backend::flagship_ring_sdpa_prefill(&q_norm_kv, &ke, &ve, None, pcnt, rows, h_kv, hd_kv, ckv, true)
+                    } else {
+                        backend::flagship_ring_sdpa_prefill(&q_norm_kv, &k_norm_kv, &v_pre_kv, None, 0, rows, h_kv, hd_kv, ckv, true)
+                    }
+                };
+                let (o_lm_kv, lse_lm_kv) = backend::flagship_mes_bank_steps(
                     &q_norm_kv,
                     &k_norm_kv,
                     &v_pre_kv,
@@ -3798,7 +4362,8 @@ impl FlagshipStreamState {
                     pend_k,
                     pend_v,
                     pend_beta,
-                    m_pos,
+                    m_start,
+                    rows,
                     h_kv,
                     hd_kv,
                     ckv,
@@ -3813,34 +4378,30 @@ impl FlagshipStreamState {
                     &gloc_kv,
                     &gglb_kv,
                     1,
-                    1,
+                    rows,
                     h_kv,
                     hd_kv,
                 );
 
-                // TPR Expert #0 + #1: 100% GPU-resident QAKS-R1Only + 16x16x16 Householder-Delta update
-                let y_tpr = backend::flagship_qaks_tpr_step(
-                    &r1_b, &r2_b, &q1_b, &q2_b, &f_b, &gam_b, &bet_b, &gv_tpr, prev_q1, tpr_s, m_pos, h_tpr,
+                // TPR Expert #0 + #1: 100% GPU-resident multi-step QAKS-R1Only + 16x16x16 Householder-Delta update
+                let y_tpr = backend::flagship_qaks_tpr_steps(
+                    &r1_b, &r2_b, &q1_b, &q2_b, &f_b, &gam_b, &bet_b, &gv_tpr, prev_q1, tpr_s, m_start, rows, h_tpr,
                 );
-                backend::moe4_combine_fwd(&y_kv, &y_tpr, &probs4, 1, d_kv, h_kv, d_tpr)
+                backend::moe4_combine_fwd(&y_kv, &y_tpr, &probs4, rows, d_kv, h_kv, d_tpr)
             }
         };
 
         let o_in_d = if tb.is_moe { d + d / 2 } else { d };
-        let o_proj = backend::linear(&y_comb, &tb.o_w, 1, o_in_d, d);
-        let o_sand = backend::rmsnorm(&o_proj, &tb.post_norm1, 1, d, 1e-6);
-        let x_mid = backend::axpy(x_1, &o_sand, 1.0);
-
-        let h2 = backend::rmsnorm(&x_mid, &tb.norm2, 1, d, 1e-6);
-        let f1 = backend::linear(&h2, &tb.ffn_w1, 1, d, tb.ffn_d);
+        let o_proj = backend::linear(&y_comb, &tb.o_w, rows, o_in_d, d);
+        let (x_mid, h2) = backend::flagship_rmsnorm_add_dual(&o_proj, &tb.post_norm1, x_in, &tb.norm2, rows, d, 1e-6);
+        let f1 = backend::linear(&h2, &tb.ffn_w1, rows, d, tb.ffn_d);
         let f_act = backend::relu2(&f1);
-        let f2 = backend::linear(&f_act, &tb.ffn_w2, 1, tb.ffn_d, d);
-        let f_sand = backend::rmsnorm(&f2, &tb.post_norm2, 1, d, 1e-6);
-        backend::axpy(&x_mid, &f_sand, 1.0)
+        let f2 = backend::linear(&f_act, &tb.ffn_w2, rows, tb.ffn_d, d);
+        backend::flagship_rmsnorm_add(&f2, &tb.post_norm2, &x_mid, rows, d, 1e-6)
     }
 }
 
-fn draft_greedy_utf8_aux(aux_logits: &[f32; 256], dfa_state: u8, rep_pen: f32, recent: &[u8]) -> usize {
+fn draft_greedy_utf8_aux(aux_logits: &[f32; 256], dfa_state: u8, rep_pen: f32, recent: &[u8]) -> Option<usize> {
     let mut seen = [false; 256];
     if rep_pen > 1.0001 && !recent.is_empty() {
         let win_start = recent.len().saturating_sub(96);
@@ -3848,8 +4409,10 @@ fn draft_greedy_utf8_aux(aux_logits: &[f32; 256], dfa_state: u8, rep_pen: f32, r
             seen[b as usize] = true;
         }
     }
+    let mut vals = [f32::NEG_INFINITY; 256];
     let mut best_b = b' ' as usize;
     let mut best_v = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
     for b in 0..256 {
         if UTF8_DFA_257.table[(dfa_state as usize) & 7][b] >= 0 {
             let mut v = aux_logits[b];
@@ -3860,13 +4423,31 @@ fn draft_greedy_utf8_aux(aux_logits: &[f32; 256], dfa_state: u8, rep_pen: f32, r
                     v *= rep_pen;
                 }
             }
+            vals[b] = v;
             if v > best_v {
                 best_v = v;
                 best_b = b;
             }
+            if v < min_v {
+                min_v = v;
+            }
         }
     }
-    best_b
+    // On trained checkpoints (`best_v - min_v > 1.0`), skip low-confidence speculative drafts (`p_top1 < 0.56`)
+    // so WDDM PCIe syncs are never wasted on doomed drafts while keeping untrained random-init Gate 5b active!
+    if best_v - min_v > 1.0 {
+        let mut sum_e = 0.0f32;
+        for &v in &vals {
+            if v > f32::NEG_INFINITY {
+                sum_e += (v - best_v).exp();
+            }
+        }
+        let p_top1 = 1.0 / sum_e.max(1.0);
+        if p_top1 < 0.56 {
+            return None;
+        }
+    }
+    Some(best_b)
 }
 
 pub fn sample_utf8_token(
@@ -4245,9 +4826,32 @@ pub fn run_verify_args(args: &[String]) {
 // 10. Subcommand 2: `pretrain` (Disk-Streamed Multi-Domain Pretraining)
 // =============================================================================
 
+#[cfg(unix)]
+extern "C" {
+    fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut core::ffi::c_void;
+    fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+    fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
 struct DiskStreamSource {
+    #[cfg(unix)]
+    ptr: *const u8,
+    #[cfg(not(unix))]
     file: File,
+    #[cfg(not(unix))]
+    scratch: Vec<u8>,
     len: u64,
+}
+
+#[cfg(unix)]
+impl Drop for DiskStreamSource {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = munmap(self.ptr as *mut core::ffi::c_void, self.len as usize);
+            }
+        }
+    }
 }
 
 impl DiskStreamSource {
@@ -4257,23 +4861,53 @@ impl DiskStreamSource {
         if len < 8192 {
             return None;
         }
-        Some(Self { file: f, len })
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const PROT_READ: i32 = 1;
+            const MAP_PRIVATE: i32 = 2;
+            const MADV_RANDOM: i32 = 1;
+            let raw = unsafe {
+                mmap(core::ptr::null_mut(), len as usize, PROT_READ, MAP_PRIVATE, f.as_raw_fd(), 0)
+            };
+            if (raw as isize) == -1 || raw.is_null() {
+                return None;
+            }
+            unsafe {
+                let _ = madvise(raw, len as usize, MADV_RANDOM);
+            }
+            Some(Self { ptr: raw as *const u8, len })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { file: f, scratch: Vec::new(), len })
+        }
     }
 
     fn sample_utf8_window(&mut self, seq_plus_1: usize, rng: &mut Rng, dst_x: &mut [usize], dst_y: &mut [usize]) {
         let margin = (seq_plus_1 + 16) as u64;
         let max_off = self.len.saturating_sub(margin).max(1);
         let off = rng.next_u64() % max_off;
-        let mut raw = vec![b' '; seq_plus_1 + 8];
-        if self.file.seek(SeekFrom::Start(off)).is_ok() {
-            let _ = self.file.read_exact(&mut raw);
-        }
+
+        #[cfg(unix)]
+        let raw: &[u8] = unsafe {
+            std::slice::from_raw_parts(self.ptr.add(off as usize), seq_plus_1 + 8)
+        };
+        #[cfg(not(unix))]
+        let raw: &[u8] = {
+            use std::io::{Seek, SeekFrom};
+            self.scratch.resize(seq_plus_1 + 8, b' ');
+            if self.file.seek(SeekFrom::Start(off)).is_ok() {
+                let _ = self.file.read_exact(&mut self.scratch);
+            }
+            &self.scratch
+        };
+
         // Advance past any leading UTF-8 continuation bytes (0x80..0xBF) so window starts cleanly on a character boundary!
         let mut st = 0usize;
         while st < 4 && (raw[st] & 0xC0) == 0x80 {
             st += 1;
         }
-        // Sanitize invalid bytes if any via lossy replacement or direct valid slice
         for j in 0..seq_plus_1 {
             let b = raw[st + j];
             if j < seq_plus_1 - 1 {
@@ -4537,6 +5171,7 @@ pub fn run_pretrain(args: &[String]) {
         let cur_lr = cosine_wsd_lr(frac, lr);
 
         tr.zero_grad();
+        backend::fast_loss_reset();
         let mut step_loss = 0.0f32;
         for ac in 0..accum {
             for bi in 0..batch {
@@ -4561,15 +5196,19 @@ pub fn run_pretrain(args: &[String]) {
                     sample_mem_window(&cd_mem, seq, &mut rng, dst_x, dst_y);
                 }
             }
-            step_loss += tr.forward_backward_accum(&x_b, &y_b, None, batch, seq, inv_acc, ac + 1 == accum);
+            step_loss += tr.forward_backward_accum_ex(&x_b, &y_b, None, batch, seq, inv_acc, ac + 1 == accum, true);
             bytes_processed += (batch * seq) as u64;
         }
-        let gnorm = tr.step_opt(cur_lr, 0.05, 1.0, 1.0);
-        let train_bpb = (step_loss as f64) / std::f64::consts::LN_2;
-        ema_bpb = if ema_bpb == 0.0 { train_bpb } else { 0.95 * ema_bpb + 0.05 * train_bpb };
+        let should_print = (t_start.elapsed().as_secs_f64() - last_print_t >= 15.0)
+            || (tr.step == start_step)
+            || (max_steps > 0 && tr.step + 1 >= start_step + max_steps);
+        let gnorm = tr.step_opt_ex(cur_lr, 0.05, 1.0, 1.0, should_print);
 
         let now_s = t_start.elapsed().as_secs_f64();
-        if now_s - last_print_t >= 15.0 || tr.step == start_step + 1 {
+        if should_print {
+            let cur_loss = if cfg!(feature = "cuda") { backend::fast_loss_read() } else { step_loss };
+            let train_bpb = (cur_loss as f64) / std::f64::consts::LN_2;
+            ema_bpb = if ema_bpb == 0.0 { train_bpb } else { 0.85 * ema_bpb + 0.15 * train_bpb };
             backend::sync();
             let kb_s = (bytes_processed as f64 / 1024.0) / now_s.max(1e-6);
             let gates = tr.model.avg_expert_gates();
@@ -4833,19 +5472,24 @@ pub fn run_sft(args: &[String]) {
         let cur_lr = cosine_wsd_lr(frac, lr);
 
         tr.zero_grad();
+        backend::loss_reset();
         let mut st_loss = 0.0f32;
         for ac in 0..accum {
             let (xb, yb, s_rows, s_tgts) = pack_sft_batch(&turns, batch, seq, &mut rng);
-            st_loss += tr.forward_backward_accum(
-                &xb, &yb, Some((&s_rows, &s_tgts)), batch, seq, inv_acc, ac + 1 == accum,
+            st_loss += tr.forward_backward_accum_ex(
+                &xb, &yb, Some((&s_rows, &s_tgts)), batch, seq, inv_acc, ac + 1 == accum, true,
             );
         }
-        let gn = tr.step_opt(cur_lr, 0.03, 1.0, 1.0);
-        let bpb = (st_loss as f64) / std::f64::consts::LN_2;
-        ema_loss = if ema_loss == 0.0 { bpb } else { 0.94 * ema_loss + 0.06 * bpb };
+        let should_print = (t0.elapsed().as_secs_f64() - last_print >= 15.0)
+            || (tr.step == 0)
+            || (max_steps > 0 && tr.step + 1 >= max_steps);
+        let gn = tr.step_opt_ex(cur_lr, 0.03, 1.0, 1.0, should_print);
 
         let now = t0.elapsed().as_secs_f64();
-        if now - last_print >= 15.0 || tr.step == 1 {
+        if should_print {
+            let cur_loss = if cfg!(feature = "cuda") { backend::loss_read() } else { st_loss };
+            let bpb = (cur_loss as f64) / std::f64::consts::LN_2;
+            ema_loss = if ema_loss == 0.0 { bpb } else { 0.85 * ema_loss + 0.15 * bpb };
             backend::sync();
             println!(
                 "  [SFT step {:>4} | {:>4.1}m] resp_bpb={:.4} (ema={:.4}) | lr={:.2e} gn={:.2}",
@@ -5125,10 +5769,10 @@ pub fn run_bench_decode(args: &[String]) {
     let prompt_str = prompt_base.repeat(12); // ~1.2 KB prompt
     let p_toks: Vec<usize> = prompt_str.as_bytes().iter().map(|&b| b as usize).collect();
 
-    // Warmup GPU
+    // Warmup GPU & slab pool
     {
         let mut warm = FlagshipStreamState::new(&model);
-        let _ = warm.prefill(&model, &p_toks[..64]);
+        let _ = warm.prefill(&model, &p_toks);
         backend::sync();
     }
 

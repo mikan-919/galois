@@ -1187,3 +1187,132 @@ pub fn vram_used_mb() -> f32 {
     { 0.0 }
 }
 
+#[cfg(feature = "cuda")]
+pub use super::ffi::CudaAdamWDesc;
+
+#[cfg(feature = "cuda")]
+impl CudaAdamWDesc {
+    #[inline]
+    pub fn new(p: &mut Buf, g: &Buf, m: &mut Buf, v: &mut Buf, lr: f32, wd: f32, use_aux_norm: i32) -> Self {
+        Self {
+            p: p.as_mut_ptr(), g: g.as_ptr(), m: m.as_mut_ptr(), v: v.as_mut_ptr(),
+            bf16_w: std::ptr::null_mut(), n: p.len() as i32, lr, wd, use_aux_norm, start_blk: 0, _pad: 0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn linear_backward_accum(
+    dy: &Buf, x: &Buf, w: &Buf, dx_inout: &mut Buf, dw: &mut Buf, m: usize, k: usize, n: usize, dx_beta: f32,
+) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_linear_bwd_accum_f32(
+            dy.as_ptr(), x.as_ptr(), w.as_ptr(), dx_inout.as_mut_ptr(), dw.as_mut_ptr(),
+            m as i32, k as i32, n as i32, dx_beta,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        if dx_beta == 0.0 {
+            dx_inout.data[..m * k].fill(0.0);
+        } else if (dx_beta - 1.0).abs() > 1e-8 {
+            for v in &mut dx_inout.data[..m * k] { *v *= dx_beta; }
+        }
+        for i in 0..m {
+            let dyr = &dy.data[i * n..(i + 1) * n];
+            let xr = &x.data[i * k..(i + 1) * k];
+            let dxr = &mut dx_inout.data[i * k..(i + 1) * k];
+            for j in 0..n {
+                let g = dyr[j];
+                let wr = &w.data[j * k..(j + 1) * k];
+                let dwr = &mut dw.data[j * k..(j + 1) * k];
+                for p in 0..k { dxr[p] += g * wr[p]; dwr[p] += g * xr[p]; }
+            }
+        }
+    }
+}
+
+pub fn multi_zero_grad(grads: &mut [&mut Buf]) {
+    #[cfg(feature = "cuda")]
+    {
+        let mut ptrs = Vec::with_capacity(grads.len());
+        let mut lens = Vec::with_capacity(grads.len());
+        for g in grads.iter_mut() { ptrs.push(g.as_mut_ptr()); lens.push(g.len() as i32); }
+        unsafe { ffi::galois_cuda_multi_zero_f32(ptrs.as_ptr(), lens.as_ptr(), ptrs.len() as i32); }
+    }
+    #[cfg(not(feature = "cuda"))]
+    { for g in grads.iter_mut() { g.zero_fill(); } }
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+pub fn multi_zero_ptrs(ptrs: &[*mut f32], lens: &[i32]) {
+    if !ptrs.is_empty() {
+        unsafe { ffi::galois_cuda_multi_zero_f32(ptrs.as_ptr(), lens.as_ptr(), ptrs.len() as i32); }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+pub fn multi_grad_norm2_ptrs(main_ptrs: &[*const f32], main_lens: &[i32], aux_ptrs: &[*const f32], aux_lens: &[i32]) -> *const f32 {
+    unsafe {
+        let dev_ptr = ffi::galois_cuda_grad_norm2_dev_ptr();
+        ffi::galois_cuda_multi_grad_norm2_f32(
+            main_ptrs.as_ptr(), main_lens.as_ptr(), main_ptrs.len() as i32,
+            aux_ptrs.as_ptr(), aux_lens.as_ptr(), aux_ptrs.len() as i32, dev_ptr as *mut f32,
+        );
+        dev_ptr
+    }
+}
+
+#[inline]
+pub fn read_grad_norm2(grad_scale: f32) -> (f32, f32) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        let (mut m, mut a) = (0.0f32, 0.0f32);
+        ffi::galois_cuda_read_grad_norm2_f32(&mut m, &mut a);
+        (m.max(0.0).sqrt() * grad_scale, a.max(0.0).sqrt() * grad_scale)
+    }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = grad_scale; (0.0, 0.0) }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn multi_adamw_clipped(
+    descs: &[CudaAdamWDesc], norm_sq_dev_ptr: *const f32, beta1: f32, beta2: f32, eps: f32,
+    step: usize, grad_scale: f32, max_grad_norm: f32, aux_weight: f32, aux_max_norm: f32,
+) {
+    if descs.is_empty() { return; }
+    let st = step.max(1) as i32;
+    let (bc1, bc2) = (1.0 - beta1.powi(st), 1.0 - beta2.powi(st));
+    unsafe {
+        ffi::galois_cuda_multi_adamw_f32(
+            descs.as_ptr(), descs.len() as i32, norm_sq_dev_ptr, beta1, beta2, eps, bc1, bc2,
+            grad_scale, max_grad_norm, aux_weight, aux_max_norm,
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn normuon_step_batched_clipped(
+    p_ptrs: &[*mut f32], g_ptrs: &[*const f32], m_ptrs: &[*mut f32], v_ptrs: &[*mut f32],
+    rows: usize, cols: usize, lr: f32, wd: f32, step: usize,
+    norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+) {
+    if p_ptrs.is_empty() { return; }
+    let (beta1, beta2) = (0.95f32, 0.95f32);
+    let bc2 = 1.0 - beta2.powi(step.max(1) as i32);
+    unsafe {
+        ffi::galois_cuda_normuon_batched_clipped_f32(
+            p_ptrs.as_ptr(), g_ptrs.as_ptr(), m_ptrs.as_ptr(), v_ptrs.as_ptr(),
+            p_ptrs.len() as i32, rows as i32, cols as i32, lr, beta1, beta2, wd, bc2,
+            norm_sq_dev_ptr, grad_scale, max_grad_norm,
+        );
+    }
+}
+

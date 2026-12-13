@@ -1,4 +1,22 @@
     use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CudaAdamWDesc {
+        pub p: *mut f32,
+        pub g: *const f32,
+        pub m: *mut f32,
+        pub v: *mut f32,
+        pub bf16_w: *mut c_void,
+        pub n: i32,
+        pub lr: f32,
+        pub wd: f32,
+        pub use_aux_norm: i32,
+        pub start_blk: i32,
+        pub _pad: i32,
+    }
+    const _: () = assert!(std::mem::size_of::<CudaAdamWDesc>() == 64);
+
     extern "C" {
         pub fn galois_cuda_malloc(bytes: usize) -> *mut c_void;
         pub fn galois_cuda_free(ptr: *mut c_void);
@@ -792,4 +810,102 @@
             prev_q1: *mut f32, tpr_s: *mut f32, y_tpr_out: *mut f32,
             m_pos: i32, h_tpr: i32,
         );
+
+        // Multi-tensor fused optimizer & backward accum
+        pub fn galois_cuda_linear_bwd_accum_f32(
+            dy: *const f32, x: *const f32, w: *const f32, dx: *mut f32, dw: *mut f32,
+            m: i32, k: i32, n: i32, dx_beta: f32,
+        );
+        pub fn galois_cuda_multi_zero_f32(ptrs_host: *const *mut f32, lens_host: *const i32, count: i32);
+        pub fn galois_cuda_multi_grad_norm2_f32(
+            main_ptrs: *const *const f32, main_lens: *const i32, main_cnt: i32,
+            aux_ptrs: *const *const f32, aux_lens: *const i32, aux_cnt: i32, out_two_sq_dev: *mut f32,
+        );
+        pub fn galois_cuda_read_grad_norm2_f32(main_sq_out: *mut f32, aux_sq_out: *mut f32);
+        pub fn galois_cuda_grad_norm2_dev_ptr() -> *const f32;
+        pub fn galois_cuda_multi_adamw_f32(
+            descs_host: *const CudaAdamWDesc, count: i32, norm_sq_dev_ptr: *const f32,
+            beta1: f32, beta2: f32, eps: f32, bc1: f32, bc2: f32,
+            grad_scale: f32, max_grad_norm: f32, aux_weight: f32, aux_max_norm: f32,
+        );
+        pub fn galois_cuda_normuon_batched_clipped_f32(
+            p_ptrs: *const *mut f32, g_ptrs: *const *const f32,
+            m_ptrs: *const *mut f32, v_ptrs: *const *mut f32,
+            count: i32, rows: i32, cols: i32,
+            lr: f32, beta1: f32, beta2: f32, wd: f32, bc2: f32,
+            norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+        );
+
+        // Flagship fast training pipeline (flagship_train_fast.cu)
+        pub fn galois_cuda_invalidate_multi_w_cache();
+        pub fn galois_cuda_ffn_relu2_nores_fwd_bf16(
+            h2: *const f32, w1: *const f32, w2: *const f32,
+            f2_out: *mut f32, u_bf16_out: *mut c_void, rows: i32, d: i32, w: i32,
+        );
+        pub fn galois_cuda_ffn_relu2_nores_bwd_bf16(
+            df2: *const f32, h2: *const f32, u_bf16: *const c_void,
+            w1: *const f32, w2: *const f32, dh2_out: *mut f32, gw1: *mut f32, gw2: *mut f32,
+            rows: i32, d: i32, w: i32,
+        );
+        pub fn galois_cuda_rmsnorm_add_fwd_f32(
+            x: *const f32, w: *const f32, residual: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32,
+        );
+        pub fn galois_cuda_multi_linear_fwd_bf16(
+            x: *const f32, nw: i32, wp: *const *const f32, wd: *const i32,
+            no: i32, op: *const *mut f32, od: *const i32, rows: i32, in_d: i32,
+        );
+        pub fn galois_cuda_multi_linear_bwd_bf16(
+            x: *const f32, nw: i32, wp: *const *const f32, dwp: *const *mut f32, wd: *const i32,
+            no: i32, dop: *const *const f32, od: *const i32, dx: *mut f32, dx_beta: f32, rows: i32, in_d: i32,
+        );
+        pub fn galois_cuda_stage_tokens_targets(tok_h: *const i32, tgt_h: *const i32, rows: i32);
+        pub fn galois_cuda_embed_lookup_staged_f32(tbl: *const f32, out: *mut f32, rows: i32, dim: i32, vocab: i32);
+        pub fn galois_cuda_embed_bwd_staged_f32(dout: *const f32, dtbl: *mut f32, rows: i32, dim: i32, vocab: i32);
+        pub fn galois_cuda_engram4_build_and_gather_4tbl_f32(
+            t0: *const f32, t1: *const f32, t2: *const f32, t3: *const f32,
+            out: *mut f32, batch: i32, seq_len: i32, hd: i32, slots: i32,
+        );
+        pub fn galois_cuda_engram4_scatter_add_staged_4tbl_f32(
+            dout: *const f32, g0: *mut f32, g1: *mut f32, g2: *mut f32, g3: *mut f32, rows: i32, hd: i32,
+        );
+        pub fn galois_cuda_router1_prep_f32(
+            h_aux: *const f32, w_aux: *const f32, w_r1: *const f32,
+            out_host: *mut f32, batch: i32, seq_len: i32, dl: i32, use_toll: i32,
+        );
+        pub fn galois_cuda_aux_ce_from_cached_logits(
+            h_aux: *const f32, w_aux: *const f32, dh_aux: *mut f32, dh_beta: f32,
+            gw_aux: *mut f32, rows: i32, dl: i32, grad_mult: f32,
+        );
+        pub fn galois_cuda_lm_logits_surp_f32(
+            h_f: *const f32, lm_head: *const f32, surp_host: *mut f32,
+            batch: i32, seq_len: i32, dl: i32, vocab_pad: i32,
+        );
+        pub fn galois_cuda_lm_ce_bwd_reuse_f32(
+            h_f: *const f32, lm_head: *const f32, dh_f: *mut f32, g_lm: *mut f32,
+            rows: i32, dl: i32, vocab_valid: i32, vocab_pad: i32, loss_s: f32, grad_s: f32,
+        );
+        pub fn galois_cuda_fast_loss_reset();
+        pub fn galois_cuda_fast_loss_read() -> f32;
+        pub fn galois_cuda_moe4_gates_reset();
+        pub fn galois_cuda_moe4_gates_accum_async(gates_r4: *const f32, rows: i32, layer_idx: i32);
+        pub fn galois_cuda_moe4_gates_sync_read(means_out: *mut f32, cnts_out: *mut i32, n_layers: i32);
+
+        // Parallel batched prefill & fused streaming decode (flagship_stream.cu)
+        pub fn galois_cuda_flagship_c1_ema_scan_f32(c_out: *const f32, p_eff: *const f32, c_bar_state: *mut f32, c_bar_all: *mut f32, m_fire: i32, dim: i32);
+        pub fn galois_cuda_flagship_rmsnorm_add_f32(x: *const f32, w: *const f32, res: *const f32, out: *mut f32, rows: i32, dim: i32, eps: f32);
+        pub fn galois_cuda_flagship_rmsnorm_add_dual_f32(x: *const f32, w1: *const f32, res: *const f32, w2: *const f32, xm: *mut f32, h2: *mut f32, rows: i32, dim: i32, eps: f32);
+        pub fn galois_cuda_flagship_add3_rmsnorm_f32(a: *const f32, b: *const f32, c: *const f32, w: *const f32, x1: *mut f32, h2: *mut f32, rows: i32, dim: i32, eps: f32);
+        pub fn galois_cuda_flagship_axpy_ctx_gate_add_f32(x1: *const f32, ffn: *const f32, h2: *const f32, e: *const f32, sc: *const f32, out: *mut f32, rows: i32, dim: i32);
+        pub fn galois_cuda_flagship_dechunk_pos_batched_f32(x_enc: *const f32, dtab: *const f32, cs: *const f32, cpe: *const f32, srow: *const i32, cpos: *const i32, out: *mut f32, rows: i32, dl: i32, ks: i32);
+        pub fn galois_cuda_flagship_local_fused_prep_ring_f32(h1: *const f32, pa: *const f32, qnw: *const f32, knw: *const f32, cw: *const f32, cr: *mut f32, pqr: *mut f32, kr: *mut f32, vr: *mut f32, c4: *mut f32, qr: *mut f32, gs: *mut f32, sp: i32, rows: i32, dim: i32, nh: i32, hd: i32, pstr: i32, rcap: i32, eps: f32);
+        pub fn galois_cuda_flagship_local_prefill_ring_f32(h1: *const f32, pa: *const f32, qnw: *const f32, knw: *const f32, cw: *const f32, cr: *mut f32, pqr: *mut f32, kr: *mut f32, vr: *mut f32, c4: *mut f32, qr: *mut f32, ke: *mut f32, ve: *mut f32, gs: *mut f32, sp: i32, pcnt: i32, rows: i32, dim: i32, nh: i32, hd: i32, pstr: i32, rcap: i32, eps: f32);
+        pub fn galois_cuda_flagship_trunk_swa_single_ring_f32(qkv: *const f32, qnw: *const f32, knw: *const f32, qr: *mut f32, kr: *mut f32, vr: *mut f32, mp: i32, dim: i32, nh: i32, hd: i32, rcap: i32, eps: f32);
+        pub fn galois_cuda_flagship_trunk_swa_prefill_ring_f32(qkv: *const f32, qnw: *const f32, knw: *const f32, qr: *mut f32, ke: *mut f32, ve: *mut f32, kr: *mut f32, vr: *mut f32, ms: i32, pcnt: i32, rows: i32, dim: i32, nh: i32, hd: i32, rcap: i32, eps: f32);
+        pub fn galois_cuda_flagship_ring_kv_prefill_prep_f32(ki: *const f32, vi: *const f32, ke: *mut f32, ve: *mut f32, kr: *mut f32, vr: *mut f32, ms: i32, pcnt: i32, rows: i32, dim: i32, rcap: i32);
+        pub fn galois_cuda_flagship_ring_sdpa_gated_f32(q: *const f32, kr: *const f32, vr: *const f32, gl: *const f32, out: *mut f32, lse: *mut f32, sp: i32, rows: i32, nh: i32, hd: i32, win: i32, rcap: i32);
+        pub fn galois_cuda_flagship_ring_sdpa_prefill_f32(q: *const f32, ke: *const f32, ve: *const f32, gl: *const f32, out: *mut f32, lse: *mut f32, pcnt: i32, rows: i32, nh: i32, hd: i32, win: i32);
+        pub fn galois_cuda_flagship_moe_unpack_norm_f32(pm: *const f32, qnw: *const f32, knw: *const f32, qn: *mut f32, kn: *mut f32, vp: *mut f32, br: *mut f32, gl: *mut f32, gg: *mut f32, pt: *mut f32, gt: *mut f32, gv: *mut f32, zf: *mut f32, rows: i32, dkv: i32, hkv: i32, hdkv: i32, dtpr: i32, htpr: i32, pstr: i32, eps: f32);
+        pub fn galois_cuda_flagship_mes_bank_steps_f32(qn: *const f32, kn: *const f32, vp: *const f32, br: *const f32, bk: *mut f32, bv: *mut f32, bk16: *mut f32, bv16: *mut f32, bm: *mut f32, bu: *mut f32, ud: *mut f32, bp: *mut i32, act: *mut i32, pk: *mut f32, pv: *mut f32, pb: *mut f32, olm: *mut f32, lse: *mut f32, ms: i32, ns: i32, hkv: i32, hdkv: i32, ckv: i32, cap: i32, tau: f32);
+        pub fn galois_cuda_flagship_qaks_tpr_steps_f32(r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32, gam: *const f32, bet: *const f32, gv: *const f32, pq1: *mut f32, ts: *mut f32, yo: *mut f32, ms: i32, ns: i32, htpr: i32);
+        pub fn galois_cuda_flagship_prefill_pool_segs_f32(xe: *const f32, carry0: *const f32, seg_st_host: *const i32, seg_en_host: *const i32, pool_out: *mut f32, n_segs: i32, dl: i32, use_carry0: i32);
     }

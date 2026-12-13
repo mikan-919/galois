@@ -1192,8 +1192,12 @@ void galois_cuda_cos_boundary_bwd_f32(const float* q, const float* k, const floa
 }
 
 void galois_cuda_hnet_ema_fwd_f32(const float* c_in, const float* p_sel, const int* seq_offs_host, float* c_bar, int batch, int dim) {
-    int* d_offs = ensure_buf(g_int_scratch, g_int_scratch_cap, (size_t)(batch + 1));
-    cudaMemcpyAsync(d_offs, seq_offs_host, (size_t)(batch + 1) * sizeof(int), cudaMemcpyHostToDevice, 0);
+    size_t nb = (size_t)(batch + 1) * sizeof(int);
+    int* hp = static_cast<int*>(get_pinned_scratch(nb));
+    memcpy(hp, seq_offs_host, nb);
+    size_t cap_req = ((size_t)(batch + 1) > 65536ULL) ? (size_t)(batch + 1) : 65536ULL;
+    int* d_offs = ensure_buf(g_int_scratch, g_int_scratch_cap, cap_req);
+    cudaMemcpyAsync(d_offs, hp, nb, cudaMemcpyHostToDevice, 0);
     dim3 grid(batch, (dim + 255) / 256);
     k_hnet_ema_fwd_f32<<<grid, 256>>>(c_in, p_sel, d_offs, c_bar, batch, dim);
 }
@@ -1202,8 +1206,12 @@ void galois_cuda_hnet_ema_bwd_f32(
     const float* c_in, const float* c_bar, const float* p_sel, const int* seq_offs_host,
     const float* d_cbar, float* dc_in, float* dp_sel, int batch, int n_sel, int dim)
 {
-    int* d_offs = ensure_buf(g_int_scratch, g_int_scratch_cap, (size_t)(batch + 1));
-    cudaMemcpyAsync(d_offs, seq_offs_host, (size_t)(batch + 1) * sizeof(int), cudaMemcpyHostToDevice, 0);
+    size_t nb = (size_t)(batch + 1) * sizeof(int);
+    int* hp = static_cast<int*>(get_pinned_scratch(nb));
+    memcpy(hp, seq_offs_host, nb);
+    size_t cap_req = ((size_t)(batch + 1) > 65536ULL) ? (size_t)(batch + 1) : 65536ULL;
+    int* d_offs = ensure_buf(g_int_scratch, g_int_scratch_cap, cap_req);
+    cudaMemcpyAsync(d_offs, hp, nb, cudaMemcpyHostToDevice, 0);
     cudaMemsetAsync(dp_sel, 0, (size_t)n_sel * sizeof(float), 0);
     dim3 grid(batch, (dim + 255) / 256);
     k_hnet_ema_bwd_f32<<<grid, 256>>>(c_in, c_bar, p_sel, d_offs, d_cbar, dc_in, dp_sel, batch, dim);
@@ -1737,14 +1745,48 @@ __global__ void k_engram4_scatter_add_f32(
     atomicAdd(&tbl[(size_t)slot * hd + d], d_out[i]);
 }
 
+struct IdxPack64 {
+    int idx[64];
+};
+
+__global__ void k_engram4_gather_pack64_f32(
+    const float* __restrict__ t0, const float* __restrict__ t1,
+    const float* __restrict__ t2, const float* __restrict__ t3,
+    IdxPack64 pack,
+    float* __restrict__ out, int rows, int hd)
+{
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)rows * 4 * hd;
+    if (i >= total) return;
+    int col = (int)(i % (4 * hd));
+    int r = (int)(i / (4 * hd));
+    int h = col / hd;
+    int d = col % hd;
+    int slot = pack.idx[h * rows + r];
+    const float* tbl = (h == 0) ? t0 : ((h == 1) ? t1 : ((h == 2) ? t2 : t3));
+    out[i] = tbl[(size_t)slot * hd + d];
+}
+
 void galois_cuda_engram4_gather_f32(
     const float* t0, const float* t1, const float* t2, const float* t3,
     const int* idx4_host, float* out, int rows, int hd)
 {
-    size_t n_idx = (size_t)4 * rows;
-    int* d_idx = ensure_buf(g_int_scratch, g_int_scratch_cap, n_idx);
-    cudaMemcpyAsync(d_idx, idx4_host, n_idx * sizeof(int), cudaMemcpyHostToDevice, 0);
+    if (rows <= 0 || hd <= 0) return;
     size_t total = (size_t)rows * 4 * hd;
+    if (rows <= 16) {
+        IdxPack64 pack = {};
+        int n_idx = 4 * rows;
+        for (int i = 0; i < n_idx; ++i) pack.idx[i] = idx4_host[i];
+        k_engram4_gather_pack64_f32<<<(int)((total + 255) / 256), 256>>>(t0, t1, t2, t3, pack, out, rows, hd);
+        return;
+    }
+    size_t n_idx = (size_t)4 * rows;
+    size_t nb = n_idx * sizeof(int);
+    int* hp = static_cast<int*>(get_pinned_scratch(nb));
+    memcpy(hp, idx4_host, nb);
+    size_t cap_req = (n_idx > 65536ULL) ? n_idx : 65536ULL;
+    int* d_idx = ensure_buf(g_int_scratch, g_int_scratch_cap, cap_req);
+    cudaMemcpyAsync(d_idx, hp, nb, cudaMemcpyHostToDevice, 0);
     k_engram4_gather_f32<<<(int)((total + 255) / 256), 256>>>(t0, t1, t2, t3, d_idx, out, rows, hd);
 }
 
@@ -1752,9 +1794,14 @@ void galois_cuda_engram4_scatter_add_f32(
     float* g0, float* g1, float* g2, float* g3,
     const int* idx4_host, const float* d_out, int rows, int hd)
 {
+    if (rows <= 0 || hd <= 0) return;
     size_t n_idx = (size_t)4 * rows;
-    int* d_idx = ensure_buf(g_int_scratch, g_int_scratch_cap, n_idx);
-    cudaMemcpyAsync(d_idx, idx4_host, n_idx * sizeof(int), cudaMemcpyHostToDevice, 0);
+    size_t nb = n_idx * sizeof(int);
+    int* hp = static_cast<int*>(get_pinned_scratch(nb));
+    memcpy(hp, idx4_host, nb);
+    size_t cap_req = (n_idx > 65536ULL) ? n_idx : 65536ULL;
+    int* d_idx = ensure_buf(g_int_scratch, g_int_scratch_cap, cap_req);
+    cudaMemcpyAsync(d_idx, hp, nb, cudaMemcpyHostToDevice, 0);
     size_t total = (size_t)rows * 4 * hd;
     k_engram4_scatter_add_f32<<<(int)((total + 255) / 256), 256>>>(g0, g1, g2, g3, d_idx, d_out, rows, hd);
 }

@@ -1,6 +1,6 @@
 // =============================================================================
-// kernels/flagship_stream.cu — Zero-PCIe GPU-Resident O(1) Streaming Kernels
-// for Project Galois Unified Flagship (`ICENet v2 x MES-MoE`).
+// kernels/flagship_stream.cu — Zero-PCIe GPU-Resident O(1) Streaming & Parallel
+// Batched Prefill Kernels for Project Galois Unified Flagship (`ICENet v2 x MES-MoE`).
 // =============================================================================
 
 #include "common.cuh"
@@ -25,9 +25,6 @@ static __device__ __forceinline__ float fs_warp_max(float v) {
     return v;
 }
 
-// -----------------------------------------------------------------------------
-// 1. Linear Lerp / Accumulate: dst[i] = alpha * dst[i] + beta * src[row_off + i]
-// -----------------------------------------------------------------------------
 __global__ void k_flagship_axpby_f32(
     float* __restrict__ dst,
     const float* __restrict__ src,
@@ -41,11 +38,6 @@ __global__ void k_flagship_axpby_f32(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 2. Dechunk 4-Slot + ChunkPos + VecScaleAdd Prep (supports 1..16 rows!)
-//    x_dec[r, i] = x_enc[r, i] + coarse_scale[i] * dechunk_slots[min(pos, ks-1)*dl + i]
-//                  + chunk_pos_emb[pos*dl + i]
-// -----------------------------------------------------------------------------
 struct PosPack16 {
     int pos[16];
 };
@@ -72,13 +64,6 @@ __global__ void k_flagship_dechunk_pos_prep_f32(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 3. Fused LocalBlock Canon-4 + Key-Shift + RoPE + Rollback-Safe Ring Write
-//    `canon_ring` & `prev_qn_ring` hold 16 history slots indexed by `p & 15`,
-//    `k_ring` & `v_ring` hold `ring_cap = swa_win + 16` slots indexed by `p % ring_cap`.
-//    Iterates r = 0..rows inside 1 threadblock so multi-byte speculative verification
-//    sees exact sequential dependencies with zero inter-block sync and zero-copy rollback!
-// -----------------------------------------------------------------------------
 __global__ void k_flagship_local_prep_ring_f32(
     const float* __restrict__ h1,
     const float* __restrict__ canon_w,
@@ -107,7 +92,6 @@ __global__ void k_flagship_local_prep_ring_f32(
         int p = start_pos + r;
         int row_off = r * dim;
 
-        // A. Canon-4 causal depthwise FIR filter using p-1, p-2, p-3
         for (int i = tid; i < dim; i += blockDim.x) {
             float h0  = h1[row_off + i];
             float hm1 = (p >= 1) ? canon_ring[((p - 1) & 15) * dim + i] : 0.0f;
@@ -124,7 +108,6 @@ __global__ void k_flagship_local_prep_ring_f32(
             canon_ring[(p & 15) * dim + i] = h1[row_off + i];
         }
 
-        // B. Key-Shift (using p-1 prev_qn) + Interleaved RoPE + Ring KV Write
         int rslot_base = (p % ring_cap) * dim;
         for (int pair_idx = tid; pair_idx < half_dim; pair_idx += blockDim.x) {
             int c0_idx = 2 * pair_idx;
@@ -169,9 +152,6 @@ __global__ void k_flagship_local_prep_ring_f32(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 4. Fused Trunk SWA RoPE (optional) + Ring KV Write (1 row at `m_pos`)
-// -----------------------------------------------------------------------------
 __global__ void k_flagship_trunk_ring_write_f32(
     const float* __restrict__ q_in,
     const float* __restrict__ k_in,
@@ -218,665 +198,613 @@ __global__ void k_flagship_trunk_ring_write_f32(
     v_ring[rslot + 1] = v_in[c0 + 1];
 }
 
-// -----------------------------------------------------------------------------
-// 5. Causal Ring-Buffer SDPA (1..16 query rows, exact FP32 softmax + LSE)
-//    grid = (n_heads, rows), block = 128 (4 warps)
-//    Attends over positions [max(0, p + 1 - swa_win) ..= p] stored at `pos % ring_cap`.
-// -----------------------------------------------------------------------------
-__global__ void k_flagship_ring_sdpa_f32(
-    const float* __restrict__ q,
-    const float* __restrict__ k_ring,
-    const float* __restrict__ v_ring,
-    float* __restrict__ out,
-    float* __restrict__ lse_out,
-    int start_pos,
-    int n_heads,
-    int head_dim,
-    int swa_win,
-    int ring_cap)
-{
-    int h = blockIdx.x;
-    int r = blockIdx.y;
-    int tid = threadIdx.x;
-    int wid = tid >> 5;
-    int lane = tid & 31;
-    int dim = n_heads * head_dim;
+__global__ void k_flagship_c1_ema_scan_f32(const float* __restrict__ co, const float* __restrict__ pe, float* __restrict__ cbs, float* __restrict__ cba, int mf, int dim) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= dim) return;
+    float acc = cbs[col];
+    for (int m = 0; m < mf; ++m) { float pm = pe[m]; acc = (1.0f - pm) * acc + pm * co[(size_t)m * dim + col]; cba[(size_t)m * dim + col] = acc; }
+    cbs[col] = acc;
+}
 
-    int p = start_pos + r;
-    int act_len = (p + 1 < swa_win) ? (p + 1) : swa_win;
-    int oldest = p + 1 - act_len;
-    float scale = rsqrtf((float)head_dim);
+__global__ void k_flagship_rmsnorm_add_f32(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ res, float* __restrict__ out, int rows, int dim, float eps) {
+    int r = blockIdx.x; if (r >= rows) return;
+    size_t o = (size_t)r * dim; float sq = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = x[o + c]; sq += v * v; }
+    sq = block_reduce_sum(sq); __shared__ float si;
+    if (threadIdx.x == 0) si = rsqrtf(sq / (float)dim + eps);
+    __syncthreads(); float inv = si;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) out[o + c] = res[o + c] + x[o + c] * inv * w[c];
+}
 
-    __shared__ float s_q[128];
-    __shared__ float s_scores[512];
-    __shared__ float s_warp[4];
-    __shared__ float s_mx;
-    __shared__ float s_sum;
+__global__ void k_flagship_rmsnorm_add_dual_f32(const float* __restrict__ x, const float* __restrict__ w1, const float* __restrict__ res, const float* __restrict__ w2, float* __restrict__ xm, float* __restrict__ h2, int rows, int dim, float eps) {
+    int r = blockIdx.x; if (r >= rows) return;
+    size_t o = (size_t)r * dim; float sq1 = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = x[o + c]; sq1 += v * v; }
+    sq1 = block_reduce_sum(sq1); __shared__ float si;
+    if (threadIdx.x == 0) si = rsqrtf(sq1 / (float)dim + eps);
+    __syncthreads(); float inv1 = si, sq2 = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) { float m = res[o + c] + x[o + c] * inv1 * w1[c]; xm[o + c] = m; sq2 += m * m; }
+    sq2 = block_reduce_sum(sq2);
+    if (threadIdx.x == 0) si = rsqrtf(sq2 / (float)dim + eps);
+    __syncthreads(); float inv2 = si;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) h2[o + c] = xm[o + c] * inv2 * w2[c];
+}
 
-    const float* qh = q + (r * n_heads + h) * head_dim;
-    for (int j = tid; j < head_dim; j += blockDim.x) {
-        s_q[j] = qh[j] * scale;
+__global__ void k_flagship_add3_rmsnorm_f32(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ c, const float* __restrict__ w, float* __restrict__ x1, float* __restrict__ h2, int rows, int dim, float eps) {
+    int r = blockIdx.x; if (r >= rows) return;
+    size_t o = (size_t)r * dim; float sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { float v = (a[o + i] + b[o + i]) + c[o + i]; x1[o + i] = v; sq += v * v; }
+    sq = block_reduce_sum(sq); __shared__ float si;
+    if (threadIdx.x == 0) si = rsqrtf(sq / (float)dim + eps);
+    __syncthreads(); float inv = si;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) h2[o + i] = x1[o + i] * inv * w[i];
+}
+
+__global__ void k_flagship_axpy_ctx_gate_add_f32(const float* __restrict__ x1, const float* __restrict__ ffn, const float* __restrict__ h, const float* __restrict__ e, const float* __restrict__ sc, float* __restrict__ out, int rows, int dim) {
+    int r = blockIdx.x; if (r >= rows) return;
+    size_t b = (size_t)r * dim; float sh = 0.0f, se = 0.0f, dt = 0.0f;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) { float hv = h[b + c], ev = e[b + c]; sh += hv * hv; se += ev * ev; dt += hv * ev; }
+    sh = block_reduce_sum(sh); se = block_reduce_sum(se); dt = block_reduce_sum(dt);
+    __shared__ float sal;
+    if (threadIdx.x == 0) {
+        float id = 1.0f / (float)dim, z = dt * rsqrtf(sh * id + 1e-6f) * rsqrtf(se * id + 1e-6f) * rsqrtf((float)dim);
+        sal = 1.0f / (1.0f + expf(-z));
     }
-    __syncthreads();
+    __syncthreads(); float al = sal;
+    for (int c = threadIdx.x; c < dim; c += blockDim.x) out[b + c] = (x1[b + c] + ffn[b + c]) + al * sc[c] * e[b + c];
+}
 
-    // Pass 1: 1 warp per key position `s` (`wid = 0..3`, `s = wid, wid+4, ...`)
-    float local_mx = -1e30f;
-    for (int s = wid; s < act_len; s += 4) {
-        int slot = (oldest + s) % ring_cap;
-        const float* kh = k_ring + slot * dim + h * head_dim;
-        float dot = 0.0f;
-        for (int j = lane; j < head_dim; j += 32) {
-            dot += s_q[j] * kh[j];
-        }
-        dot = fs_warp_sum(dot);
-        if (lane == 0) {
-            s_scores[s] = dot;
-            local_mx = fmaxf(local_mx, dot);
-        }
-    }
-    __syncthreads();
-
-    if (lane == 0) s_warp[wid] = local_mx;
-    __syncthreads();
-    if (tid == 0) {
-        float m = fmaxf(fmaxf(s_warp[0], s_warp[1]), fmaxf(s_warp[2], s_warp[3]));
-        s_mx = m;
-    }
-    __syncthreads();
-
-    // Pass 2: exp(score - mx) & sum
-    float mx = s_mx;
-    float local_sum = 0.0f;
-    for (int s = tid; s < act_len; s += blockDim.x) {
-        float e = expf(s_scores[s] - mx);
-        s_scores[s] = e;
-        local_sum += e;
-    }
-    local_sum = fs_warp_sum(local_sum);
-    if (lane == 0) s_warp[wid] = local_sum;
-    __syncthreads();
-    if (tid == 0) {
-        float sm = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
-        s_sum = sm;
-        if (lse_out != nullptr) {
-            lse_out[r * n_heads + h] = mx + logf(fmaxf(sm, 1e-30f));
-        }
-    }
-    __syncthreads();
-
-    // Pass 3: weighted value sum across `j in 0..head_dim`
-    float inv_sum = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
-    float* oh = out + (r * n_heads + h) * head_dim;
-    for (int j = tid; j < head_dim; j += blockDim.x) {
-        float acc = 0.0f;
-        for (int s = 0; s < act_len; ++s) {
-            int slot = (oldest + s) % ring_cap;
-            acc += s_scores[s] * v_ring[slot * dim + h * head_dim + j];
-        }
-        oh[j] = acc * inv_sum;
+__global__ void k_flagship_dechunk_pos_batched_f32(const float* __restrict__ xe, const float* __restrict__ dtb, const float* __restrict__ cs, const float* __restrict__ cpe, const int* __restrict__ sri, const int* __restrict__ cpa, float* __restrict__ out, int rows, int dl, int ks) {
+    int r = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < rows && i < dl) {
+        int dr = sri[r], cp = cpa[r], ss = (cp < ks - 1) ? cp : (ks - 1);
+        out[(size_t)r * dl + i] = xe[(size_t)r * dl + i] + cs[i] * dtb[((size_t)dr * ks + ss) * dl + i] + cpe[(size_t)cp * dl + i];
     }
 }
 
-// -----------------------------------------------------------------------------
-// 6. GPU-Resident MES-KV Bank Query + Pending Append + Every-`chunk_kv` Commit
-//    grid = h_kv, block = 64 (1 thread per head_dim j in 0..hd_kv, hd_kv <= 64)
-//    Supports elastic `cap_kv` up to 1024 slots with zero dynamic allocations!
-// -----------------------------------------------------------------------------
-__global__ void k_flagship_mes_bank_step_f32(
-    const float* __restrict__ q_norm,
-    const float* __restrict__ k_norm,
-    const float* __restrict__ v_pre,
-    const float* __restrict__ beta_routed,
-    float* __restrict__ bk,
-    float* __restrict__ bv,
-    float* __restrict__ bk16,
-    float* __restrict__ bv16,
-    float* __restrict__ bmass,
-    float* __restrict__ butil,
-    float* __restrict__ udelta,
-    int*   __restrict__ bpos,
-    int*   __restrict__ act_arr,
-    float* __restrict__ pend_k,
-    float* __restrict__ pend_v,
-    float* __restrict__ pend_beta,
-    float* __restrict__ o_lm_out,
-    float* __restrict__ lse_lm_out,
-    int m_pos,
-    int h_kv,
-    int hd_kv,
-    int chunk_kv,
-    int cap_kv,
-    float tau_kv)
-{
-    int h = blockIdx.x;
-    int tid = threadIdx.x; // 0..63
-    int lane = tid & 31;
-    int wid = tid >> 5;    // 0 or 1
-
-    __shared__ float s_wred[2];
-    __shared__ float s_vals[1024];
-    __shared__ float s_sbn[1024];
-    __shared__ float s_scalar[4];
-    __shared__ int   s_int[4];
-
-    int chunk_idx = m_pos / chunk_kv;
-    int m_cap = chunk_idx * chunk_kv;
-    if (m_cap > cap_kv) m_cap = cap_kv;
-
-    float* bk_h     = bk     + (size_t)h * cap_kv * hd_kv;
-    float* bv_h     = bv     + (size_t)h * cap_kv * hd_kv;
-    float* bk16_h   = bk16   + (size_t)h * cap_kv * hd_kv;
-    float* bv16_h   = bv16   + (size_t)h * cap_kv * hd_kv;
-    float* bmass_h  = bmass  + (size_t)h * cap_kv;
-    float* butil_h  = butil  + (size_t)h * cap_kv;
-    float* udelta_h = udelta + (size_t)h * cap_kv;
-    int*   bpos_h   = bpos   + (size_t)h * cap_kv;
-    int    act      = act_arr[h];
-
-    const float* qh = q_norm + h * hd_kv;
-    const float* kh = k_norm + h * hd_kv;
-    const float* vh = v_pre  + h * hd_kv;
-    float* out_h    = o_lm_out + h * hd_kv;
-
-    // --- Part A: Bank Query ---
-    if (chunk_idx == 0 || m_cap == 0 || act == 0) {
-        if (tid < hd_kv) out_h[tid] = 0.0f;
-        if (tid == 0) lse_lm_out[h] = -1e30f;
-    } else {
-        float scale = rsqrtf((float)hd_kv);
-        float q16 = (tid < hd_kv) ? bf16_round_dev(qh[tid] * scale) : 0.0f;
-        float rec_slope = (h < (h_kv >> 1)) ? 0.0f : 0.08f;
-
-        for (int m = 0; m < m_cap; ++m) {
-            if (bmass_h[m] > 0.0f) {
-                float prod = (tid < hd_kv) ? (q16 * bk16_h[m * hd_kv + tid]) : 0.0f;
-                float wsum = fs_warp_sum(prod);
-                if (lane == 0) s_wred[wid] = wsum;
-                __syncthreads();
-                if (tid == 0) {
-                    float dot = s_wred[0] + s_wred[1];
-                    float s_bf16 = bf16_round_dev(dot);
-                    int bp = bpos_h[m];
-                    float age = (m_pos > bp) ? (float)(m_pos - bp) : 0.0f;
-                    s_vals[m] = s_bf16 - rec_slope * logf(1.0f + age);
-                }
-                __syncthreads();
-            } else {
-                if (tid == 0) s_vals[m] = -1e30f;
-                __syncthreads();
-            }
+__global__ void k_flagship_local_fused_prep_ring_f32(const float* __restrict__ h1, const float* __restrict__ pa, const float* __restrict__ qnw, const float* __restrict__ knw, const float* __restrict__ cw, float* __restrict__ cr, float* __restrict__ pqr, float* __restrict__ kr, float* __restrict__ vr, float* __restrict__ c4, float* __restrict__ qr, float* __restrict__ gs, int sp, int rows, int dim, int nh, int hd, int pstr, int rcap, float eps) {
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, hd2 = dim >> 1, hhd = hd >> 1;
+    __shared__ float sqn[1024], skn[1024];
+    for (int r = 0; r < rows; ++r) {
+        int p = sp + r, ro = r * dim; const float* pr = pa + (size_t)r * pstr;
+        for (int h = wid; h < nh; h += 8) {
+            int ho = h * hd; float qq = 0.0f, kk = 0.0f;
+            for (int j = lane; j < hd; j += 32) { float qv = pr[ho + j], kv = pr[dim + ho + j]; qq += qv * qv; kk += kv * kv; }
+            float iq = rsqrtf(fs_warp_sum(qq) / (float)hd + eps), ik = rsqrtf(fs_warp_sum(kk) / (float)hd + eps);
+            for (int j = lane; j < hd; j += 32) { sqn[ho + j] = pr[ho + j] * iq * qnw[j]; skn[ho + j] = pr[dim + ho + j] * ik * knw[j]; }
         }
-
-        if (tid == 0) {
-            float mx = -1e30f;
-            for (int m = 0; m < m_cap; ++m) {
-                if (s_vals[m] > mx) mx = s_vals[m];
+        for (int i = tid; i < dim; i += blockDim.x) {
+            float h0 = h1[ro + i], m1 = (p >= 1) ? cr[((p - 1) & 15) * dim + i] : 0.0f;
+            float m2 = (p >= 2) ? cr[((p - 2) & 15) * dim + i] : 0.0f, m3 = (p >= 3) ? cr[((p - 3) & 15) * dim + i] : 0.0f;
+            c4[ro + i] = cw[i] * h0 + cw[dim + i] * m1 + cw[2 * dim + i] * m2 + cw[3 * dim + i] * m3;
+        }
+        if (tid < nh) gs[r * nh + tid] = pr[3 * dim + nh + tid];
+        __syncthreads();
+        for (int i = tid; i < dim; i += blockDim.x) cr[(p & 15) * dim + i] = h1[ro + i];
+        const float *vrw = pr + 2 * dim, *ksr = pr + 3 * dim; int rsb = (p % rcap) * dim;
+        for (int pi = tid; pi < hd2; pi += blockDim.x) {
+            int c0 = 2 * pi, h = c0 / hd, pih = pi % hhd;
+            float q0 = sqn[c0], q1 = sqn[c0 + 1], k0 = skn[c0], k1 = skn[c0 + 1];
+            if (p > 0) {
+                float sb = (h < (nh >> 1)) ? -4.0f : -0.5f, th = 1.5707963267948966f / (1.0f + expf(-(ksr[h] + sb)));
+                float ck = cosf(th), sk = sinf(th); int pb = ((p - 1) & 15) * dim + c0;
+                k0 = ck * k0 + sk * pqr[pb]; k1 = ck * k1 + sk * pqr[pb + 1];
             }
-            s_scalar[0] = mx;
+            float ang = (float)p * powf(10000.0f, -2.0f * (float)pih / (float)hd), sn = sinf(ang), cs = cosf(ang);
+            qr[ro + c0] = q0 * cs - q1 * sn; qr[ro + c0 + 1] = q0 * sn + q1 * cs;
+            kr[rsb + c0] = k0 * cs - k1 * sn; kr[rsb + c0 + 1] = k0 * sn + k1 * cs;
+            vr[rsb + c0] = vrw[c0]; vr[rsb + c0 + 1] = vrw[c0 + 1];
         }
         __syncthreads();
-
-        float mx = s_scalar[0];
-        if (mx < -1e20f) {
-            if (tid < hd_kv) out_h[tid] = 0.0f;
-            if (tid == 0) lse_lm_out[h] = -1e30f;
-        } else {
-            if (tid == 0) {
-                float gsum = 0.0f;
-                for (int m = 0; m < m_cap; ++m) {
-                    if (s_vals[m] > -1e20f) {
-                        float e = expf(s_vals[m] - mx);
-                        s_vals[m] = e;
-                        gsum += e;
-                    } else {
-                        s_vals[m] = 0.0f;
-                    }
-                }
-                s_scalar[1] = gsum;
-                lse_lm_out[h] = mx + logf(fmaxf(gsum, 1e-30f));
-            }
-            __syncthreads();
-
-            float gsum = s_scalar[1];
-            float inv = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
-            float acc_out = 0.0f;
-            for (int m = 0; m < m_cap; ++m) {
-                float p = s_vals[m] * inv;
-                if (tid == 0 && p > 1e-4f) {
-                    udelta_h[m] += p;
-                }
-                float p16 = bf16_round_dev(p);
-                if (p16 > 0.0f && tid < hd_kv) {
-                    acc_out += p16 * bv16_h[m * hd_kv + tid];
-                }
-            }
-            if (tid < hd_kv) out_h[tid] = acc_out;
-        }
+        for (int i = tid; i < dim; i += blockDim.x) pqr[(p & 15) * dim + i] = sqn[i];
+        __syncthreads();
     }
-    __syncthreads();
+}
 
-    // --- Part B: Append Pending Chunk Buffer ---
-    int pslot = m_pos % chunk_kv;
-    float* pk_h = pend_k    + (size_t)h * chunk_kv * hd_kv;
-    float* pv_h = pend_v    + (size_t)h * chunk_kv * hd_kv;
-    float* pb_h = pend_beta + (size_t)h * chunk_kv;
-    if (tid < hd_kv) {
-        pk_h[pslot * hd_kv + tid] = kh[tid];
-        pv_h[pslot * hd_kv + tid] = vh[tid];
+__global__ void k_flagship_local_prefill_qn_kn_c4_f32(const float* __restrict__ h1, const float* __restrict__ pa, const float* __restrict__ qnw, const float* __restrict__ knw, const float* __restrict__ cw, const float* __restrict__ cr, float* __restrict__ qno, float* __restrict__ kno, float* __restrict__ c4, float* __restrict__ gs, int sp, int rows, int dim, int nh, int hd, int pstr, float eps) {
+    int r = blockIdx.x; if (r >= rows) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, p = sp + r;
+    size_t ro = (size_t)r * dim; const float* pr = pa + (size_t)r * pstr;
+    for (int h = wid; h < nh; h += 8) {
+        int ho = h * hd; float qq = 0.0f, kk = 0.0f;
+        for (int j = lane; j < hd; j += 32) { float qv = pr[ho + j], kv = pr[dim + ho + j]; qq += qv * qv; kk += kv * kv; }
+        float iq = rsqrtf(fs_warp_sum(qq) / (float)hd + eps), ik = rsqrtf(fs_warp_sum(kk) / (float)hd + eps);
+        for (int j = lane; j < hd; j += 32) { qno[ro + ho + j] = pr[ho + j] * iq * qnw[j]; kno[ro + ho + j] = pr[dim + ho + j] * ik * knw[j]; }
     }
-    if (tid == 0) {
-        pb_h[pslot] = beta_routed[h];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float h0 = h1[ro + i];
+        float m1 = (r >= 1) ? h1[(size_t)(r - 1) * dim + i] : ((p >= 1) ? cr[((p - 1) & 15) * dim + i] : 0.0f);
+        float m2 = (r >= 2) ? h1[(size_t)(r - 2) * dim + i] : ((p >= 2) ? cr[((p - 2) & 15) * dim + i] : 0.0f);
+        float m3 = (r >= 3) ? h1[(size_t)(r - 3) * dim + i] : ((p >= 3) ? cr[((p - 3) & 15) * dim + i] : 0.0f);
+        c4[ro + i] = cw[i] * h0 + cw[dim + i] * m1 + cw[2 * dim + i] * m2 + cw[3 * dim + i] * m3;
     }
-    __syncthreads();
+    if (tid < nh) gs[(size_t)r * nh + tid] = pr[3 * dim + nh + tid];
+}
 
-    // --- Part C: Every-`chunk_kv` Slot Bank Commit ---
-    if ((m_pos + 1) % chunk_kv == 0) {
-        int t_start = chunk_idx * chunk_kv;
-        float inv_cs = 1.0f / (float)chunk_kv;
+__global__ void k_flagship_ring_extract_hist_f32(const float* __restrict__ kr, const float* __restrict__ vr, float* __restrict__ ke, float* __restrict__ ve, int sp, int pcnt, int dim, int rcap) {
+    int s = blockIdx.x; if (s >= pcnt) return;
+    size_t so = (size_t)((sp - pcnt + s) % rcap) * dim, doff = (size_t)s * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { ke[doff + i] = kr[so + i]; ve[doff + i] = vr[so + i]; }
+}
 
-        for (int m = 0; m < act; ++m) {
-            float bkv = (tid < hd_kv) ? bk_h[m * hd_kv + tid] : 0.0f;
-            float n2w = fs_warp_sum(bkv * bkv);
-            if (lane == 0) s_wred[wid] = n2w;
-            __syncthreads();
-            if (tid == 0) {
-                butil_h[m] = 0.92f * butil_h[m] + udelta_h[m] * inv_cs;
-                udelta_h[m] = 0.0f;
-                s_sbn[m] = rsqrtf(s_wred[0] + s_wred[1] + 1e-12f);
-            }
-            __syncthreads();
+__global__ void k_flagship_local_prefill_ks_rope_kv_f32(const float* __restrict__ pa, const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ pqr, float* __restrict__ qr, float* __restrict__ ke, float* __restrict__ ve, int sp, int pcnt, int rows, int dim, int nh, int hd, int pstr) {
+    int r = blockIdx.x; if (r >= rows) return;
+    int tid = threadIdx.x, hd2 = dim >> 1, hhd = hd >> 1, p = sp + r;
+    size_t ro = (size_t)r * dim, ko = (size_t)(pcnt + r) * dim;
+    const float *pr = pa + (size_t)r * pstr, *vrw = pr + 2 * dim, *ksr = pr + 3 * dim;
+    for (int pi = tid; pi < hd2; pi += blockDim.x) {
+        int c0 = 2 * pi, h = c0 / hd, pih = pi % hhd;
+        float q0 = qn[ro + c0], q1 = qn[ro + c0 + 1], k0 = kn[ro + c0], k1 = kn[ro + c0 + 1];
+        if (p > 0) {
+            float sb = (h < (nh >> 1)) ? -4.0f : -0.5f, th = 1.5707963267948966f / (1.0f + expf(-(ksr[h] + sb)));
+            float ck = cosf(th), sk = sinf(th);
+            float pq0 = (r >= 1) ? qn[(size_t)(r - 1) * dim + c0] : pqr[((p - 1) & 15) * dim + c0];
+            float pq1 = (r >= 1) ? qn[(size_t)(r - 1) * dim + c0 + 1] : pqr[((p - 1) & 15) * dim + c0 + 1];
+            k0 = ck * k0 + sk * pq0; k1 = ck * k1 + sk * pq1;
         }
+        float ang = (float)p * powf(10000.0f, -2.0f * (float)pih / (float)hd), sn = sinf(ang), cs = cosf(ang);
+        qr[ro + c0] = q0 * cs - q1 * sn; qr[ro + c0 + 1] = q0 * sn + q1 * cs;
+        ke[ko + c0] = k0 * cs - k1 * sn; ke[ko + c0 + 1] = k0 * sn + k1 * cs;
+        ve[ko + c0] = vrw[c0]; ve[ko + c0 + 1] = vrw[c0 + 1];
+    }
+}
 
-        for (int i = 0; i < chunk_kv; ++i) {
-            int t_cur = t_start + i;
-            float kt = (tid < hd_kv) ? pk_h[i * hd_kv + tid] : 0.0f;
-            float vt = (tid < hd_kv) ? pv_h[i * hd_kv + tid] : 0.0f;
+__global__ void k_flagship_local_prefill_commit_rings_f32(const float* __restrict__ h1, const float* __restrict__ qn, const float* __restrict__ ke, const float* __restrict__ ve, float* __restrict__ cr, float* __restrict__ pqr, float* __restrict__ kr, float* __restrict__ vr, int sp, int pcnt, int rows, int tr, int dim, int rcap) {
+    int idx = blockIdx.x; if (idx >= tr) return;
+    int r = rows - tr + idx, p = sp + r, k16 = (rows < 16) ? rows : 16, kkv = (rows < rcap) ? rows : rcap;
+    if (r >= rows - k16) {
+        size_t s16 = (size_t)(p & 15) * dim, ro = (size_t)r * dim;
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) { cr[s16 + i] = h1[ro + i]; pqr[s16 + i] = qn[ro + i]; }
+    }
+    if (r >= rows - kkv) {
+        size_t skv = (size_t)(p % rcap) * dim, ko = (size_t)(pcnt + r) * dim;
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) { kr[skv + i] = ke[ko + i]; vr[skv + i] = ve[ko + i]; }
+    }
+}
 
-            float kn2w = fs_warp_sum(kt * kt);
-            if (lane == 0) s_wred[wid] = kn2w;
-            __syncthreads();
-            if (tid == 0) {
-                s_scalar[0] = rsqrtf(s_wred[0] + s_wred[1] + 1e-12f); // inv_nk
-            }
-            __syncthreads();
-
-            for (int m = 0; m < act; ++m) {
-                float dw = fs_warp_sum(kt * ((tid < hd_kv) ? bk_h[m * hd_kv + tid] : 0.0f));
-                if (lane == 0) s_wred[wid] = dw;
-                __syncthreads();
-                if (tid == 0) {
-                    s_vals[m] = (s_wred[0] + s_wred[1]) * s_sbn[m];
-                }
-                __syncthreads();
-            }
-
-            if (tid == 0) {
-                float best_raw = -1e30f;
-                int m_best = 0;
-                for (int m = 0; m < act; ++m) {
-                    if (s_vals[m] > best_raw) {
-                        best_raw = s_vals[m];
-                        m_best = m;
-                    }
-                }
-                float sim_best = (act > 0) ? (best_raw * s_scalar[0]) : -2.0f;
-                float beta = 1.0f / (1.0f + expf(-pb_h[i]));
-
-                int chosen_m = -1;
-                int is_new = 0;
-                if (act > 0 && sim_best >= tau_kv) {
-                    chosen_m = m_best;
-                    is_new = 0;
-                } else if (act < cap_kv) {
-                    chosen_m = act;
-                    act += 1;
-                    is_new = 1;
-                } else {
-                    int ev = 0;
-                    float min_u = butil_h[0];
-                    int min_p = bpos_h[0];
-                    for (int m = 1; m < cap_kv; ++m) {
-                        float u = butil_h[m];
-                        if (u < min_u - 1e-6f || (fabsf(u - min_u) <= 1e-6f && bpos_h[m] < min_p)) {
-                            min_u = u;
-                            min_p = bpos_h[m];
-                            ev = m;
-                        }
-                    }
-                    float new_u = 0.10f + 0.40f * beta;
-                    if (new_u >= min_u) {
-                        chosen_m = ev;
-                        is_new = 1;
-                    }
-                }
-
-                float alpha = 0.0f;
-                if (chosen_m >= 0) {
-                    if (is_new) {
-                        alpha = beta;
-                        bmass_h[chosen_m] = beta;
-                        butil_h[chosen_m] = 0.10f + 0.40f * beta;
-                    } else {
-                        float tau_soft = tau_kv - 0.15f;
-                        float g_sim = 1.0f / (1.0f + expf(-8.0f * (sim_best - tau_soft)));
-                        alpha = beta * g_sim;
-                        bmass_h[chosen_m] = (1.0f - alpha) * bmass_h[chosen_m] + alpha * beta;
-                        butil_h[chosen_m] += 0.10f * alpha;
-                    }
-                    bpos_h[chosen_m] = t_cur;
-                }
-                s_int[0] = chosen_m;
-                s_int[1] = is_new;
-                s_int[2] = act;
-                s_scalar[1] = beta;
-                s_scalar[2] = alpha;
-            }
-            __syncthreads();
-
-            int chosen_m = s_int[0];
-            act = s_int[2];
-            if (chosen_m >= 0) {
-                int is_new = s_int[1];
-                float beta = s_scalar[1];
-                float alpha = s_scalar[2];
-                float nk = 0.0f;
-                if (tid < hd_kv) {
-                    int off = chosen_m * hd_kv + tid;
-                    float nv;
-                    if (is_new) {
-                        nk = kt;
-                        nv = (2.0f * beta) * vt;
-                    } else {
-                        float oma = 1.0f - alpha;
-                        nk = oma * bk_h[off] + alpha * kt;
-                        nv = oma * bv_h[off] + alpha * vt;
-                    }
-                    bk_h[off]   = nk;
-                    bv_h[off]   = nv;
-                    bk16_h[off] = bf16_round_dev(nk);
-                    bv16_h[off] = bf16_round_dev(nv);
-                }
-                float nn2w = fs_warp_sum(nk * nk);
-                if (lane == 0) s_wred[wid] = nn2w;
-                __syncthreads();
-                if (tid == 0) {
-                    s_sbn[chosen_m] = rsqrtf(s_wred[0] + s_wred[1] + 1e-12f);
-                }
-                __syncthreads();
-            }
-        }
-
-        if (tid == 0) {
-            act_arr[h] = act;
+__global__ void k_flagship_trunk_swa_prep_f32(const float* __restrict__ qkv, const float* __restrict__ qnw, const float* __restrict__ knw, float* __restrict__ qr, float* __restrict__ kd, float* __restrict__ vd, int ms, int pcnt, int rows, int dim, int nh, int hd, int rcap, int to_ring, float eps) {
+    int r = blockIdx.x; if (r >= rows) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, hhd = hd >> 1, mp = ms + r;
+    const float* qr0 = qkv + (size_t)r * (3 * dim);
+    size_t qo = (size_t)r * dim, ko = to_ring ? (size_t)(mp % rcap) * dim : (size_t)(pcnt + r) * dim;
+    for (int h = wid; h < nh; h += 8) {
+        int ho = h * hd; float qq = 0.0f, kk = 0.0f;
+        for (int j = lane; j < hd; j += 32) { float qv = qr0[ho + j], kv = qr0[dim + ho + j]; qq += qv * qv; kk += kv * kv; }
+        float iq = rsqrtf(fs_warp_sum(qq) / (float)hd + eps), ik = rsqrtf(fs_warp_sum(kk) / (float)hd + eps);
+        for (int pr = lane; pr < hhd; pr += 32) {
+            int j0 = 2 * pr, j1 = j0 + 1;
+            float q0 = qr0[ho + j0] * iq * qnw[j0], q1 = qr0[ho + j1] * iq * qnw[j1];
+            float k0 = qr0[dim + ho + j0] * ik * knw[j0], k1 = qr0[dim + ho + j1] * ik * knw[j1];
+            float ang = (float)mp * powf(10000.0f, -2.0f * (float)pr / (float)hd), sn = sinf(ang), cs = cosf(ang);
+            qr[qo + ho + j0] = q0 * cs - q1 * sn; qr[qo + ho + j1] = q0 * sn + q1 * cs;
+            kd[ko + ho + j0] = k0 * cs - k1 * sn; kd[ko + ho + j1] = k0 * sn + k1 * cs;
+            vd[ko + ho + j0] = qr0[2 * dim + ho + j0]; vd[ko + ho + j1] = qr0[2 * dim + ho + j1];
         }
     }
 }
 
-// -----------------------------------------------------------------------------
-// 7. Fused QAKS-R1Only Rotation + 16x16x16 Householder-Delta DTPR-H Single Step
-//    grid = h_tpr, block = 256 (tid = fm * 16 + a, fm in 0..16, a in 0..16)
-// -----------------------------------------------------------------------------
-__global__ void k_flagship_qaks_tpr_step_f32(
-    const float* __restrict__ r1_in,
-    const float* __restrict__ r2_in,
-    const float* __restrict__ q1_in,
-    const float* __restrict__ q2_in,
-    const float* __restrict__ f_in,
-    const float* __restrict__ gam_in,
-    const float* __restrict__ bet_in,
-    const float* __restrict__ gv_qaks,
-    float* __restrict__ prev_q1,
-    float* __restrict__ tpr_s,
-    float* __restrict__ y_tpr_out,
-    int m_pos)
-{
-    int h = blockIdx.x;
-    int tid = threadIdx.x; // 0..255
-    int fm = tid >> 4;     // 0..15
-    int a  = tid & 15;     // 0..15
+__global__ void k_flagship_ring_commit_kv_tail_f32(const float* __restrict__ ks, const float* __restrict__ vs, float* __restrict__ kr, float* __restrict__ vr, int ms, int soff, int rows, int kk, int dim, int rcap) {
+    int idx = blockIdx.x; if (idx >= kk) return;
+    int r = rows - kk + idx; size_t d0 = (size_t)((ms + r) % rcap) * dim, s0 = (size_t)(soff + r) * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { kr[d0 + i] = ks[s0 + i]; vr[d0 + i] = vs[s0 + i]; }
+}
 
-    __shared__ float s_r1[16];
-    __shared__ float s_r2[16];
-    __shared__ float s_q1[16];
-    __shared__ float s_q2[16];
-    __shared__ float s_f[16];
-    __shared__ float s_meta[3]; // gam, bet, q_self
+__global__ void k_flagship_copy_rows_offset_f32(const float* __restrict__ ki, const float* __restrict__ vi, float* __restrict__ ke, float* __restrict__ ve, int pcnt, int rows, int dim) {
+    int r = blockIdx.x; if (r >= rows) return;
+    size_t s0 = (size_t)r * dim, d0 = (size_t)(pcnt + r) * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { ke[d0 + i] = ki[s0 + i]; ve[d0 + i] = vi[s0 + i]; }
+}
 
-    if (tid < 16) {
-        int off = h * 16 + tid;
-        float r1v = r1_in[off];
-        float q1v = q1_in[off];
-        float pq1 = prev_q1[off];
-
-        float u = r1v;
-        if (m_pos > 0) {
-            float g = gv_qaks[2 * h];
-            float v = gv_qaks[2 * h + 1];
-            float silu = g / (1.0f + expf(-g));
-            float theta = 1.5707963267948966f * tanhf(silu * (1.0f + v));
-            u = cosf(theta) * r1v + sinf(theta) * pq1;
-        }
-        // Normalize u across 16 lanes of half-warp 0
-        float n2 = 1e-12f + u * u;
-        #pragma unroll
-        for (int mask = 8; mask > 0; mask >>= 1) {
-            n2 += __shfl_xor_sync(0x0000ffffu, n2, mask);
-        }
-        float r1_rot = u * rsqrtf(n2);
-        s_r1[tid] = r1_rot;
-        s_r2[tid] = r2_in[off];
-        s_q1[tid] = q1v;
-        s_q2[tid] = q2_in[off];
-        s_f[tid]  = f_in[off];
-        prev_q1[off] = q1v;
-
-        float d1 = r1_rot * q1v;
-        float d2 = s_r2[tid] * s_q2[tid];
-        #pragma unroll
-        for (int mask = 8; mask > 0; mask >>= 1) {
-            d1 += __shfl_xor_sync(0x0000ffffu, d1, mask);
-            d2 += __shfl_xor_sync(0x0000ffffu, d2, mask);
-        }
-        if (tid == 0) {
-            s_meta[0] = gam_in[h];
-            s_meta[1] = bet_in[h];
-            s_meta[2] = d1 * d2;
-        }
+__global__ void k_flagship_sdpa_unified_f32(const float* __restrict__ q, const float* __restrict__ kvk, const float* __restrict__ kvv, const float* __restrict__ gl, float* __restrict__ out, float* __restrict__ lse, int bp, int nh, int hd, int win, int rcap, int is_ring) {
+    int h = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, dim = nh * hd;
+    int p = bp + r, act = (p + 1 < win) ? (p + 1) : win, old = p + 1 - act;
+    float sc = rsqrtf((float)hd); __shared__ float sq[128], ss[512], sw[4], smx, ssm;
+    const float* qh = q + ((size_t)r * nh + h) * hd;
+    for (int j = tid; j < hd; j += blockDim.x) sq[j] = qh[j] * sc;
+    __syncthreads();
+    float lmx = -1e30f;
+    for (int s = wid; s < act; s += 4) {
+        int sl = is_ring ? ((old + s) % rcap) : (old + s);
+        const float* kh = kvk + (size_t)sl * dim + h * hd; float dt = 0.0f;
+        for (int j = lane; j < hd; j += 32) dt += sq[j] * kh[j];
+        dt = fs_warp_sum(dt);
+        if (lane == 0) { ss[s] = dt; lmx = fmaxf(lmx, dt); }
     }
     __syncthreads();
+    if (lane == 0) sw[wid] = lmx;
+    __syncthreads();
+    if (tid == 0) smx = fmaxf(fmaxf(sw[0], sw[1]), fmaxf(sw[2], sw[3]));
+    __syncthreads();
+    float mx = smx, lsm = 0.0f;
+    for (int s = tid; s < act; s += blockDim.x) { float e = expf(ss[s] - mx); ss[s] = e; lsm += e; }
+    lsm = fs_warp_sum(lsm);
+    if (lane == 0) sw[wid] = lsm;
+    __syncthreads();
+    if (tid == 0) { float sm = sw[0] + sw[1] + sw[2] + sw[3]; ssm = sm; if (lse) lse[(size_t)r * nh + h] = mx + logf(fmaxf(sm, 1e-30f)); }
+    __syncthreads();
+    float inv = (ssm > 0.0f) ? (1.0f / ssm) : 0.0f, gt = gl ? (1.0f / (1.0f + expf(-gl[(size_t)r * nh + h]))) : 1.0f;
+    float* oh = out + ((size_t)r * nh + h) * hd;
+    for (int j = tid; j < hd; j += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < act; ++s) { int sl = is_ring ? ((old + s) % rcap) : (old + s); acc += ss[s] * kvv[(size_t)sl * dim + h * hd + j]; }
+        float v = acc * inv; oh[j] = gl ? (v * gt) : v;
+    }
+}
 
-    float gam    = s_meta[0];
-    float bet    = s_meta[1];
-    float q_self = s_meta[2];
+__global__ void k_flagship_moe_unpack_norm_f32(const float* __restrict__ pm, const float* __restrict__ qnw, const float* __restrict__ knw, float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ vp, float* __restrict__ br, float* __restrict__ gl, float* __restrict__ gg, float* __restrict__ pt, float* __restrict__ gt, float* __restrict__ gv, float* __restrict__ zf, int rows, int dkv, int hkv, int hdkv, int dtpr, int htpr, int pstr, float eps) {
+    int bx = blockIdx.x, r = blockIdx.y, tid = threadIdx.x; if (r >= rows) return;
+    const float* s = pm + (size_t)r * pstr;
+    if (bx == 0) {
+        int wid = tid >> 5, lane = tid & 31; float *qd = qn + (size_t)r * dkv, *kd = kn + (size_t)r * dkv;
+        for (int h = wid; h < hkv; h += 8) {
+            int ho = h * hdkv; float qq = 0.0f, kk = 0.0f;
+            for (int j = lane; j < hdkv; j += 32) { float qv = s[ho + j], kv = s[dkv + ho + j]; qq += qv * qv; kk += kv * kv; }
+            float iq = rsqrtf(fs_warp_sum(qq) / (float)hdkv + eps), ik = rsqrtf(fs_warp_sum(kk) / (float)hdkv + eps);
+            for (int j = lane; j < hdkv; j += 32) { qd[ho + j] = s[ho + j] * iq * qnw[j]; kd[ho + j] = s[dkv + ho + j] * ik * knw[j]; }
+        }
+        return;
+    }
+    int ov = 2 * dkv, ob = 3 * dkv, ogl = ob + hkv, ogg = ogl + hkv, otm = ogg + hkv, otg = otm + 5 * dtpr, otq = otg + 2 * htpr, ozf = otq + 2 * htpr;
+    int rem = (ozf + 1) - ov;
+    for (int idx = (bx - 1) * 256 + tid; idx < rem; idx += 768) {
+        int c = ov + idx; float v = s[c];
+        if (c < ob) vp[(size_t)r * dkv + (c - ov)] = v;
+        else if (c < ogl) br[(size_t)r * hkv + (c - ob)] = v;
+        else if (c < ogg) gl[(size_t)r * hkv + (c - ogl)] = v;
+        else if (c < otm) gg[(size_t)r * hkv + (c - ogg)] = v;
+        else if (c < otg) pt[(size_t)r * (5 * dtpr) + (c - otm)] = v;
+        else if (c < otq) gt[(size_t)r * (2 * htpr) + (c - otg)] = v;
+        else if (c < ozf) gv[(size_t)r * (2 * htpr) + (c - otq)] = v;
+        else zf[r] = v;
+    }
+}
 
-    float* s_row = tpr_s + (size_t)h * 4096 + fm * 256 + a * 16;
-    float reg_s[16];
-    float sr2 = 0.0f;
-    float sq2 = 0.0f;
+__global__ void k_flagship_mes_bank_steps_f32(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vp, const float* __restrict__ br, float* __restrict__ bk, float* __restrict__ bv, float* __restrict__ bk16, float* __restrict__ bv16, float* __restrict__ bm, float* __restrict__ bu, float* __restrict__ ud, int* __restrict__ bp, int* __restrict__ act_a, float* __restrict__ pk, float* __restrict__ pv, float* __restrict__ pb, float* __restrict__ olm, float* __restrict__ lse, int ms, int ns, int hkv, int hdkv, int ckv, int cap, float tau) {
+    int h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, dkv = hkv * hdkv;
+    __shared__ float sw[2], sv[1024], sbn[1024], sc[4]; __shared__ int si[4];
+    float *bkh = bk + (size_t)h * cap * hdkv, *bvh = bv + (size_t)h * cap * hdkv, *k16 = bk16 + (size_t)h * cap * hdkv, *v16 = bv16 + (size_t)h * cap * hdkv;
+    float *bmh = bm + (size_t)h * cap, *buh = bu + (size_t)h * cap, *udh = ud + (size_t)h * cap; int* bph = bp + (size_t)h * cap;
+    float *pkh = pk + (size_t)h * ckv * hdkv, *pvh = pv + (size_t)h * ckv * hdkv, *pbh = pb + (size_t)h * ckv;
+    int act = act_a[h]; float scl = rsqrtf((float)hdkv), rsl = (h < (hkv >> 1)) ? 0.0f : 0.08f;
+    for (int st = 0; st < ns; ++st) {
+        int mp = ms + st, ci = mp / ckv, mc = (ci * ckv > cap) ? cap : (ci * ckv);
+        const float *qh = qn + (size_t)st * dkv + h * hdkv, *kh = kn + (size_t)st * dkv + h * hdkv, *vh = vp + (size_t)st * dkv + h * hdkv;
+        float* oh = olm + (size_t)st * dkv + h * hdkv; size_t li = (size_t)h * ns + st;
+        if (ci == 0 || mc == 0 || act == 0) { if (tid < hdkv) oh[tid] = 0.0f; if (tid == 0) lse[li] = -1e30f; }
+        else {
+            float q16 = (tid < hdkv) ? bf16_round_dev(qh[tid] * scl) : 0.0f;
+            for (int m = 0; m < mc; ++m) {
+                if (bmh[m] > 0.0f) {
+                    float ws = fs_warp_sum((tid < hdkv) ? (q16 * k16[m * hdkv + tid]) : 0.0f);
+                    if (lane == 0) sw[wid] = ws; __syncthreads();
+                    if (tid == 0) { int p0 = bph[m]; sv[m] = bf16_round_dev(sw[0] + sw[1]) - rsl * logf(1.0f + ((mp > p0) ? (float)(mp - p0) : 0.0f)); }
+                    __syncthreads();
+                } else { if (tid == 0) sv[m] = -1e30f; __syncthreads(); }
+            }
+            if (tid == 0) { float mx = -1e30f; for (int m = 0; m < mc; ++m) if (sv[m] > mx) mx = sv[m]; sc[0] = mx; }
+            __syncthreads(); float mx = sc[0];
+            if (mx < -1e20f) { if (tid < hdkv) oh[tid] = 0.0f; if (tid == 0) lse[li] = -1e30f; }
+            else {
+                if (tid == 0) { float gs = 0.0f; for (int m = 0; m < mc; ++m) { float e = (sv[m] > -1e20f) ? expf(sv[m] - mx) : 0.0f; sv[m] = e; gs += e; } sc[1] = gs; lse[li] = mx + logf(fmaxf(gs, 1e-30f)); }
+                __syncthreads(); float inv = (sc[1] > 0.0f) ? (1.0f / sc[1]) : 0.0f, acc = 0.0f;
+                for (int m = 0; m < mc; ++m) { float p = sv[m] * inv; if (tid == 0 && p > 1e-4f) udh[m] += p; float p16 = bf16_round_dev(p); if (p16 > 0.0f && tid < hdkv) acc += p16 * v16[m * hdkv + tid]; }
+                if (tid < hdkv) oh[tid] = acc;
+            }
+        }
+        __syncthreads(); int ps = mp % ckv;
+        if (tid < hdkv) { pkh[ps * hdkv + tid] = kh[tid]; pvh[ps * hdkv + tid] = vh[tid]; }
+        if (tid == 0) pbh[ps] = br[(size_t)st * hkv + h];
+        __syncthreads();
+        if ((mp + 1) % ckv == 0) {
+            int t0 = ci * ckv; float ics = 1.0f / (float)ckv;
+            for (int m = 0; m < act; ++m) {
+                float bkv = (tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f, nw = fs_warp_sum(bkv * bkv);
+                if (lane == 0) sw[wid] = nw; __syncthreads();
+                if (tid == 0) { buh[m] = 0.92f * buh[m] + udh[m] * ics; udh[m] = 0.0f; sbn[m] = rsqrtf(sw[0] + sw[1] + 1e-12f); }
+                __syncthreads();
+            }
+            for (int i = 0; i < ckv; ++i) {
+                float kt = (tid < hdkv) ? pkh[i * hdkv + tid] : 0.0f, vt = (tid < hdkv) ? pvh[i * hdkv + tid] : 0.0f, knw = fs_warp_sum(kt * kt);
+                if (lane == 0) sw[wid] = knw; __syncthreads();
+                if (tid == 0) sc[0] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+                for (int m = 0; m < act; ++m) {
+                    float dw = fs_warp_sum(kt * ((tid < hdkv) ? bkh[m * hdkv + tid] : 0.0f));
+                    if (lane == 0) sw[wid] = dw; __syncthreads();
+                    if (tid == 0) sv[m] = (sw[0] + sw[1]) * sbn[m]; __syncthreads();
+                }
+                if (tid == 0) {
+                    float bst = -1e30f; int mb = 0;
+                    for (int m = 0; m < act; ++m) if (sv[m] > bst) { bst = sv[m]; mb = m; }
+                    float sim = (act > 0) ? (bst * sc[0]) : -2.0f, bt = 1.0f / (1.0f + expf(-pbh[i])), al = 0.0f;
+                    int cm = -1, nw = 0;
+                    if (act > 0 && sim >= tau) cm = mb;
+                    else if (act < cap) { cm = act++; nw = 1; }
+                    else {
+                        int ev = 0, mp0 = bph[0]; float mu = buh[0];
+                        for (int m = 1; m < cap; ++m) { float u = buh[m]; if (u < mu - 1e-6f || (fabsf(u - mu) <= 1e-6f && bph[m] < mp0)) { mu = u; mp0 = bph[m]; ev = m; } }
+                        if (0.10f + 0.40f * bt >= mu) { cm = ev; nw = 1; }
+                    }
+                    if (cm >= 0) {
+                        if (nw) { al = bt; bmh[cm] = bt; buh[cm] = 0.10f + 0.40f * bt; }
+                        else { al = bt / (1.0f + expf(-8.0f * (sim - (tau - 0.15f)))); bmh[cm] = (1.0f - al) * bmh[cm] + al * bt; buh[cm] += 0.10f * al; }
+                        bph[cm] = t0 + i;
+                    }
+                    si[0] = cm; si[1] = nw; si[2] = act; sc[1] = bt; sc[2] = al;
+                }
+                __syncthreads(); int cm = si[0]; act = si[2];
+                if (cm >= 0) {
+                    float nk = 0.0f;
+                    if (tid < hdkv) {
+                        int o = cm * hdkv + tid; float nv = si[1] ? ((2.0f * sc[1]) * vt) : ((1.0f - sc[2]) * bvh[o] + sc[2] * vt);
+                        nk = si[1] ? kt : ((1.0f - sc[2]) * bkh[o] + sc[2] * kt);
+                        bkh[o] = nk; bvh[o] = nv; k16[o] = bf16_round_dev(nk); v16[o] = bf16_round_dev(nv);
+                    }
+                    float nnw = fs_warp_sum(nk * nk); if (lane == 0) sw[wid] = nnw; __syncthreads();
+                    if (tid == 0) sbn[cm] = rsqrtf(sw[0] + sw[1] + 1e-12f); __syncthreads();
+                }
+            }
+            if (tid == 0) act_a[h] = act; __syncthreads();
+        }
+    }
+}
+
+__global__ void k_flagship_qaks_tpr_steps_f32(const float* __restrict__ r1, const float* __restrict__ r2, const float* __restrict__ q1, const float* __restrict__ q2, const float* __restrict__ f, const float* __restrict__ gam, const float* __restrict__ bet, const float* __restrict__ gv, float* __restrict__ pq1, float* __restrict__ ts, float* __restrict__ yo, int ms, int ns, int htpr) {
+    int h = blockIdx.x, tid = threadIdx.x, fm = tid >> 4, a = tid & 15, dtpr = htpr * 16;
+    __shared__ float sr1[16], sr2[16], sq1[16], sq2[16], sf[16], sm[3];
+    float* srw = ts + (size_t)h * 4096 + fm * 256 + a * 16; float rs[16];
     #pragma unroll
-    for (int bb = 0; bb < 16; ++bb) {
-        float sv = s_row[bb];
-        reg_s[bb] = sv;
-        sr2 += sv * s_r2[bb];
-        sq2 += sv * s_q2[bb];
+    for (int b = 0; b < 16; ++b) rs[b] = srw[b];
+    float pq = (tid < 16) ? pq1[h * 16 + tid] : 0.0f;
+    for (int st = 0; st < ns; ++st) {
+        int mp = ms + st; size_t vo = (size_t)st * dtpr + h * 16, ho = (size_t)st * htpr + h, go = (size_t)st * (2 * htpr) + 2 * h;
+        if (tid < 16) {
+            float r1v = r1[vo + tid], q1v = q1[vo + tid], u = r1v;
+            if (mp > 0) { float g = gv[go], v = gv[go + 1], th = 1.5707963267948966f * tanhf((g / (1.0f + expf(-g))) * (1.0f + v)); u = cosf(th) * r1v + sinf(th) * pq; }
+            float n2 = 1e-12f + u * u;
+            #pragma unroll
+            for (int m = 8; m > 0; m >>= 1) n2 += __shfl_xor_sync(0x0000ffffu, n2, m);
+            float r1r = u * rsqrtf(n2), r2v = r2[vo + tid], q2v = q2[vo + tid];
+            sr1[tid] = r1r; sr2[tid] = r2v; sq1[tid] = q1v; sq2[tid] = q2v; sf[tid] = f[vo + tid]; pq = q1v;
+            float d1 = r1r * q1v, d2 = r2v * q2v;
+            #pragma unroll
+            for (int m = 8; m > 0; m >>= 1) { d1 += __shfl_xor_sync(0x0000ffffu, d1, m); d2 += __shfl_xor_sync(0x0000ffffu, d2, m); }
+            if (tid == 0) { sm[0] = gam[ho]; sm[1] = bet[ho]; sm[2] = d1 * d2; }
+        }
+        __syncthreads();
+        float gm = sm[0], bt = sm[1], qs = sm[2], s2 = 0.0f, q2s = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) { s2 += rs[b] * sr2[b]; q2s += rs[b] * sq2[b]; }
+        float pp = s2 * sr1[a], hp = q2s * sq1[a];
+        #pragma unroll
+        for (int m = 8; m > 0; m >>= 1) { pp += __shfl_xor_sync(0xffffffffu, pp, m); hp += __shfl_xor_sync(0xffffffffu, hp, m); }
+        float um = bt * (sf[fm] - gm * pp), ur1 = um * sr1[a];
+        if (a == 0) yo[vo + fm] = gm * hp + qs * um;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) rs[b] = gm * rs[b] + ur1 * sr2[b];
+        __syncthreads();
     }
-
-    float p_part = sr2 * s_r1[a];
-    float h_part = sq2 * s_q1[a];
-    // Reduce across the 16 `a` lanes belonging to the same `fm` (half-warp!)
     #pragma unroll
-    for (int mask = 8; mask > 0; mask >>= 1) {
-        p_part += __shfl_xor_sync(0xffffffffu, p_part, mask);
-        h_part += __shfl_xor_sync(0xffffffffu, h_part, mask);
-    }
+    for (int b = 0; b < 16; ++b) srw[b] = rs[b];
+    if (tid < 16) pq1[h * 16 + tid] = pq;
+}
 
-    float u_m = bet * (s_f[fm] - gam * p_part);
-    if (a == 0) {
-        y_tpr_out[h * 16 + fm] = gam * h_part + q_self * u_m;
+__global__ void k_flagship_prefill_pool_segs_f32(
+    const float* __restrict__ xe,
+    const float* __restrict__ carry0,
+    const int* __restrict__ seg_st,
+    const int* __restrict__ seg_en,
+    float* __restrict__ pool_out,
+    int n_segs,
+    int dl,
+    int use_carry0)
+{
+    int seg = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (seg >= n_segs || col >= dl) return;
+    float acc = (seg == 0 && use_carry0) ? carry0[col] : 0.0f;
+    int r0 = seg_st[seg];
+    int r1 = seg_en[seg];
+    for (int r = r0; r < r1; ++r) {
+        acc += xe[(size_t)r * dl + col];
     }
-
-    float ur1 = u_m * s_r1[a];
-    #pragma unroll
-    for (int bb = 0; bb < 16; ++bb) {
-        s_row[bb] = gam * reg_s[bb] + ur1 * s_r2[bb];
-    }
+    pool_out[(size_t)seg * dl + col] = acc;
 }
 
 extern "C" {
 
 void galois_cuda_flagship_axpby_f32(float* dst, const float* src, float alpha, float beta, int n) {
-    if (n <= 0) return;
-    int threads = 256;
-    int blocks = (n + threads - 1) / threads;
-    k_flagship_axpby_f32<<<blocks, threads>>>(dst, src, alpha, beta, n);
+    if (n > 0) k_flagship_axpby_f32<<<(n + 255) / 256, 256>>>(dst, src, alpha, beta, n);
 }
 
 void galois_cuda_flagship_dechunk_pos_prep_f32(
-    const float* x_enc,
-    const float* dechunk_slots,
-    const float* coarse_scale,
-    const float* chunk_pos_emb,
-    float* x_dec_out,
-    const int* pos_host,
-    int rows,
-    int dl,
-    int ks)
+    const float* x_enc, const float* dechunk_slots, const float* coarse_scale, const float* chunk_pos_emb,
+    float* x_dec_out, const int* pos_host, int rows, int dl, int ks)
 {
     if (rows <= 0 || dl <= 0) return;
-    PosPack16 pack;
-    for (int r = 0; r < 16; ++r) {
-        pack.pos[r] = (r < rows) ? pos_host[r] : 0;
-    }
-    int threads = 128;
-    dim3 blocks((dl + threads - 1) / threads, rows);
-    k_flagship_dechunk_pos_prep_f32<<<blocks, threads>>>(
-        x_enc, dechunk_slots, coarse_scale, chunk_pos_emb, x_dec_out, pack, rows, dl, ks
-    );
+    PosPack16 pack = {};
+    int lim = (rows < 16) ? rows : 16;
+    for (int i = 0; i < lim; ++i) pack.pos[i] = pos_host[i];
+    k_flagship_dechunk_pos_prep_f32<<<dim3((dl + 127) / 128, lim), 128>>>(
+        x_enc, dechunk_slots, coarse_scale, chunk_pos_emb, x_dec_out, pack, lim, dl, ks);
 }
 
 void galois_cuda_flagship_local_prep_ring_f32(
-    const float* h1,
-    const float* canon_w,
-    const float* q_n,
-    const float* k_n,
-    const float* v_in,
-    const float* ks_logit,
-    float* canon_ring,
-    float* prev_qn_ring,
-    float* k_ring,
-    float* v_ring,
-    float* c4_out,
-    float* q_rope_out,
-    int start_pos,
-    int rows,
-    int dim,
-    int n_heads,
-    int head_dim,
-    int ring_cap)
+    const float* h1, const float* canon_w, const float* q_n, const float* k_n, const float* v_in, const float* ks_logit,
+    float* canon_ring, float* prev_qn_ring, float* k_ring, float* v_ring,
+    float* c4_out, float* q_rope_out,
+    int start_pos, int rows, int dim, int n_heads, int head_dim, int ring_cap)
+{
+    if (rows > 0) {
+        k_flagship_local_prep_ring_f32<<<1, 256>>>(
+            h1, canon_w, q_n, k_n, v_in, ks_logit, canon_ring, prev_qn_ring, k_ring, v_ring,
+            c4_out, q_rope_out, start_pos, rows, dim, n_heads, head_dim, ring_cap);
+    }
+}
+
+void galois_cuda_flagship_c1_ema_scan_f32(const float* co, const float* pe, float* cbs, float* cba, int mf, int dim) {
+    if (mf > 0 && dim > 0) k_flagship_c1_ema_scan_f32<<<(dim + 255) / 256, 256>>>(co, pe, cbs, cba, mf, dim);
+}
+void galois_cuda_flagship_rmsnorm_add_f32(const float* x, const float* w, const float* res, float* out, int rows, int dim, float eps) {
+    if (rows > 0 && dim > 0) k_flagship_rmsnorm_add_f32<<<rows, (dim < 256) ? 64 : 256>>>(x, w, res, out, rows, dim, eps);
+}
+void galois_cuda_flagship_rmsnorm_add_dual_f32(const float* x, const float* w1, const float* res, const float* w2, float* xm, float* h2, int rows, int dim, float eps) {
+    if (rows > 0 && dim > 0) k_flagship_rmsnorm_add_dual_f32<<<rows, (dim < 256) ? 64 : 256>>>(x, w1, res, w2, xm, h2, rows, dim, eps);
+}
+void galois_cuda_flagship_add3_rmsnorm_f32(const float* a, const float* b, const float* c, const float* w, float* x1, float* h2, int rows, int dim, float eps) {
+    if (rows > 0 && dim > 0) k_flagship_add3_rmsnorm_f32<<<rows, (dim < 256) ? 64 : 256>>>(a, b, c, w, x1, h2, rows, dim, eps);
+}
+void galois_cuda_flagship_axpy_ctx_gate_add_f32(const float* x1, const float* ffn, const float* h2, const float* e, const float* sc, float* out, int rows, int dim) {
+    if (rows > 0 && dim > 0) k_flagship_axpy_ctx_gate_add_f32<<<rows, 256>>>(x1, ffn, h2, e, sc, out, rows, dim);
+}
+void galois_cuda_flagship_dechunk_pos_batched_f32(const float* xe, const float* dtb, const float* cs, const float* cpe, const int* srh, const int* cph, float* out, int rows, int dl, int ks) {
+    if (rows <= 0 || dl <= 0) return;
+    size_t nb = (size_t)rows * sizeof(int);
+    int* hp = static_cast<int*>(get_pinned_scratch(2 * nb));
+    memcpy(hp, srh, nb);
+    memcpy(hp + rows, cph, nb);
+    int* di = ensure_buf(g_int_scratch, g_int_scratch_cap, (size_t)2 * rows);
+    cudaMemcpyAsync(di, hp, 2 * nb, cudaMemcpyHostToDevice, 0);
+    k_flagship_dechunk_pos_batched_f32<<<dim3((dl + 127) / 128, rows), 128>>>(xe, dtb, cs, cpe, di, di + rows, out, rows, dl, ks);
+}
+void galois_cuda_flagship_local_fused_prep_ring_f32(const float* h1, const float* pa, const float* qnw, const float* knw, const float* cw, float* cr, float* pqr, float* kr, float* vr, float* c4, float* qr, float* gs, int sp, int rows, int dim, int nh, int hd, int pstr, int rcap, float eps) {
+    if (rows > 0) k_flagship_local_fused_prep_ring_f32<<<1, 256>>>(h1, pa, qnw, knw, cw, cr, pqr, kr, vr, c4, qr, gs, sp, rows, dim, nh, hd, pstr, rcap, eps);
+}
+
+void galois_cuda_flagship_local_prefill_ring_f32(
+    const float* h1, const float* pa, const float* qnw, const float* knw, const float* cw,
+    float* cr, float* pqr, float* kr, float* vr,
+    float* c4, float* qr, float* ke, float* ve, float* gs,
+    int sp, int pcnt, int rows, int dim, int nh, int hd, int pstr, int rcap, float eps)
 {
     if (rows <= 0) return;
-    k_flagship_local_prep_ring_f32<<<1, 256>>>(
-        h1, canon_w, q_n, k_n, v_in, ks_logit,
-        canon_ring, prev_qn_ring, k_ring, v_ring,
-        c4_out, q_rope_out,
-        start_pos, rows, dim, n_heads, head_dim, ring_cap
-    );
+    size_t nb = (size_t)rows * dim * sizeof(float);
+    float* qn = (float*)pool_alloc(nb);
+    float* kn = (float*)pool_alloc(nb);
+    k_flagship_local_prefill_qn_kn_c4_f32<<<rows, 256>>>(h1, pa, qnw, knw, cw, cr, qn, kn, c4, gs, sp, rows, dim, nh, hd, pstr, eps);
+    if (pcnt > 0) k_flagship_ring_extract_hist_f32<<<pcnt, 256>>>(kr, vr, ke, ve, sp, pcnt, dim, rcap);
+    k_flagship_local_prefill_ks_rope_kv_f32<<<rows, 256>>>(pa, qn, kn, pqr, qr, ke, ve, sp, pcnt, rows, dim, nh, hd, pstr);
+    int mr = (rcap > 16) ? rcap : 16;
+    int tr = (rows < mr) ? rows : mr;
+    k_flagship_local_prefill_commit_rings_f32<<<tr, 256>>>(h1, qn, ke, ve, cr, pqr, kr, vr, sp, pcnt, rows, tr, dim, rcap);
+    pool_free(kn);
+    pool_free(qn);
 }
 
 void galois_cuda_flagship_trunk_ring_write_f32(
-    const float* q_in,
-    const float* k_in,
-    const float* v_in,
-    float* q_out,
-    float* k_ring,
-    float* v_ring,
-    int m_pos,
-    int dim,
-    int head_dim,
-    int ring_cap,
-    int use_rope)
+    const float* q, const float* k, const float* v, float* qo, float* kr, float* vr,
+    int mp, int dim, int hd, int rcap, int rope)
 {
-    int half_dim = dim >> 1;
-    int threads = 256;
-    int blocks = (half_dim + threads - 1) / threads;
-    k_flagship_trunk_ring_write_f32<<<blocks, threads>>>(
-        q_in, k_in, v_in, q_out, k_ring, v_ring, m_pos, dim, head_dim, ring_cap, use_rope
-    );
+    int hd2 = dim >> 1;
+    k_flagship_trunk_ring_write_f32<<<(hd2 + 255) / 256, 256>>>(q, k, v, qo, kr, vr, mp, dim, hd, rcap, rope);
+}
+
+void galois_cuda_flagship_trunk_swa_single_ring_f32(
+    const float* qkv, const float* qnw, const float* knw, float* qr, float* kr, float* vr,
+    int mp, int dim, int nh, int hd, int rcap, float eps)
+{
+    k_flagship_trunk_swa_prep_f32<<<1, 256>>>(qkv, qnw, knw, qr, kr, vr, mp, 0, 1, dim, nh, hd, rcap, 1, eps);
+}
+
+void galois_cuda_flagship_trunk_swa_prefill_ring_f32(
+    const float* qkv, const float* qnw, const float* knw, float* qr, float* ke, float* ve, float* kr, float* vr,
+    int ms, int pcnt, int rows, int dim, int nh, int hd, int rcap, float eps)
+{
+    if (rows <= 0) return;
+    if (pcnt > 0) k_flagship_ring_extract_hist_f32<<<pcnt, 256>>>(kr, vr, ke, ve, ms, pcnt, dim, rcap);
+    k_flagship_trunk_swa_prep_f32<<<rows, 256>>>(qkv, qnw, knw, qr, ke, ve, ms, pcnt, rows, dim, nh, hd, rcap, 0, eps);
+    int kk = (rows < rcap) ? rows : rcap;
+    k_flagship_ring_commit_kv_tail_f32<<<kk, 256>>>(ke, ve, kr, vr, ms, pcnt, rows, kk, dim, rcap);
+}
+
+void galois_cuda_flagship_ring_kv_prefill_prep_f32(
+    const float* ki, const float* vi, float* ke, float* ve, float* kr, float* vr,
+    int ms, int pcnt, int rows, int dim, int rcap)
+{
+    if (rows <= 0) return;
+    if (pcnt > 0 && ke != nullptr && ve != nullptr) {
+        k_flagship_ring_extract_hist_f32<<<pcnt, 256>>>(kr, vr, ke, ve, ms, pcnt, dim, rcap);
+        k_flagship_copy_rows_offset_f32<<<rows, 256>>>(ki, vi, ke, ve, pcnt, rows, dim);
+    }
+    int kk = (rows < rcap) ? rows : rcap;
+    k_flagship_ring_commit_kv_tail_f32<<<kk, 256>>>(ki, vi, kr, vr, ms, 0, rows, kk, dim, rcap);
 }
 
 void galois_cuda_flagship_ring_sdpa_f32(
-    const float* q,
-    const float* k_ring,
-    const float* v_ring,
-    float* out,
-    float* lse_out,
-    int start_pos,
-    int rows,
-    int n_heads,
-    int head_dim,
-    int swa_win,
-    int ring_cap)
+    const float* q, const float* kr, const float* vr, float* out, float* lse,
+    int sp, int rows, int nh, int hd, int win, int rcap)
 {
-    if (rows <= 0 || n_heads <= 0) return;
-    dim3 grid(n_heads, rows);
-    k_flagship_ring_sdpa_f32<<<grid, 128>>>(
-        q, k_ring, v_ring, out, lse_out, start_pos, n_heads, head_dim, swa_win, ring_cap
-    );
+    if (rows > 0 && nh > 0) k_flagship_sdpa_unified_f32<<<dim3(nh, rows), 128>>>(q, kr, vr, nullptr, out, lse, sp, nh, hd, win, rcap, 1);
+}
+
+void galois_cuda_flagship_ring_sdpa_gated_f32(
+    const float* q, const float* kr, const float* vr, const float* gl, float* out, float* lse,
+    int sp, int rows, int nh, int hd, int win, int rcap)
+{
+    if (rows > 0 && nh > 0) k_flagship_sdpa_unified_f32<<<dim3(nh, rows), 128>>>(q, kr, vr, gl, out, lse, sp, nh, hd, win, rcap, 1);
+}
+
+void galois_cuda_flagship_ring_sdpa_prefill_f32(
+    const float* q, const float* ke, const float* ve, const float* gl, float* out, float* lse,
+    int pcnt, int rows, int nh, int hd, int win)
+{
+    if (rows > 0 && nh > 0) k_flagship_sdpa_unified_f32<<<dim3(nh, rows), 128>>>(q, ke, ve, gl, out, lse, pcnt, nh, hd, win, 0, 0);
+}
+
+void galois_cuda_flagship_moe_unpack_norm_f32(
+    const float* pm, const float* qnw, const float* knw,
+    float* qn, float* kn, float* vp, float* br, float* gl, float* gg, float* pt, float* gt, float* gv, float* zf,
+    int rows, int dkv, int hkv, int hdkv, int dtpr, int htpr, int pstr, float eps)
+{
+    if (rows > 0) k_flagship_moe_unpack_norm_f32<<<dim3(4, rows), 256>>>(pm, qnw, knw, qn, kn, vp, br, gl, gg, pt, gt, gv, zf, rows, dkv, hkv, hdkv, dtpr, htpr, pstr, eps);
+}
+
+void galois_cuda_flagship_mes_bank_steps_f32(
+    const float* qn, const float* kn, const float* vp, const float* br,
+    float* bk, float* bv, float* bk16, float* bv16, float* bm, float* bu, float* ud,
+    int* bp, int* act, float* pk, float* pv, float* pb, float* olm, float* lse,
+    int ms, int ns, int hkv, int hdkv, int ckv, int cap, float tau)
+{
+    if (ns > 0 && hkv > 0) k_flagship_mes_bank_steps_f32<<<hkv, 64>>>(qn, kn, vp, br, bk, bv, bk16, bv16, bm, bu, ud, bp, act, pk, pv, pb, olm, lse, ms, ns, hkv, hdkv, ckv, cap, tau);
 }
 
 void galois_cuda_flagship_mes_bank_step_f32(
-    const float* q_norm,
-    const float* k_norm,
-    const float* v_pre,
-    const float* beta_routed,
-    float* bk,
-    float* bv,
-    float* bk16,
-    float* bv16,
-    float* bmass,
-    float* butil,
-    float* udelta,
-    int* bpos,
-    int* act_arr,
-    float* pend_k,
-    float* pend_v,
-    float* pend_beta,
-    float* o_lm_out,
-    float* lse_lm_out,
-    int m_pos,
-    int h_kv,
-    int hd_kv,
-    int chunk_kv,
-    int cap_kv,
-    float tau_kv)
+    const float* qn, const float* kn, const float* vp, const float* br,
+    float* bk, float* bv, float* bk16, float* bv16, float* bm, float* bu, float* ud,
+    int* bp, int* act, float* pk, float* pv, float* pb, float* olm, float* lse,
+    int mp, int hkv, int hdkv, int ckv, int cap, float tau)
 {
-    k_flagship_mes_bank_step_f32<<<h_kv, 64>>>(
-        q_norm, k_norm, v_pre, beta_routed,
-        bk, bv, bk16, bv16, bmass, butil, udelta, bpos, act_arr,
-        pend_k, pend_v, pend_beta, o_lm_out, lse_lm_out,
-        m_pos, h_kv, hd_kv, chunk_kv, cap_kv, tau_kv
-    );
+    galois_cuda_flagship_mes_bank_steps_f32(qn, kn, vp, br, bk, bv, bk16, bv16, bm, bu, ud, bp, act, pk, pv, pb, olm, lse, mp, 1, hkv, hdkv, ckv, cap, tau);
+}
+
+void galois_cuda_flagship_qaks_tpr_steps_f32(
+    const float* r1, const float* r2, const float* q1, const float* q2,
+    const float* f, const float* gam, const float* bet, const float* gv,
+    float* pq1, float* ts, float* yo, int ms, int ns, int htpr)
+{
+    if (ns > 0 && htpr > 0) k_flagship_qaks_tpr_steps_f32<<<htpr, 256>>>(r1, r2, q1, q2, f, gam, bet, gv, pq1, ts, yo, ms, ns, htpr);
 }
 
 void galois_cuda_flagship_qaks_tpr_step_f32(
-    const float* r1_in,
-    const float* r2_in,
-    const float* q1_in,
-    const float* q2_in,
-    const float* f_in,
-    const float* gam_in,
-    const float* bet_in,
-    const float* gv_qaks,
-    float* prev_q1,
-    float* tpr_s,
-    float* y_tpr_out,
-    int m_pos,
-    int h_tpr)
+    const float* r1, const float* r2, const float* q1, const float* q2,
+    const float* f, const float* gam, const float* bet, const float* gv,
+    float* pq1, float* ts, float* yo, int mp, int htpr)
 {
-    k_flagship_qaks_tpr_step_f32<<<h_tpr, 256>>>(
-        r1_in, r2_in, q1_in, q2_in, f_in, gam_in, bet_in, gv_qaks,
-        prev_q1, tpr_s, y_tpr_out, m_pos
-    );
+    galois_cuda_flagship_qaks_tpr_steps_f32(r1, r2, q1, q2, f, gam, bet, gv, pq1, ts, yo, mp, 1, htpr);
+}
+
+void galois_cuda_flagship_prefill_pool_segs_f32(
+    const float* xe, const float* carry0, const int* seg_st_host, const int* seg_en_host,
+    float* pool_out, int n_segs, int dl, int use_carry0)
+{
+    if (n_segs <= 0 || dl <= 0) return;
+    size_t nb = (size_t)n_segs * sizeof(int);
+    int* h_pin = static_cast<int*>(get_pinned_scratch(2 * nb));
+    memcpy(h_pin, seg_st_host, nb);
+    memcpy(h_pin + n_segs, seg_en_host, nb);
+    int* d_idx = ensure_buf(g_int_scratch, g_int_scratch_cap, (size_t)2 * n_segs);
+    cudaMemcpyAsync(d_idx, h_pin, 2 * nb, cudaMemcpyHostToDevice, 0);
+    k_flagship_prefill_pool_segs_f32<<<dim3((dl + 127) / 128, n_segs), 128>>>(
+        xe, carry0, d_idx, d_idx + n_segs, pool_out, n_segs, dl, use_carry0);
 }
 
 } // extern "C"
