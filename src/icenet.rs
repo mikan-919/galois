@@ -43,6 +43,15 @@ fn clone_buf(src: &Buf) -> Buf {
 // =============================================================================
 // 1. Exact 8-State RFC-3629 UTF-8 DFA (Boundary Constraint & Sampling Mask)
 // =============================================================================
+//
+// Attribution: The 8-state RFC-3629 state assignment (`0`: boundary, `1..3`: remaining
+// continuation bytes, `4..7`: `0xE0`/`0xED`/`0xF0`/`0xF4` second-byte guards) and
+// autoregressive sampling logit mask (`< 0 -> -inf`) are adapted from `PixelOmni`
+// (`pixel_omni/omni.py:_utf8_transitions`, Copyright (c) 2026 Summer110622 / SummerAIO
+// Research, MIT License, https://github.com/Summer110622/PixelOmni). ICENet extends this
+// automaton with (i) dynamic iso-information / MDL chunk-boundary router gating (`state == 0`),
+// (ii) `step_stream` recovery on arbitrary non-UTF-8 raw binary streams, and (iii) 1-to-1
+// alignment with 4-Slot Sub-Chunk Dechunking and 1-byte Trunk-skipping decode.
 
 pub struct Utf8Dfa {
     table: [[i8; 256]; 8],

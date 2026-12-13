@@ -30,6 +30,7 @@
 3. **Cross-Stage Value-Residual (`v0_s2`) for 2-Stage `ICENet-2` (`Double Elastic-M`)**:
    - Gathers `L0` values from `M1` into `M2` (`v0_s2 = gather_rows(v0, route2.sel_idx)`), narrowing the 2-stage BPB gap from `0.1237` down to `0.0356 BPB` while reaching **`205.0 KB/s` (`+22.2%` faster than `BPE-32K`)** at `T = 8,192`.
 4. **Exact 1-Byte Trunk-Skipping Autoregressive Decoder + 8-State RFC-3629 `Utf8Dfa`**:
+   - Adapts the 8-state RFC-3629 transition table and sampling logit mask of SummerAIO Research's `PixelOmni` (`https://github.com/Summer110622/PixelOmni`, `pixel_omni/omni.py:_utf8_transitions`) into a dual dynamic-chunk router gate ($\sigma_t = 0$) and fault-recovering (`step_stream`) byte decoder.
    - Skips the `768d` Trunk completely on all non-boundary bytes (`72.2%` skipped) with **`2.86e-6` exact logit equivalence** to parallel forward, yielding a **`2.06x` wall-clock decode speedup** (`350.2 -> 722.3 B/s`) and **`0 / 6,144` (`0.00%`) `U+FFFD` errors** even at `T = 1.5`.
 
 ---
