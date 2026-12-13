@@ -1,0 +1,16 @@
+{
+  "experiment": "arena_longctx",
+  "scaling_profile": [
+    {"t_bytes": 1024, "bpe_fc_kbs": 108.10, "bpe_fc_mb": 4.391, "ice1_fc_kbs": 166.80, "ice1_fc_mb": 1.997, "ice1_o1_kbs": 149.14, "ice1_o1_mb": 1.440, "ice2_o1_kbs": 99.75, "ice2_o1_mb": 1.440},
+    {"t_bytes": 2048, "bpe_fc_kbs": 167.11, "bpe_fc_mb": 8.766, "ice1_fc_kbs": 209.84, "ice1_fc_mb": 3.872, "ice1_o1_kbs": 185.79, "ice1_o1_mb": 1.440, "ice2_o1_kbs": 156.62, "ice2_o1_mb": 1.440},
+    {"t_bytes": 4096, "bpe_fc_kbs": 217.90, "bpe_fc_mb": 18.391, "ice1_fc_kbs": 266.07, "ice1_fc_mb": 7.622, "ice1_o1_kbs": 248.63, "ice1_o1_mb": 1.440, "ice2_o1_kbs": 225.03, "ice2_o1_mb": 1.440},
+    {"t_bytes": 8192, "bpe_fc_kbs": 224.08, "bpe_fc_mb": 35.891, "ice1_fc_kbs": 263.38, "ice1_fc_mb": 15.122, "ice1_o1_kbs": 244.03, "ice1_o1_mb": 1.440, "ice2_o1_kbs": 229.17, "ice2_o1_mb": 1.440},
+    {"t_bytes": 16384, "bpe_fc_kbs": 188.10, "bpe_fc_mb": 72.641, "ice1_fc_kbs": 232.23, "ice1_fc_mb": 30.122, "ice1_o1_kbs": 232.40, "ice1_o1_mb": 1.440, "ice2_o1_kbs": 214.45, "ice2_o1_mb": 1.440}
+  ],
+  "t8192_arena": [
+    {"name": "BPE-32K (8L FC+DTPR)", "steps": 1582, "kb_s": 167.74, "state_mb": 35.891, "bpb_all": 1.79734, "bpb_en": 1.87888, "bpb_ja": 2.00657, "bpb_code": 1.32084},
+    {"name": "ICENet-1 (FC+DTPR)", "steps": 1508, "kb_s": 160.80, "state_mb": 19.586, "bpb_all": 1.78043, "bpb_en": 1.84444, "bpb_ja": 1.96309, "bpb_code": 1.37845, "c1_en": 2.466, "c2_all": 2.889},
+    {"name": "ICENet-1 (O(1) MES+DTPR)", "steps": 1446, "kb_s": 154.18, "state_mb": 1.440, "bpb_all": 1.81438, "bpb_en": 1.88282, "bpb_ja": 1.98128, "bpb_code": 1.42719, "c1_en": 2.457, "c2_all": 2.880},
+    {"name": "ICENet-2 (O(1) MES+DTPR)", "steps": 1922, "kb_s": 204.96, "state_mb": 1.440, "bpb_all": 1.84998, "bpb_en": 1.92347, "bpb_ja": 2.00880, "bpb_code": 1.46479, "c1_en": 2.596, "c2_all": 11.158}
+  ]
+}

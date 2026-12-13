@@ -1,0 +1,8 @@
+{
+  "experiment": "scaling_fix_decoupled_aux_h4b5",
+  "rows": [
+    {"tier": "37.5M", "arch": "ICENet-1-Scale O(1) (3L 768d, H*=4.5b+DecAux)", "params": 37374080, "trunk_pct": 46.15, "steps": 1960, "mb_seen": 8.028, "kb_s": 130.62, "state_8k_mb": 1.440, "iso_data_bpb": 2.06837, "wall_bpb": 1.78097, "bpb_en": 1.93930, "bpb_ja": 1.88996, "bpb_code": 1.30090, "bpb_typo": 2.07785, "c1_en": 2.919, "c1_ja": 4.133, "c1_code": 3.503},
+    {"tier": "102M", "arch": "ICENet-1-Scale O(1) (8L 1024d, H*=4.5b+DecAux)", "params": 102756224, "trunk_pct": 80.21, "steps": 869, "mb_seen": 3.559, "kb_s": 34.73, "state_8k_mb": 5.434, "iso_data_bpb": 1.99042, "wall_bpb": 1.93487, "bpb_en": 2.05939, "bpb_ja": 2.08588, "bpb_code": 1.45939, "bpb_typo": 2.23789, "c1_en": 2.824, "c1_ja": 3.812, "c1_code": 3.279},
+    {"tier": "260M", "arch": "ICENet-1-Scale O(1) (15L 1280d, H*=4.5b+DecAux)", "params": 260091520, "trunk_pct": 92.10, "steps": 493, "mb_seen": 2.019, "kb_s": 10.95, "state_8k_mb": 11.280, "iso_data_bpb": 2.11851, "wall_bpb": 2.11851, "bpb_en": 2.18585, "bpb_ja": 2.31890, "bpb_code": 1.68337, "bpb_typo": 2.40409, "c1_en": 2.610, "c1_ja": 3.527, "c1_code": 2.874}
+  ]
+}

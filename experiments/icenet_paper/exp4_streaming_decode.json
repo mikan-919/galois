@@ -1,0 +1,13 @@
+{
+  "experiment": "bench_decode",
+  "max_streaming_logit_diff": 2.861e-6,
+  "bps_no_skip": 350.23,
+  "bps_with_skip": 722.25,
+  "speedup": 2.062,
+  "trunk_skip_pct": 72.16,
+  "temperature_stress": [
+    {"temp": 0.8, "total_bytes": 2048, "unmasked_invalid_seqs": 2, "unmasked_fffd": 2, "dfa_invalid_seqs": 0, "dfa_fffd": 0, "trunk_skip_pct": 70.54},
+    {"temp": 1.0, "total_bytes": 2048, "unmasked_invalid_seqs": 3, "unmasked_fffd": 9, "dfa_invalid_seqs": 0, "dfa_fffd": 0, "trunk_skip_pct": 64.17},
+    {"temp": 1.5, "total_bytes": 2048, "unmasked_invalid_seqs": 8, "unmasked_fffd": 122, "dfa_invalid_seqs": 0, "dfa_fffd": 0, "trunk_skip_pct": 37.35}
+  ]
+}

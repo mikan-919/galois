@@ -1,16 +1,38 @@
 # Project Galois (`galois-rs`) — Constant-Memory Sequence Architectures in Zero-Crate Rust + Custom CUDA
 
+[![ICENet DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25141388.svg)](https://doi.org/10.5281/zenodo.25141388)
 [![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
 [![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
 **Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for constant-memory ($O(1)$-state) language models, housing modular sequence-modeling submodules and reproducible RTX 5060 Ti benchmarks:
 
 > **Published Preprints:**
+> - **ICENet (Dec 2026):** [ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling (PDF)](paper/icenet.pdf) ([LaTeX](paper/icenet.tex) · [Zenodo `10.5281/zenodo.25141388`](https://doi.org/10.5281/zenodo.25141388) · [Experiment Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md))
 > - **MES-MoE (Dec 2026):** [MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models (PDF)](paper/mes_moe.pdf) ([LaTeX](paper/mes_moe.tex) · [Zenodo `10.5281/zenodo.25129971`](https://doi.org/10.5281/zenodo.25129971) · [Ablation Report](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md))
 > - **MES-KV (Dec 2026):** [MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks (PDF)](paper/mes_kv.pdf) ([LaTeX](paper/mes_kv.tex) · [Zenodo `10.5281/zenodo.25060605`](https://doi.org/10.5281/zenodo.25060605))
 > - **License:** MIT OR Apache-2.0
 
-All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`) and synthetic associative recall / algebraic state-tracking benchmarks.
+All results below are measured directly on a single **NVIDIA RTX 5060 Ti (16 GB)** using identical seeds and fresh non-repeating data from a 2.15B-byte English corpus (`--data <path>` / `train.bin`, `val.bin`), a 58.8 MB non-repeating multilingual + Rust/CUDA scaling corpus, and synthetic associative recall / algebraic state-tracking benchmarks.
+
+---
+
+## Submodule III: ICENet (`Utf8Dfa` + MDL `ICENet-Toll` + $O(1)$ Hybrid Trunk + 4-Slot Sub-Chunk Dechunking)
+
+Resolves four structural failure modes of static BPE and dynamic byte-patching models — **mid-codepoint UTF-8 fractures**, the **entropy-routing noise-explosion paradox** (`99.95%` Trunk invocations on incompressible binary/Base64), **$O(M^2)$ Trunk KV growth**, and **cold-router bootstrapping collapse** (`>90%` Trunk parameter share):
+
+- **Architecture (`src/icenet.rs`, `src/bin/icenet_runner.rs`)**: Pairs a parameter-amortized `384d` byte shell (`FactorEngram` + `2× LocalSWA(64)`, shrinking to `7.9%` of params at `260M`) with an exact 8-state RFC-3629 **`Utf8Dfa`**, an **MDL Uniform-Capped Compute-Toll (`ICENet-Toll`, $H_0 = 5.6\text{ bits}$)**, a strictly $O(1)$-memory **`[SWA(256), Dyn-SwiGLU QAKS-R1Only DTPR-H, SWA(128) ∪ NoPE MES-KV(64)]`** Trunk, **Decoupled Router Warmup**, and **4-Slot Sub-Chunk Dechunking (`W_down: d_trk -> 4 × 384d`)** with exact 1-byte Trunk-skipping streaming decode.
+- **Headline RTX 5060 Ti Results (`galois icenet verify` / `icenet_runner`)**:
+  - **Zero UTF-8 Fractures & `2.06×` Trunk-Skipping Streaming Decode**: Eliminates all mid-UTF-8 cuts (`2,327 -> 0` in training; **`0 / 6,144` `U+FFFD`** across `T ∈ {0.8, 1.0, 1.5}` vs. `2–122` unmasked), matches parallel logits to `2.86e-6` (`2.98e-7` with 4-Slot+2Dec), and skips **`72.2%`** of Trunk calls (`350.2 -> 722.3 B/s`).
+  - **MDL Noise Immunity & $O(1)$ Equivalence**: Cuts wasted Trunk calls on binary/Base64 noise from `99.95%` (`Raw-Entropy`) to **`8.58%–12.20%`** (`+16.6%` to `+28.7%` faster on 30%-noisy streams), and matches $O(M^2)$ `FullCausal+DTPR` convergence to **`0.0000 BPB`** at `240s` (`1.7685` vs. `1.7685`, Japanese **`-0.1513 BPB`** vs. `BPE-32K`) in a strictly constant **`1.44 MiB`** state+KV footprint at `37.4M` (**`50.4×` smaller** than `BPE-32K` `72.64 MiB` at `T = 16K`).
+  - **3-Point Iso-Parameter Scaling Laws (`37.5M -> 102M -> 260M`, `58.8 MB` Non-Repeating EN + JA + Rust/CUDA Corpus)**:
+    - **Unbroken `2.80 MB` Iso-Data Superiority**: **`-0.1334 BPB`** at `37.5M` (`2.0394` vs. `2.1728`), **`-0.1221 BPB`** at `102M` (`102.8M ICENet-1` `1.9681` beats `2.53×` larger `260.3M BPE-32K` `2.0692` by **`-0.1011 BPB`**; `96.8M ICENet-v2 4-Slot` `1.9784` sweeps all 4 domains including Japanese `2.1044 < 2.1162`), and **`-0.0946 BPB`** at `260M` (`261.6M ICENet-4Slot` **`1.9746`** vs. `260.3M BPE-32K` `2.0692`, **`-0.1976 BPB` on Rust+CUDA** `1.5459` vs. `1.7435`, in **`15.1×` smaller** `8K` state+KV `11.28` vs. `170.16 MiB`).
+    - **Scale-Adaptive Patch Growth vs. 2-Stage Hourglass**: At `260M`, 1-stage `ICENet-Adapt` (`246.6M`, `H* = 6.1b + 4-Slot`) boosts throughput **`+34.5%`** (`9.7 -> 13.0 KB/s`), narrows the `180s` short-window Wall-Clock gap `>2.3×` (`2.0793` vs. `2.0622`, winning `EN` and `Rust+CUDA` inside `180s`), and outperforms 2-stage Symmetric Hourglass (`M1 -> M2 -> M1`, `13.2 KB/s`) by **`-0.1702 BPB`** (`2.0491` vs. `2.2193`) by avoiding causal macro-boundary lag.
+
+```bash
+# Build and run ICENet numerical rigor gate + benchmark suites
+nix develop -c cargo build --release --features cuda --bin icenet_runner
+nix develop -c ./target/release/icenet_runner verify
+```
 
 ---
 
@@ -184,6 +206,15 @@ Closest to MES-KV is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv
 ## Citation
 
 ```bibtex
+@misc{mikan919_2026_icenet,
+  author       = {mikan-919},
+  title        = {ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling},
+  year         = {2026},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25141388},
+  url          = {https://doi.org/10.5281/zenodo.25141388}
+}
+
 @misc{mikan919_2026_mesmoe,
   author       = {mikan-919},
   title        = {MES-MoE: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models},

@@ -15,6 +15,7 @@ mod galois_omega;
 mod gga_bench;
 mod hnet_arena;
 mod hnet_sweet4;
+mod icenet;
 mod idea1_parasitic_tpr;
 mod idea2_stiefel_tucker;
 mod idea3_hybrid_labor;
@@ -1566,6 +1567,7 @@ fn main() {
             "idea5" | "hnet-ube-factor" => { idea5_hnet_ube_factor::run_cli(&args[2..]); return; }
             "omega" | "galois-omega" | "all5" => { galois_omega::run_cli(&args[2..]); return; }
             "hnet-sweet4" | "sweet4" => { hnet_sweet4::run_cli(&args[2..]); return; }
+            "icenet" | "ice-net" => { icenet::run_cli(&args[2..]); return; }
             _ => {}
         }
     }

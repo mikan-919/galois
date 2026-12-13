@@ -1,0 +1,7 @@
+{
+  "experiment": "scaling_adaptive_4slot_131k",
+  "rows": [
+    {"tier": "102M", "arch": "ICENet-Adapt (8L 1024d, H*=5.4b, 4Slot)", "params": 103935872, "trunk_pct": 79.30, "state_8k_mb": 5.434, "wall_steps": 894, "wall_mb": 3.662, "kb_s": 35.75, "iso_all": 2.01776, "iso_en": 2.12425, "iso_ja": 2.14291, "iso_code": 1.61712, "iso_typo": 2.31804, "wall_all": 1.94751, "wall_en": 2.07228, "wall_ja": 2.07476, "wall_code": 1.50719, "wall_typo": 2.24903, "c1_en": 3.174, "c1_ja": 4.143, "c1_code": 3.534},
+    {"tier": "260M", "arch": "ICENet-Adapt (14L 1280d, H*=6.1b, 4Slot)", "params": 246613120, "trunk_pct": 91.07, "state_8k_mb": 11.241, "wall_steps": 584, "wall_mb": 2.392, "kb_s": 12.96, "iso_all": 2.04910, "iso_en": 2.14647, "iso_ja": 2.18305, "iso_code": 1.65352, "iso_typo": 2.34537, "wall_all": 2.07928, "wall_en": 2.16493, "wall_ja": 2.21964, "wall_code": 1.69752, "wall_typo": 2.38144, "c1_en": 3.382, "c1_ja": 4.278, "c1_code": 3.622}
+  ]
+}

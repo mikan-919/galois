@@ -1,0 +1,16 @@
+{
+  "experiment": "iso_260m_2p8mb",
+  "params": 260091520,
+  "steps": 684,
+  "mb_seen": 2.802,
+  "elapsed_s": 243.51,
+  "kb_s": 11.24,
+  "iso_2p8mb_bpb": 2.00287,
+  "bpb_en": 2.09682,
+  "bpb_ja": 2.17081,
+  "bpb_code": 1.56316,
+  "bpb_typo": 2.29783,
+  "c1_en": 2.755,
+  "c1_ja": 3.691,
+  "c1_code": 3.030
+}

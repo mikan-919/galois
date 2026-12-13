@@ -1,0 +1,435 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.78in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\hypersetup{
+  pdftitle={ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling},
+  pdfauthor={mikan-919},
+  pdfsubject={Constant-Memory Dynamic Byte-Level Language Modeling and Scaling Laws},
+  pdfkeywords={Byte-Level Language Models, Tokenization-Free LLMs, Dynamic Chunking, UTF-8 DFA, Minimum Description Length, Constant-Memory Attention, Tensor Product Representations, CUDA}
+}
+
+\setlength{\parskip}{4.5pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{0pt}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{4pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2.5pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2.5pt}%
+    }%
+  }\vspace{4pt}%
+}
+
+\title{\Large\textbf{ICENet: Iso-Information Causal Elastic Networks for\\Constant-Memory, UTF-8-Exact, and Noise-Immune\\Byte-Level Language Modeling}}
+\author{mikan-919\\{\small Project Galois (\texttt{galois-rs}) \quad \url{https://github.com/mikan-919/galois} \quad \href{https://doi.org/10.5281/zenodo.25141388}{doi:10.5281/zenodo.25141388}}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Subword tokenization (BPE) imposes rigid vocabulary tables that consume up to $44\%$ of small-model parameters, fracture multilingual morphology and source-code structure, and degrade sharply under character-level perturbations. Recent dynamic byte-patching architectures replace static tokenizers with learned ratio routers or raw local-entropy thresholds, yet introduce four unresolved failure modes: (i)~mid-codepoint UTF-8 fractures that corrupt multibyte text and allow invalid byte emissions; (ii)~a \emph{noise-explosion paradox} in entropy-thresholded routing where incompressible binary or Base64 spans trigger patch boundaries on up to $99.95\%$ of bytes; (iii)~$O(M^2)$ growing Trunk KV caches over long byte documents; and (iv)~\emph{cold-router bootstrapping collapse} when scaling the Trunk past $90\%$ of total parameters. We introduce \textbf{ICENet} (\emph{Iso-information Causal Elastic Network}), a tokenizer-free byte-level architecture combining an 8-state RFC-3629 UTF-8 deterministic finite automaton (\texttt{Utf8Dfa}), a Minimum Description Length (MDL) uniform-capped recoverable-surprisal router (\texttt{ICENet-Toll}), a strictly $O(1)$-memory hybrid Trunk repeating $[\text{SWA}(256),\;\text{Dyn-SwiGLU QAKS DTPR-H},\;\text{SWA}(128)\cup\text{NoPE MES-KV}(64)]$ triads, and an exact 1-byte Trunk-skipping autoregressive decoder. Across verified single-GPU benchmarks in \texttt{galois-rs} on an NVIDIA RTX~5060~Ti, ICENet eliminates all mid-UTF-8 cuts ($2{,}327 \to 0$ in training; $0 / 6{,}144$ \texttt{U+FFFD} errors up to temperature $T=1.5$), slashes wasted Trunk calls on incompressible noise from $99.95\%$ to $8.58\%$, matches $O(M^2)$ full-attention convergence to $0.0000\text{ BPB}$ ($1.7685$ vs.\ $1.7685$) in a strictly constant $1.44\text{ MiB}$ runtime state+KV footprint ($50.4\times$ smaller than \texttt{BPE-32K} at $16\text{K}$ bytes), and accelerates 1-byte streaming generation by $2.06\times$ via $72.2\%$ causal Trunk skipping. Finally, a 3-point Iso-Parameter scaling study ($37.5\text{M} \to 102\text{M} \to 260\text{M}$) on a $58.8\text{ MB}$ non-repeating multilingual and systems-code corpus demonstrates unbroken $2.80\text{ MB}$ Iso-Data superiority ($\mathbf{-0.1334}$, $\mathbf{-0.1221}$, and $\mathbf{-0.0946\text{ BPB}}$ vs.\ \texttt{BPE-32K})---with a $102.8\text{M}$ ICENet outperforming a $2.53\times$ larger $260.3\text{M}$ \texttt{BPE-32K} model by $-0.1011\text{ BPB}$ and a $96.8\text{M}$ 4-Slot ICENet surpassing $100.5\text{M}$ \texttt{BPE-32K} across all four evaluation domains including Japanese---while resolving cold-router collapse via Decoupled Router Warmup, eliminating wide-Trunk projection bottlenecks via \textbf{4-Slot Sub-Chunk Dechunking}, and showing that 1-stage scale-adaptive patching (\texttt{ICENet-Adapt}, $+34.5\%$ faster at $260\text{M}$) outperforms 2-stage symmetric Hourglass unpooling by $-0.1702\text{ BPB}$ at matched throughput.
+\end{abstract}
+
+\section{Introduction: Four Failure Modes of Static and Dynamic Byte Patching}
+\label{sec:intro}
+
+Modern autoregressive language models remain coupled to heuristic subword tokenizers such as Byte-Pair Encoding (BPE). Static vocabularies of $32\text{K}$--$256\text{K}$ entries dedicate tens of millions of parameters to sparse embedding and output projection matrices, hard-code script-specific segmentation biases, split semantically identical identifiers across whitespace and punctuation variations, and fail brittlely under single-character typos. Operating directly on raw UTF-8 bytes ($V = 256$) removes these static priors, yet increases raw sequence length by $3\times$--$4\times$, making naive quadratic attention over bytes prohibitively expensive.
+
+Hierarchical byte-patching models address sequence inflation by grouping consecutive bytes into latent chunks before invoking a wide backbone (``Trunk''). Fixed-stride pooling architectures such as Hourglass~\cite{nawrot2022hierarchical} and MEGABYTE~\cite{yu2023megabyte} apply uniform $K$-byte strides regardless of local information density, wasting Trunk capacity on predictable boilerplate while bottlenecking dense morphological roots. Content-adaptive routers---notably entropy-thresholded patching in the Byte Latent Transformer (BLT)~\cite{pagnoni2025blt} and ratio-regularized routing in H-Net~\cite{hwang2025hnet}---allocate Trunk steps dynamically, but our empirical audit uncovers four structural failure modes that hinder reliable deployment across noisy, multilingual, long-context, and large-backbone regimes:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Mid-Codepoint UTF-8 Fracturing and Invalid Decoding:} Neither ratio-regularized boundary predictors nor raw byte-entropy thresholds respect RFC-3629 multibyte UTF-8 continuation invariants. On Japanese text, unconstrained dynamic routers place $1{,}852$--$2{,}327$ chunk boundaries directly inside 3-byte codepoints per validation pass, forcing the Trunk to model broken byte fragments, while unmasked byte sampling emits $9$--$122$ malformed \texttt{U+FFFD} sequences per $2{,}048$ generated bytes at temperatures $T \in [1.0, 1.5]$.
+    \item \textbf{The Entropy-Routing Noise-Explosion Paradox:} Raw entropy routers trigger a Trunk step whenever next-byte surprisal exceeds $H^*$. On clean prose, high surprisal marks word or morpheme onsets. On high-entropy \emph{incompressible} payloads---encrypted blobs, random UUIDs, compressed binary headers, or Base64 attachments---every byte exhibits $6$--$8\text{ bits}$ of irreducible entropy. Consequently, BLT-style entropy routing degenerates to $1.00\text{ byte/chunk}$, invoking the heavy Trunk on $99.95\%$ of noise bytes for zero predictive gain.
+    \item \textbf{Unbounded $O(M^2)$ Trunk KV Growth:} Dynamic chunking shrinks sequence length from $T$ bytes to $M \approx T/\bar{c}$ chunks, reducing the constant factor of self-attention without altering its $O(M)$ memory and $O(M^2)$ compute asymptotics. At $T = 16{,}384$ bytes ($B=1$), even a dynamically chunked full-attention Trunk balloons to $30.12\text{ MiB}$ of KV cache ($72.64\text{ MiB}$ for \texttt{BPE-32K}).
+    \item \textbf{Cold-Router Bootstrapping Collapse at $>90\%$ Trunk Share:} When scaling a fixed byte shell ($384\text{d}$) alongside a deep Trunk ($37.5\text{M} \to 102\text{M} \to 260\text{M}$), the Trunk expands from $46.2\%$ to $92.1\%$ of total parameters. Under standard global gradient-norm clipping, early Trunk gradient norms starve the lightweight auxiliary byte-entropy head ($98\text{K}$ parameters), causing estimated local surprisal to stall high and collapsing average English chunk length from $2.41\text{ B} \to 1.91\text{ B}$.
+\end{enumerate}
+
+We resolve all four failure modes in \textbf{ICENet} (\emph{Iso-information Causal Elastic Network}), implemented from scratch in zero-dependency Rust and custom CUDA C++ within \texttt{galois-rs}. Specifically: (i)~we couple cumulative iso-information routing with an exact 8-state RFC-3629 \texttt{Utf8Dfa} that forbids mid-character cuts and masks illegal continuation bytes during generation; (ii)~we replace raw entropy triggers with an \textbf{MDL Uniform-Capped Compute-Toll} (\texttt{ICENet-Toll}) that bounds local reference surprisal at $H_0 = 5.6\text{ bits}$, coalescing incompressible noise into $6.5$--$14.2\text{ B}$ chunks and cutting wasted Trunk calls by $87.8\%$--$91.4\%$; (iii)~we equip the Trunk with a strictly $O(1)$ constant-memory hybrid triad integrating sliding-window attention, unit-sphere QAKS 3rd-order Householder tensor-product recurrence (\texttt{DTPR-H})~\cite{altena2026deltastream,mikan2026mesmoe}, and a 64-slot NoPE Minimum-Entropy Eviction episodic KV bank (\texttt{MES-KV})~\cite{mikan2026meskv}; and (iv)~we establish 1-byte Trunk-skipping autoregressive equivalence ($2.06\times$ decode speedup) alongside 3-point scaling laws up to $260\text{M}$ parameters powered by scale-invariant \textbf{Decoupled Router Warmup} and \textbf{4-Slot Sub-Chunk Dechunking}.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Fixed-Stride and Multiscale Byte Hierarchies.} Hierarchical sequence compression via fixed $K$-step downsampling and upsampling was introduced in Hourglass Transformers~\cite{nawrot2022hierarchical}, which demonstrated U-Net-style funnel pooling over characters, and MEGABYTE~\cite{yu2023megabyte}, which factored byte modeling into fixed patches processed by a global Transformer and a local patch decoder. Because fixed strides ignore variable byte information density, stride boundaries routinely bisect subwords and multi-byte UTF-8 characters. Token-free selective state-space models such as MambaByte~\cite{wang2024mambabyte} avoid patching altogether via $O(1)$-state recurrences over every byte, but must execute the full backbone width at every single byte during both training and autoregressive decoding.
+
+\textbf{Content-Adaptive Dynamic Byte Patching.} BLT~\cite{pagnoni2025blt} segments bytes dynamically whenever an auxiliary lightweight byte model predicts next-byte entropy above a threshold, allocating Trunk FLOPs to unpredictable transitions. H-Net~\cite{hwang2025hnet} learns end-to-end differentiable boundary probabilities regularized toward a target compression ratio $r$ via a straight-through auxiliary ratio loss. ICENet differs fundamentally from both: unlike H-Net's ratio-locked routing (which cannot freely expand compute on dense code or collapse compute on long redundant spans without fighting its global ratio penalty) and unlike BLT's raw-entropy thresholding (which fractures UTF-8 codepoints and explodes to $1.00\text{ B/chunk}$ on high-entropy noise), ICENet routes by \emph{cumulative recoverable information} constrained by an exact RFC-3629 UTF-8 automaton and an MDL uniform-reference ceiling.
+
+\textbf{Constant-Memory Linear Recurrence and Episodic KV Eviction.} Sub-quadratic backbones combining local sliding windows with delta-rule associative memory~\cite{yang2024deltanet,yang2024gated} offer fixed state footprints, yet often lose exact multi-hop retrieval compared to Softmax attention. Building on unit-sphere Query-Aligned Key Shift (\texttt{QAKS}, Theorem~10) and \texttt{FixedPointZCore} introduced in \emph{DeltaStream}~v1.1~\cite{altena2026deltastream}, together with our prior Minimum-Entropy Slot KV eviction (\texttt{MES-KV})~\cite{mikan2026meskv} and bank-free orthogonal division of labor between episodic NoPE slots and Householder tensor-product states (\texttt{MES-MoE})~\cite{mikan2026mesmoe}, ICENet realizes the dynamic byte-chunking scaling direction outlined in \texttt{MES-MoE} and matches $O(M^2)$ full causal attention to four decimal places ($1.7685\text{ BPB}$) at $240\text{ s}$ convergence.
+
+\section{ICENet Architecture and Mathematical Formulation}
+\label{sec:method}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.82cm, inner sep=4.8pt, line width=0.65pt},
+    corebox/.style={box, draw=primary!80!black, fill=primary!7},
+    rtbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    trkbox/.style={box, draw=kvcol!80!black, fill=kvcol!8},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt, color=primary!85!black}
+]
+  \node[corebox] (in) {Raw Bytes $x_{1:T}$\\{\scriptsize $V=256$}};
+  \node[corebox, right=6mm of in] (enc) {\textbf{Fixed Byte Shell ($384\text{d}$)}\\{\scriptsize FactorEngram + $2\times\text{LocalSWA}(64)$}};
+  \node[rtbox, right=6mm of enc] (rt) {\textbf{Causal Iso-Info Router}\\{\scriptsize $\sum H^{\mathrm{loc}} \ge H^*$, \texttt{Utf8Dfa}, MDL $H_0$}};
+  \node[trkbox, right=17mm of rt] (trk) {\textbf{$O(1)$ Hybrid Trunk ($M_1 \ll T$)}\\{\scriptsize $[\text{SWA}_{256},\;\text{QAKS DTPR-H},\;\text{SWA}_{128}\cup\text{MES-KV}_{64}]\times R$}};
+  \node[corebox, right=18mm of trk] (dec) {\textbf{4-Slot Dechunk + Decoder}\\{\scriptsize $W_{\mathrm{down}}: d_{\mathrm{trk}}\!\to\!4d_{\mathrm{loc}}$ + \texttt{Utf8Dfa}}};
+
+  \draw[arr] (in) -- (enc);
+  \draw[arr] (enc) -- (rt);
+  \draw[arr, rtcol!85!black] (rt) -- node[above=1.5pt, font=\scriptsize\sffamily, color=rtcol!85!black]{Gather ($b_t=1$)} (trk);
+  \draw[arr, kvcol!80!black] (trk) -- node[above=1.5pt, font=\scriptsize\sffamily, color=kvcol!80!black]{Causal Broadcast} (dec);
+  \draw[arr, dashed, tprcol!85!black] (enc.south) -- ++(0,-6.2mm) -| node[pos=0.25, below=1pt, font=\scriptsize\sffamily, color=tprcol!85!black]{Byte Residual + Non-Boundary Fast Path ($72.2\%$ Trunk Skip in 1-Byte Streaming Decode)} (dec.south);
+\end{tikzpicture}%
+}
+\caption{ICENet architecture. A parameter-amortized $384\text{d}$ byte shell produces local representations and causal next-byte entropies $H^{\mathrm{loc}}_t$. The \texttt{Utf8Dfa}-gated iso-information / MDL router gathers codepoint-complete chunk tokens ($M_1 \ll T$) into the strictly $O(1)$-memory hybrid Trunk. During 1-byte streaming generation, non-boundary bytes bypass the Trunk completely.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Fixed Byte-Level Shell and Causal Local Surprisal}
+Given a raw byte sequence $x_{1:T} \in \{0,\dots,255\}^T$, ICENet maps each byte into a fixed $d_{\mathrm{loc}} = 384$ dimensional shell shared across all backbone scales (Figure~\ref{fig:arch}). To capture compositional byte n-grams without large vocabulary tables, the input representation combines a $256 \times d_{\mathrm{loc}}$ byte embedding with a causal factorized bigram/trigram \texttt{FactorEngram} context gate, processed by two causal local blocks ($\text{LocalSWA}(64)$ with 1-step Key-Shift, RoPE, causal depthwise \texttt{canon4} convolution, and $\mathrm{ReLU}^2$ FFN) to produce local byte states $h^{\mathrm{loc}}_{1:T} \in \mathbb{R}^{T \times d_{\mathrm{loc}}}$.
+
+A lightweight auxiliary head $W_{\mathrm{aux}} \in \mathbb{R}^{d_{\mathrm{loc}} \times 256}$ over RMS-normalized $h^{\mathrm{loc}}_t$ predicts causal next-byte log-probabilities $\log p_{\mathrm{loc}}(\cdot \mid x_{\le t})$, trained jointly with auxiliary loss weight $\alpha_{\mathrm{aux}} = 0.03$:
+\begin{equation}
+  s^{\mathrm{loc}}_{t+1} = -\log_2 p_{\mathrm{loc}}(x_{t+1} \mid x_{\le t}) \quad \text{(bits)}, \qquad
+  H^{\mathrm{loc}}_t = -\sum_{v=0}^{255} p_{\mathrm{loc}}(v \mid x_{\le t}) \log_2 p_{\mathrm{loc}}(v \mid x_{\le t}).
+\label{eq:local_surprisal}
+\end{equation}
+During autoregressive inference, $x_{t+1}$ is unobserved when deciding whether index $t$ closes a chunk; hence boundary routing depends strictly on causal quantities available at step $t$ ($H^{\mathrm{loc}}_t$ and realized causal surprisals of bytes $\le t$), guaranteeing $0.0$ future-byte leakage.
+
+\subsection{RFC-3629 8-State \texttt{Utf8Dfa} and Iso-Information Causal Routing}
+Valid UTF-8 encodes Unicode scalar values into 1--4 bytes governed by exact prefix and continuation-range invariants (RFC~3629, Table~3-7: e.g., \texttt{0xE0} restricts byte~2 to \texttt{0xA0..0xBF} to reject overlong encodings; \texttt{0xED} restricts byte~2 to \texttt{0x80..0x9F} to exclude UTF-16 surrogates; \texttt{0xF0} and \texttt{0xF4} restrict byte~2 to \texttt{0x90..0xBF} and \texttt{0x80..0x8F}). We implement an exact 8-state deterministic finite automaton $\mathcal{A}_{\mathrm{UTF8}}$ with transitions $\sigma_t = \delta(\sigma_{t-1}, x_t)$, where $\sigma_t = 0$ denotes the \emph{codepoint-complete} ground state and $\sigma_t \in \{1,\dots,7\}$ denote pending multi-byte continuation states.
+
+In 1-stage iso-information routing (\texttt{ICENet-1}), let $A_t$ accumulate causal local information since the previous chunk boundary with span cap $C_{\max} = 16$:
+\begin{equation}
+  A_t = \begin{cases}
+    H^{\mathrm{loc}}_t, & \text{if } b_{t-1} = 1,\\
+    A_{t-1} + H^{\mathrm{loc}}_t, & \text{if } b_{t-1} = 0,
+  \end{cases}
+  \qquad
+  b_t = \mathbb{I}\!\Bigl[\sigma_t = 0 \;\wedge\; \bigl(A_t \ge H^* \;\vee\; \ell_t \ge C_{\max}\bigr)\Bigr] \;\vee\; \mathbb{I}[\ell_t \ge C_{\max} + 3],
+\label{eq:iso_route}
+\end{equation}
+where $\ell_t$ is the current chunk length in bytes and the $+3$ escape triggers only on raw non-UTF-8 binary streams remaining outside $\sigma_t = 0$ past four bytes. Because $\sigma_t = 0$ holds if and only if $x_t$ completes a valid Unicode codepoint, Eq.~\eqref{eq:iso_route} reduces mid-character UTF-8 fractures identically to zero while packing each chunk to target information payload $H^*$.
+
+\subsection{MDL Uniform-Capped Compute-Toll (\texttt{ICENet-Toll})}
+On an embedded 768-byte binary or Base64 span, every byte carries $6$--$8\text{ bits}$ of irreducible entropy, causing raw entropy routing ($A_t \ge H^*$) to fire on every byte ($b_t \equiv 1$, $99.95\%$ Trunk calls). Routing naively on raw gain $s^{\mathrm{loc}}_{t+1} - s^{\mathrm{fin}}_{t+1}$ (where $s^{\mathrm{fin}}$ is the Trunk-backed decoder's surprisal) also fails: on out-of-domain random bytes, a small local head assigns miscalibrated natural-language priors ($s^{\mathrm{loc}} \approx 9.5$--$11\text{ bits}$) whereas the Trunk predicts a calibrated uniform distribution ($s^{\mathrm{fin}} \approx 8.0\text{ bits}$), creating a spurious $1.5$--$3.0\text{ bit}$ ``gain''.
+
+By the Minimum Description Length (MDL) principle, a zero-parameter uniform reference code always bounds description length at $\le 8\text{ bits/byte}$ ($\le 6\text{ bits/byte}$ on Base64), so no local baseline should be credited above an incompressible reference ceiling $H_0 = 5.6\text{ bits}$. We define the \textbf{MDL Uniform-Capped Recoverable Gain}:
+\begin{equation}
+  G_t = \max\!\bigl(-1,\; \min(s^{\mathrm{loc}}_{t+1}, H_0) - s^{\mathrm{fin}}_{t+1}\bigr)
+      + \frac{1}{2}\max\!\bigl(0,\; \min(s^{\mathrm{loc}}_{t+2}, H_0) - s^{\mathrm{fin}}_{t+2}\bigr) - \lambda_1.
+\label{eq:mdl_toll}
+\end{equation}
+Whenever $s^{\mathrm{fin}}_{t+1} \ge 6.0 > H_0 = 5.6\text{ bits}$, $\min(s^{\mathrm{loc}}, H_0) - s^{\mathrm{fin}} < 0$ regardless of local miscalibration, forcing $G_t < 0$. A causal router head $r_t = \sigma(w_{\mathrm{toll}}^\top h^{\mathrm{loc}}_t)$ trained toward $\mathbb{I}[G_t > 0]$ gates cumulative recoverable information $\sum r_\tau H^{\mathrm{loc}}_\tau \ge H_1^*$, coalescing incompressible binary/Base64 noise into $6.5$--$14.2\text{ B}$ chunks while keeping fine $2.4$--$3.5\text{ B}$ chunks on language and code.
+
+\subsection{Strictly \texorpdfstring{$O(1)$}{O(1)} Constant-Memory Hybrid Trunk and Cross-Stage Value-Residual}
+At boundary positions $\mathcal{I}_1 = \{t : b_t = 1\}$ ($M_1 = |\mathcal{I}_1|$), local states are pooled via boundary-anchored EMA and projected to $d_{\mathrm{trk}}$-dimensional chunk tokens $z^{(0)}_{1:M_1}$. Rather than $O(M_1^2)$ full attention, ICENet repeats $R = L_{\mathrm{trk}}/3$ strictly $O(1)$-memory triads ($[3, 1, 2]$ schedule) with depth residual scaling $1/\sqrt{R}$ and $\mathrm{ReLU}^2$ FFNs:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Layer $3r$ --- Chunk-Local $\text{SWA}(256)$:} Causal sliding-window Softmax attention over $W_1 = 256$ chunks ($\approx 750$--$900\text{ B}$ receptive field) with Key-Shift, RoPE, per-head sigmoid gating, and exported value tensor $V^{(0)}$ for cross-layer Value-Residual mixing.
+    \item \textbf{Layer $3r+1$ --- Bank-Free \texttt{Dyn-SwiGLU QAKS-R1Only DTPR-H}:} Per-head 3rd-order tensor-product state $S_m \in \mathbb{R}^{16 \times 16 \times 16}$ ($d_{\mathrm{tpr}} = d_{\mathrm{trk}}/2$, $H_{\mathrm{tpr}} = d_{\mathrm{tpr}}/16$) updated via orthogonal Householder reflections ($\det(I - 2\tilde{r}_{1,m}\tilde{r}_{1,m}^\top) = -1$) and unit-sphere QAKS rotation on $\tilde{r}_{1,m}$ (Theorem~10 of \emph{DeltaStream}~v1.1~\cite{altena2026deltastream}; \texttt{PureDTPR-H}~\cite{mikan2026mesmoe}), providing unbounded-horizon algebraic and associative tracking in fixed $O(1)$ state.
+    \item \textbf{Layer $3r+2$ --- LogSumExp-Merged $\text{SWA}(128) \cup \text{NoPE MES-KV}(64)$:} Merges a local RoPE window ($W_2 = 128$) with a fixed $64$-slot position-free episodic eviction bank~\cite{mikan2026meskv,mikan2026mesmoe} directly in exact LogSumExp space, using Value-Residual $\tilde{V} = V + \alpha_v (V^{(0)} - V)$.
+\end{enumerate}
+
+\textbf{Causal 4-Slot Sub-Chunk Dechunking and 2-Stage Hierarchies.} Let $p(t) = \max\{u \in \mathcal{I}_1 : u \le t\}$ denote the latest completed chunk boundary at or before byte $t$ ($0$ prior to the first boundary). In standard 1-slot dechunking, projecting $z^{(L_{\mathrm{trk}})}_{p(t)} \in \mathbb{R}^{d_{\mathrm{trk}}}$ down to a single $d_{\mathrm{loc}} = 384$ vector discards $70\%$ of Trunk subspace dimensions once $d_{\mathrm{trk}} = 1280$, forcing one static vector to predict up to four subsequent UTF-8 bytes. To remove this rank bottleneck at zero extra per-byte Trunk FLOPs, \textbf{4-Slot Sub-Chunk Dechunking} projects each Trunk output to $S = 4$ offset-specialized vectors aligned 1-to-1 with 1--4 byte RFC-3629 UTF-8 codepoints:
+\begin{equation}
+  \bigl[u^{(0)}_m;\; u^{(1)}_m;\; u^{(2)}_m;\; u^{(3)}_m\bigr] = W_{\mathrm{down}}\, z^{(L_{\mathrm{trk}})}_m \in \mathbb{R}^{4 d_{\mathrm{loc}}}, \qquad
+  k(t) = \min\bigl(3,\; t - u_{p(t)}\bigr),
+\label{eq:four_slot}
+\end{equation}
+routing $u^{(k(t))}_{p(t)} \in \mathbb{R}^{d_{\mathrm{loc}}}$ through the gated bridge into $h^{\mathrm{loc}}_t$ and $\text{DechunkSWA}(64)$ (optionally stacked to $L_{\mathrm{dec}} \ge 2$ local decoder blocks) before mapping to $256$ byte logits. Because $u_m$ still depends solely on chunk boundary $u_m \le t$, strict causality holds identically, and Proposition~\ref{prop:decode}'s 1-byte Trunk-skipping cache simply stores the $4 \times d_{\mathrm{loc}}$ tuple at $b_t = 1$ and indexes slot $k(t)$ when $b_t = 0$. For 2-stage hierarchies, we evaluate both post-$L_0$ pooling (\texttt{ICENet-2}, gathering $V^{(0)}_{s2} = \mathrm{Gather}(V^{(0)}, \mathcal{I}_2)$ over $\mathcal{I}_2 \subset \mathcal{I}_1$) and a \textbf{Symmetric Hourglass Trunk} (\texttt{ICENet-HG}, $M_1 \to M_2 \to M_1$) that unpools macro-states causally back to $M_1$ for the final $L_{\mathrm{back}}$ Trunk layers with a decoupled Stage-2 router group.
+
+\subsection{Exact 1-Byte Trunk-Skipping Decode and Decoupled Router Warmup}
+
+\begin{proposition}[Exact Trunk-Skipping Streaming Equivalence]
+\label{prop:decode}
+During 1-byte autoregressive decoding, let $z_{\mathrm{lat}} \in \mathbb{R}^{d_{\mathrm{loc}}}$ cache the projected Trunk vector from the latest boundary byte. At byte step $t$, advancing the $384\text{d}$ local shell yields $h^{\mathrm{loc}}_t$, DFA state $\sigma_t = \delta(\sigma_{t-1}, x_t)$, and boundary bit $b_t$ via Eq.~\eqref{eq:iso_route}. Whenever $b_t = 0$, $p(t) = p(t-1)$, so the Trunk state is strictly invariant and $z_{\mathrm{lat}}$ is reused with \emph{zero} Trunk execution. Invoking a single $O(1)$ Trunk step exclusively when $b_t = 1$ produces logits identical up to FP32 associativity to parallel sequence evaluation, while masking all invalid continuation bytes $v$ satisfying $\delta(\sigma_t, v) = \mathrm{ERR}$ to $-\infty$ guarantees $100\%$ RFC-3629 UTF-8 validity at any sampling temperature.
+\end{proposition}
+
+\textbf{Cold-Router Collapse and Decoupled Router Warmup.} Let $\theta_{\mathrm{main}}$ denote Trunk and primary decoder weights and $\theta_{\mathrm{aux}} = \{\mathrm{aux\_norm}, W_{\mathrm{aux}}\}$ denote the $98{,}560$-parameter local entropy head ($\alpha_{\mathrm{aux}} = 0.03$). Under shared global gradient clipping at threshold $c = 1.0$, the effective update on $\theta_{\mathrm{aux}}$ scales as
+\begin{equation}
+  \Delta \theta_{\mathrm{aux}} \propto -\eta \cdot \min\!\left(1,\; \frac{c}{\sqrt{\|g_{\mathrm{main}}\|_2^2 + \|g_{\mathrm{aux}}\|_2^2}}\right) g_{\mathrm{aux}}.
+\label{eq:clip_dilution}
+\end{equation}
+As the Trunk scales from $17.2\text{M}$ ($37.4\text{M}$ tier) to $239.5\text{M}$ parameters ($260.1\text{M}$ tier, $92.1\%$ of total parameters) while $\theta_{\mathrm{aux}}$ stays fixed, early $\|g_{\mathrm{main}}\|_2 \gg \|g_{\mathrm{aux}}\|_2$ suppresses $\Delta \theta_{\mathrm{aux}}$ by nearly an order of magnitude. An under-trained $W_{\mathrm{aux}}$ outputs near-uniform byte entropies ($H^{\mathrm{loc}}_t \approx 5$--$7\text{ bits}$), triggering Eq.~\eqref{eq:iso_route} every $1.9\text{ B}$ and throttling Trunk throughput. Decoupling $\theta_{\mathrm{aux}}$ into a dedicated unit-clipped AdamW group ($\min(1, 1/\|g_{\mathrm{aux}}\|_2)$) renders router bootstrapping strictly scale-invariant.
+
+\section{Experimental Setup and Numerical Rigor Gate}
+\label{sec:setup}
+
+All architectures and custom CUDA kernels are implemented in zero-external-crate Rust (\texttt{rustc 1.99.1}) and CUDA C++ (\texttt{CUDA 13.5}) inside \texttt{galois-rs}, benchmarked on a single NVIDIA GeForce RTX~5060~Ti ($16{,}311\text{ MiB}$ VRAM, verified $0\%$ idle background utilization via \texttt{nvidia-smi} prior to every timed run). Models are evaluated in exact \textbf{Bits-Per-Byte (BPB)} over identical held-out raw byte spans ($\text{BPB} = \mathcal{L}_{\mathrm{nats}} / (N_{\mathrm{bytes}} \ln 2)$, dividing total token NLL by exact target UTF-8 byte length $N_{\mathrm{bytes}}$ for \texttt{BPE-32K} baselines). Every routing mode and analytic CUDA backward kernel passes our automated \texttt{icenet\_runner verify} rigor gate prior to benchmarking (Table~\ref{tab:rigor}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Automated numerical rigor gate (\texttt{icenet\_runner verify}). Future-perturbation causality leak measures $\max_{t < 96} \|\Delta \text{logits}_t\|_\infty$ under arbitrary byte mutations at $t \ge 96$; gradient check reports relative error vs.\ IEEE FP32 (\texttt{set\_tf32(false)}) central finite differences.}
+\label{tab:rigor}
+\small
+\begin{tabularx}{\linewidth}{lYl}
+\toprule
+\textbf{Verification Test} & \textbf{Subsystem / Scope} & \textbf{Measured Value} \\
+\midrule
+Causality Leak ($t < 96$) & \texttt{PI-Fixed}, \texttt{Raw-Entropy}, \texttt{ICENet-1/2}, \texttt{ICENet-Toll}, \texttt{4Slot+2Dec+HG} & $\mathbf{0.0 \times 10^{0}}$ (exact) \\
+Causality Leak ($t < 96$) & \texttt{Fixed-K=4} (MegaByte-style patch boundary) & $3.3 \times 10^{-7}$ (FP32 roundoff) \\
+Streaming Skip Exactness & Parallel vs.\ 1-Byte Trunk-Skip (\texttt{4-Slot Dechunk + 2-Layer Dec}) & $2.98 \times 10^{-7}$ ($38/48$ calls) \\
+FP32 Central-Diff Grad & \texttt{FactorEngram} causal byte n-gram projection & $6.80 \times 10^{-8} \dots 2.18 \times 10^{-7}$ \\
+FP32 Central-Diff Grad & Stage-2 Bridge (\texttt{coarse\_scale2} + cross-stage \texttt{v0\_s2}) & $2.44 \times 10^{-7} \dots 6.66 \times 10^{-7}$ \\
+FP32 Central-Diff Grad & Layer-1 \texttt{Dyn-SwiGLU QAKS-R1Only DTPR-H} & $2.08 \times 10^{-7} \dots 3.39 \times 10^{-7}$ \\
+FP32 Central-Diff Grad & Layer-2 \texttt{NoPE MES-KV(64)} LogSumExp gate & $9.85 \times 10^{-8} \dots 1.47 \times 10^{-7}$ \\
+FP32 Central-Diff Grad & 4-Slot $W_{\mathrm{down}}$, 2nd Decoder Block, \& Hourglass $M_1\!\to\!M_2\!\to\!M_1$ & $1.54 \times 10^{-7} \dots 1.21 \times 10^{-6}$ \\
+FP32 Central-Diff Grad & Deep 6-Layer 2-Stage Layer-5 \texttt{v\_res\_alpha} & $1.12 \times 10^{-6} \dots 1.81 \times 10^{-6}$ \\
+UTF-8 Mid-Char Cuts & Japanese validation probe (Unconstrained $\to$ \texttt{Utf8Dfa}) & $\mathbf{94 \to 0}$ fractures \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Empirical Results: Unified \texorpdfstring{$\sim 37.4\text{M}$}{37.4M} Benchmark Suite}
+\label{sec:results37m}
+
+\textbf{Clean Multilingual \& Typo Shootout (Exp~1A).} Table~\ref{tab:exp1a} compares six Iso-Parameter ($\sim 37.4\text{M}$) models under an equal $60\text{ s}$ wall-clock budget ($B=4, T=1{,}024\text{ B}$; $50\%$ FineWeb-Edu EN, $30\%$ Japanese Wikipedia, $20\%$ Rust systems code). Both \texttt{ICENet-1} variants decisively beat \texttt{BPE-32K} ($1.8051$ and $1.8204$ vs.\ $1.8672\text{ BPB}$), \texttt{Fixed-K=4} ($1.9133$), and ratio-locked \texttt{PI-Fixed} ($1.8633$), achieving top-ranked Rust BPB ($1.4997$) and top-ranked $3.5\%$-typo robustness ($2.1215$, $-0.0542\text{ BPB}$ vs.\ \texttt{BPE-32K}) with \textbf{zero} mid-UTF-8 cuts (vs.\ $2{,}327$ on \texttt{Raw-Entropy}). Across three independent seeds ($\{7, 42, 137\}$ at $60\text{ s}$), \texttt{ICENet-1 O(1)} scores $\mathbf{1.8244 \pm 0.0057\text{ BPB}}$ vs.\ \texttt{BPE-32K}'s $1.8601 \pm 0.0069\text{ BPB}$ ($3/3$ seed wins, $-0.0357\text{ BPB}$, $>5\sigma$).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 1A: Equal $60\text{ s}$ wall-clock clean multilingual shootout ($\sim 37.4\text{M}$ parameters). Lower BPB is better. \texttt{State+KV} reports runtime recurrent/KV memory at $T=1{,}024$ ($B=1$).}
+\label{tab:exp1a}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccccccc}
+\toprule
+\textbf{Architecture} & \textbf{Params} & \textbf{KB/s} & \textbf{State+KV} & \textbf{BPB All} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{BPB Rust} & \textbf{3.5\% Typo} & \textbf{UTF8 Cuts} & \textbf{Noise Trk\%} \\
+\midrule
+\texttt{BPE-32K (8L 512d FC+DTPR)} & 37.59M & 139.0 & 4.39 MiB & 1.8672 & 1.9604 & 1.9737 & 1.5217 & 2.1757 & \textbf{0} & 88.4\% \\
+\texttt{Fixed-K=4 (MegaByte-style)} & 37.35M & \textbf{158.8} & 1.63 MiB & 1.9133 & 2.0049 & 1.9162 & 1.7258 & 2.2108 & 1,687 & 25.0\% \\
+\texttt{PI-Fixed r=3.2B (H-Net-style)} & 37.35M & 150.7 & 2.07 MiB & 1.8633 & 1.9582 & 1.9172 & 1.5925 & 2.2041 & 1,852 & 96.1\% \\
+\texttt{Raw-Entropy H*=3.2b (BLT-style)} & 37.35M & 128.3 & 2.58 MiB & \textbf{1.8000} & 1.9027 & \textbf{1.8590} & 1.5060 & 2.1266 & 2,327 & 98.9\% \\
+\texttt{ICENet-1 (FC+DTPR, Iso+DFA)} & 37.35M & 131.3 & 2.59 MiB & 1.8051 & \textbf{1.8999} & 1.8703 & 1.5178 & \textbf{2.1215} & \textbf{0} & 87.9\% \\
+\textbf{\texttt{ICENet-1 (O(1) MES+DTPR)}} & \textbf{37.37M} & 124.2 & \textbf{1.44 MiB} & \textbf{1.8204} & 1.9217 & 1.8992 & \textbf{1.4997} & 2.1492 & \textbf{0} & 87.7\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{MDL Noise-Immunity Stress Test (Exp~1B).} Injecting $768\text{ B}$ incompressible binary and Base64 payloads into $30\%$ of training batches over $45\text{ s}$ (Table~\ref{tab:exp1b}) confirms the entropy-routing noise explosion: \texttt{Raw-Entropy} collapses to $1.00\text{ B/chunk}$ ($99.95\%$ wasted Trunk calls, $M_1 = 698.5$, $106.3\text{ KB/s}$). \texttt{ICENet-Toll} ($H_0 = 5.6\text{ bits}$) coalesces noise into $11.20$--$14.20\text{ B}$ binary chunks and $6.50$--$9.88\text{ B}$ Base64 chunks, eliminating $\mathbf{87.8\%\text{--}91.4\%}$ of wasted Trunk invocations and accelerating training by $+16.6\%$ to $+28.7\%$.
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 1B: $45\text{ s}$ equal wall-clock training on $30\%$-noisy streams ($768\text{ B}$ binary/Base64 payloads). All rows share the $37.37\text{M}$ $O(1)$ \texttt{MES+DTPR} Trunk.}
+\label{tab:exp1b}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Router Variant ($O(1)$ Trunk)} & \textbf{Steps} & \textbf{KB/s} & \textbf{Avg $M_1$} & \textbf{Clean BPB} & \textbf{Binary B/chk} & \textbf{Base64 B/chk} & \textbf{Noise Trunk\%} \\
+\midrule
+\texttt{PI-Fixed r=3.2B (H-Net-style)} & \textbf{1,630} & \textbf{144.8} & \textbf{320.0} & 2.0441 & 1.24 B & 1.96 B & 65.72\% \\
+\texttt{Raw-Entropy H*=3.2b (BLT-style)} & 1,197 & 106.3 & 698.5 & \textbf{1.9515} & 1.00 B & 1.00 B & 99.95\% \\
+\texttt{ICENet-1 (Iso+DFA, No Toll)} & 1,216 & 108.0 & 675.4 & 1.9658 & 1.29 B & 1.00 B & 88.59\% \\
+\textbf{\texttt{ICENet-Toll (MDL H1*=1.65b)}} & 1,396 ($+16.6\%$) & 124.0 & 439.2 & 1.9714 & \textbf{11.20 B} & \textbf{6.50 B} & \textbf{12.20\%} ($-87.8\%$) \\
+\textbf{\texttt{ICENet-Toll (MDL H1*=2.45b)}} & 1,540 ($+28.7\%$) & 136.9 & 341.2 & 2.0185 & \textbf{14.20 B} & \textbf{9.88 B} & \textbf{8.58\%} ($-91.4\%$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{$O(1)$ Long-Context Scaling, $240\text{ s}$ Equivalence \& $2.06\times$ Trunk-Skipping Decode (Exps~2--4).} Across $T \in [1\text{K}, 16\text{K}]$ ($B=1$, Table~\ref{tab:exp2a}), \texttt{BPE-32K} state+KV grows from $4.39$ to $72.64\text{ MiB}$, whereas \texttt{ICENet-1 O(1)} and \texttt{ICENet-2 O(1)} remain locked at \textbf{strictly constant $1.44\text{ MiB}$} ($50.4\times$ smaller at $16\text{K}$) while running $+23.6\%$ faster at $16\text{K}$ ($232.4$ vs.\ $188.1\text{ KB/s}$). In a $75\text{ s}$ equal wall-clock arena at $T = 8{,}192$ (Table~\ref{tab:exp2b}), \texttt{ICENet-2 O(1)} ($2.60 \to 11.16\text{ B}$) reaches $\mathbf{205.0\text{ KB/s}}$ ($+22.2\%$ vs.\ \texttt{BPE-32K}) in $1.44\text{ MiB}$. Extending clean training to $240\text{ s}$ confirms \textbf{zero asymptotic loss} vs.\ $O(M^2)$ full attention: \texttt{ICENet-1 O(1)} converges along $1.9312 \to 1.8275 \to 1.7760 \to \mathbf{1.7685\text{ BPB}}$, matching \texttt{ICENet-1 (FC+DTPR)} ($1.7685\text{ BPB}$) to $0.0000\text{ BPB}$ while beating \texttt{BPE-32K} on Japanese by $\mathbf{-0.1513\text{ BPB}}$ ($1.7452$ vs.\ $1.8965$). Finally, 1-byte streaming decode (Table~\ref{tab:exp4}) matches parallel logits to $\mathbf{2.86 \times 10^{-6}}$, skips $72.2\%$ of Trunk calls for a $\mathbf{2.06\times}$ wall-clock speedup ($350.2 \to \mathbf{722.3\text{ B/s}}$), and emits $\mathbf{0 / 6{,}144}$ \texttt{U+FFFD} errors across $T \in \{0.8, 1.0, 1.5\}$.
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 2A: Step throughput (\texttt{UTF8-KB/s}) and runtime state+KV memory (\texttt{MiB}) across $T \in [1\text{K}, 16\text{K}]$ ($B=1$).}
+\label{tab:exp2a}
+\small
+\begin{tabularx}{\linewidth}{lYYYY}
+\toprule
+\textbf{Bytes $T$} & \textbf{\texttt{BPE-32K (FC)}} & \textbf{\texttt{ICENet-1 (FC)}} & \textbf{\texttt{ICENet-1 O(1)}} & \textbf{\texttt{ICENet-2 O(1)}} \\
+\midrule
+$1{,}024$ & 108.1 KB/s (4.39 MiB) & \textbf{166.8 KB/s} (2.00 MiB) & 149.1 KB/s (\textbf{1.44 MiB}) & 99.8 KB/s (\textbf{1.44 MiB}) \\
+$2{,}048$ & 167.1 KB/s (8.77 MiB) & \textbf{209.8 KB/s} (3.87 MiB) & 185.8 KB/s (\textbf{1.44 MiB}) & 156.6 KB/s (\textbf{1.44 MiB}) \\
+$4{,}096$ & 217.9 KB/s (18.39 MiB) & \textbf{266.1 KB/s} (7.62 MiB) & 248.6 KB/s (\textbf{1.44 MiB}) & 225.0 KB/s (\textbf{1.44 MiB}) \\
+$8{,}192$ & 224.1 KB/s (35.89 MiB) & \textbf{263.4 KB/s} (15.12 MiB) & 244.0 KB/s (\textbf{1.44 MiB}) & 229.2 KB/s (\textbf{1.44 MiB}) \\
+$16{,}384$ & 188.1 KB/s (72.64 MiB) & 232.2 KB/s (30.12 MiB) & \textbf{232.4 KB/s} (\textbf{1.44 MiB}) & 214.5 KB/s (\textbf{1.44 MiB}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 2B: Long-context $T = 8{,}192$ equal wall-clock training arena ($75\text{ s}$/model, $B=1$).}
+\label{tab:exp2b}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccccc}
+\toprule
+\textbf{Model} & \textbf{Steps} & \textbf{KB/s} & \textbf{State+KV} & \textbf{BPB All} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{BPB Rust} & \textbf{Granularity} \\
+\midrule
+\texttt{BPE-32K (8L FC+DTPR)} & 1,582 & 167.7 & 35.89 MiB & 1.7973 & 1.8789 & 2.0066 & \textbf{1.3208} & 2.42 B (static) \\
+\texttt{ICENet-1 (FC+DTPR)} & 1,508 & 160.8 & 19.59 MiB & \textbf{1.7804} & \textbf{1.8444} & \textbf{1.9631} & 1.3784 & 2.47 B (auto) \\
+\textbf{\texttt{ICENet-1 (O(1) MES+DTPR)}} & 1,446 & 154.2 & \textbf{1.44 MiB} ($24.9\times$) & 1.8144 & 1.8828 & 1.9813 & 1.4272 & 2.46 B (auto) \\
+\textbf{\texttt{ICENet-2 (O(1) MES+DTPR)}} & \textbf{1,922} & \textbf{205.0} ($+22.2\%$) & \textbf{1.44 MiB} ($24.9\times$) & 1.8500 & 1.9235 & 2.0088 & 1.4648 & $2.60 \to 11.16\text{ B}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 4: 1-byte causal streaming decode speed ($256\text{ B}$) and multi-temperature UTF-8 validity stress test ($2{,}048\text{ B}$ across $8$ multilingual sequences per temperature; parallel-vs-streaming max logit diff $2.86 \times 10^{-6}$).}
+\label{tab:exp4}
+\small
+\begin{tabularx}{\linewidth}{lYYYY}
+\toprule
+\textbf{Streaming Decode Metric / Regime} & \textbf{Trunk Calls} & \textbf{Speed / Skip\%} & \textbf{Unmasked \texttt{U+FFFD}} & \textbf{\texttt{Utf8Dfa} \texttt{U+FFFD}} \\
+\midrule
+Every-Byte Trunk Baseline ($256\text{ B}$) & $255 / 255$ & $350.2\text{ B/s}$ ($0.0\%$) & --- & --- \\
+\textbf{Causal Trunk-Skipping ($256\text{ B}$)} & $\mathbf{71 / 255}$ & $\mathbf{722.3\text{ B/s}}$ ($\mathbf{2.06\times}$, $72.2\%$) & --- & --- \\
+Sampling $T = 0.8$ ($2{,}048\text{ B}$) & $29.5\%$ active & $70.5\%$ Trunk skipped & $2$ ($2/8$ seqs invalid) & $\mathbf{0}$ ($0/8$ invalid) \\
+Sampling $T = 1.0$ ($2{,}048\text{ B}$) & $35.8\%$ active & $64.2\%$ Trunk skipped & $9$ ($3/8$ seqs invalid) & $\mathbf{0}$ ($0/8$ invalid) \\
+Sampling $T = 1.5$ ($2{,}048\text{ B}$) & $62.6\%$ active & $37.4\%$ Trunk skipped & $122$ ($8/8$ seqs invalid) & $\mathbf{0}$ ($0/8$ invalid) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{3-Point Iso-Parameter Scaling Laws (\texorpdfstring{$37.5\text{M} \to 102\text{M} \to 260\text{M}$}{37.5M to 102M to 260M})}
+\label{sec:scaling}
+
+To test whether byte-level iso-information routing advantages compound or erode as the Trunk dominates parameter count, we assemble a non-repeating $\mathbf{58.8\text{ MB}}$ multilingual and systems-code corpus ($50.3\text{ MB}$ FineWeb-Edu EN + $4.22\text{ MB}$ Japanese Wikipedia + $4.25\text{ MB}$ complete Rust and CUDA C++ source files, zero validation overlap, \texttt{BPE-32K} mean compression $3.09\text{ B/tok}$). Holding ICENet's $384\text{d}$ byte shell strictly fixed ($\approx 20.1\text{M}$ params, shrinking from $53.8\% \to 19.8\% \to 7.9\%$ of total parameters), we scale only the $O(1)$ hybrid Trunk across three Iso-Parameter tiers against \texttt{BPE-32K (FullCausal+DTPR)}: $37.5\text{M}$ ($3\text{L} \times 768\text{d}$ vs.\ $8\text{L} \times 512\text{d}$), $102\text{M}$ ($8\text{L} \times 1024\text{d}$ vs.\ $13\text{L} \times 768\text{d}$), and $260\text{M}$ ($15\text{L} \times 1280\text{d}$ vs.\ $22\text{L} \times 1024\text{d}$).
+
+\textbf{Exact $2.80\text{ MB}$ Iso-Data Scaling, Cold-Router Fix \& 4-Slot Sub-Chunk Dechunking.} Table~\ref{tab:exp5a} reports exact $2.80\text{ MB}$ Iso-Data validation BPB across all three parameter tiers. Naive shared gradient clipping (\texttt{ICENet-1}, $H^*=3.2\text{b}$) wins decisively at $37.5\text{M}$ ($-0.1334\text{ BPB}$) and $102\text{M}$ ($-0.1221\text{ BPB}$), where \textbf{a $102.76\text{M}$ \texttt{ICENet-1} ($1.9681\text{ BPB}$) outperforms a $2.53\times$ larger $260.28\text{M}$ \texttt{BPE-32K} model ($2.0692\text{ BPB}$) by $-0.1011\text{ BPB}$}. At $260\text{M}$ ($92.1\%$ Trunk), shared clipping triggers Eq.~\eqref{eq:clip_dilution}'s cold-router collapse ($c_{1,\mathrm{EN}}$ shrinks $2.41 \to 2.30 \to 1.91\text{ B}$, $9.67\text{ KB/s}$). Enabling \textbf{Decoupled Router Warmup} ($H^*=4.5\text{b}$, 1-Slot \texttt{ICENet-1-Scale}) eliminates router collapse ($\text{EN}=2.75\text{ B}$, $\text{JA}=3.69\text{ B}$, $\text{Code}=3.03\text{ B}$) and reaches $2.0029\text{ BPB}$ ($-0.0663\text{ BPB}$ vs.\ $260\text{M}$ \texttt{BPE-32K}), yet its single $1280\text{d} \to 384\text{d}$ dechunk vector bottlenecks 3-byte Japanese predictions ($2.1708$ vs.\ BPE $2.1000$).
+
+Upgrading the Trunk-to-byte interface to \textbf{4-Slot Sub-Chunk Dechunking} (Eq.~\eqref{eq:four_slot}, $1280\text{d} \to 4 \times 384\text{d} = 1536\text{d}$) directly unlocks high-rank multi-byte reconstruction:
+\begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{4-Domain Sweep Including Japanese at $102\text{M}$:} With $3.73\text{M}$ \emph{fewer} parameters than \texttt{BPE-32K}, $96.78\text{M}$ \texttt{ICENet-v2} (\texttt{4Slot+2Dec}, $H^*=4.3\text{b}$) achieves $1.9784\text{ BPB}$ ($-0.1102$ vs.\ $100.51\text{M}$ \texttt{BPE-32K}'s $2.0886$) and \textbf{overtakes \texttt{BPE-32K} on Japanese} ($\mathbf{2.1044 < 2.1162}$, $-0.0118\text{ BPB}$), winning every single evaluation domain ($\text{EN}\;-0.1375$, $\text{JA}\;-0.0118$, $\text{Rust/CUDA}\;-0.2037$, $\text{Typo}\;-0.1157$).
+    \item \textbf{$+43\%$ Wider $260\text{M}$ Iso-Data Lead:} At matched granularity ($H^*=3.3\text{b} + \text{DecAux}$), $261.57\text{M}$ \texttt{ICENet-4Slot} drops $260\text{M}$ Iso-$2.80\text{ MB}$ loss from $2.0029$ down to $\mathbf{1.9746\text{ BPB}}$ ($\mathbf{-0.0946\text{ BPB}}$ vs.\ $260.28\text{M}$ \texttt{BPE-32K}'s $2.0692$), widening the $260\text{M}$ margin by $+43\%$ while reaching $\mathbf{1.5459\text{ BPB}}$ on Rust/CUDA ($\mathbf{-0.1976}$ vs.\ BPE $1.7435$), $\mathbf{2.0699}$ on English ($\mathbf{-0.1235}$), $\mathbf{2.2854}$ on Typos ($\mathbf{-0.0881}$), and cutting Japanese loss by $-0.0373\text{ BPB}$ ($2.1708 \to 2.1335$) in $15.1\times$ smaller $8\text{K}$ state+KV memory ($11.28$ vs.\ $170.16\text{ MiB}$). The mild residual taper from $-0.1334 \to -0.1221 \to -0.0946\text{ BPB}$ reflects the expected $O(1/N)$ amortization of \texttt{BPE-32K}'s static $32\text{K}$ embedding tax ($44.6\% \to 25.0\% \to 12.9\%$ of parameters) together with the fixed $684$-step ($2.80\text{ MB}$) horizon.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiments 5A, 5D \& 5F: Exact $2.80\text{ MB}$ Iso-Data scaling law across $37.5\text{M} \to 102\text{M} \to 260\text{M}$ on the non-repeating $58.8\text{ MB}$ corpus.}
+\label{tab:exp5a}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{Tier} & \textbf{Architecture} & \textbf{Params} & \textbf{Trunk\%} & \textbf{State+KV @ $8\text{K}$} & \textbf{Iso-$2.80\text{MB}$ BPB} & \textbf{$\Delta$ vs.\ \texttt{BPE-32K}} \\
+\midrule
+$37.5\text{M}$ & \texttt{BPE-32K (8L 512d)} & 37.59M & 55.4\% & 35.02 MiB & 2.1728 & baseline \\
+$37.5\text{M}$ & \textbf{\texttt{ICENet-1 O(1) (3L 768d, 1Slot H*=3.2b)}} & 37.37M & 46.2\% & \textbf{1.44 MiB ($24.3\times$)} & \textbf{2.0394} & $\mathbf{-0.1334}$ \\
+$37.5\text{M}$ & \texttt{ICENet-v2 O(1) (4L 768d, 4Slot+2Dec H*=4.3b)} & 37.05M & 61.9\% & 2.10 MiB ($16.7\times$) & 2.0433 & $-0.1246$ \\
+\midrule
+$102\text{M}$ & \texttt{BPE-32K (13L 768d)} & 100.51M & 75.0\% & 75.07 MiB & 2.0902 & baseline \\
+$102\text{M}$ & \textbf{\texttt{ICENet-1 O(1) (8L 1024d, 1Slot H*=3.2b)}} & 102.76M & 80.2\% & \textbf{5.43 MiB ($13.8\times$)} & \textbf{1.9681} & $\mathbf{-0.1221}$ (\emph{beats $260\text{M}$ BPE!}) \\
+$102\text{M}$ & \textbf{\texttt{ICENet-v2 O(1) (8L 1024d, 4Slot+2Dec H*=4.3b)}} & \textbf{96.78M} & 85.2\% & 5.53 MiB ($13.6\times$) & \textbf{1.9784} & $\mathbf{-0.1102}$ (\emph{wins EN/JA/Rust/Typo!}) \\
+\midrule
+$260\text{M}$ & \texttt{BPE-32K (22L 1024d)} & 260.28M & 87.1\% & 170.16 MiB & 2.0692 & baseline \\
+$260\text{M}$ & \texttt{ICENet-1-Scale O(1) (15L 1280d, 1Slot DecAux+4.5b)} & 260.09M & 92.1\% & \textbf{11.28 MiB ($15.1\times$)} & 2.0029 & $-0.0663$ (\emph{Rust $-0.1803$}) \\
+$260\text{M}$ & \textbf{\texttt{ICENet-4Slot O(1) (15L 1280d, 4Slot DecAux+3.3b)}} & 261.57M & 91.6\% & \textbf{11.28 MiB ($15.1\times$)} & \textbf{1.9746} & $\mathbf{-0.0946}$ (\emph{$+43\%$ lead; Rust $-0.1976$}) \\
+$260\text{M}$ & \texttt{ICENet-Adapt O(1) (14L 1280d, 4Slot DecAux+6.1b)} & \textbf{246.61M} & 91.1\% & \textbf{11.24 MiB ($15.1\times$)} & 2.0491 & $-0.0201$ (\emph{$-13.7\text{M}$ params, $13.0\text{ KB/s}$}) \\
+$260\text{M}$ & \texttt{ICENet-HG O(1) (15L 2+11+2 Hourglass+4Slot)} & 254.79M & 93.7\% & 11.38 MiB ($15.0\times$) & 2.2193 & $+0.1501$ (\emph{causal $M_2$ lag ablation}) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Scale-Adaptive Patch Growth vs.\ 2-Stage Symmetric Hourglass.} Under short-window ($T = 1{,}024\text{ B}, B=4$) equal wall-clock training ($60\text{ s} / 100\text{ s} / 180\text{ s}$, Table~\ref{tab:exp5b}), \texttt{ICENet-1} wins outright at $37.5\text{M}$ ($1.7718$ vs.\ $1.8179\text{ BPB}$) and reaches near-parity at $102\text{M}$ ($1.9349$ vs.\ $1.9222$, winning Rust/CUDA $1.4594$ vs.\ $1.5091$). At $260\text{M}$, growing target patch entropy with scale (\textbf{\texttt{ICENet-Adapt}}, $14\text{L} \times 1280\text{d} = 246.61\text{M}$ [$-13.7\text{M}$ fewer params than \texttt{BPE-32K}], $H^* = 6.1\text{b} + \text{4-Slot Dechunk}$) expands chunks past \texttt{BPE-32K} ($\text{EN}=3.38\text{ B}$, $\text{JA}=4.28\text{ B}$, $\text{Code}=3.62\text{ B}$), accelerating $260\text{M}$ throughput by $\mathbf{+34.5\%}$ ($9.7 \to \mathbf{13.0\text{ KB/s}}$) and narrowing the $180\text{ s}$ short-window gap vs.\ $260.3\text{M}$ \texttt{BPE-32K} by $>2.3\times$ ($0.0563 \to \mathbf{0.0171\text{ BPB}}$: $2.0793$ vs.\ $2.0622$) while already winning on English ($\mathbf{2.1649 < 2.1933}$) and Rust/CUDA ($\mathbf{1.6975 < 1.7435}$). Crucially, our controlled ablation between 1-stage \texttt{ICENet-Adapt} ($13.0\text{ KB/s}$) and 2-stage Symmetric Hourglass \texttt{ICENet-HG} ($2+11+2$, $M_2 = 6.74\text{ B}$, $13.2\text{ KB/s}$) reveals a fundamental \emph{causal macro-lag bottleneck}: even with late-layer $M_1$ unpooling, strict causal Stage-2 broadcast delays macro-context updates until the end of $\sim 7$-byte spans, costing $+0.1702\text{ BPB}$ ($2.2193$ vs.\ $2.0491$) at identical throughput. Thus, \textbf{1-Stage Scale-Adaptive Patching + 4-Slot Sub-Chunk Dechunking} strictly dominates 2-stage causal pooling on the speed--accuracy Pareto frontier.
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiments 5B \& 5E: Short-window ($T = 1{,}024$ bytes) equal wall-clock training trade-off across $37.5\text{M}$ ($60\text{ s}$), $102\text{M}$ ($100\text{ s}$), and $260\text{M}$ ($180\text{ s}$).}
+\label{tab:exp5b}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llcccccccc}
+\toprule
+\textbf{Tier (Time)} & \textbf{Architecture} & \textbf{KB/s} & \textbf{MB Seen} & \textbf{WallClk All} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{Rust+CUDA} & \textbf{3.5\% Typo} & \textbf{Granularity} \\
+\midrule
+$37.5\text{M}$ (60s) & \texttt{BPE-32K (8L 512d)} & 138.8 & 8.53 & 1.8179 & 1.9473 & 1.9651 & 1.3389 & 2.1340 & $3.09\text{ B}$ \\
+$37.5\text{M}$ (60s) & \textbf{\texttt{ICENet-1 O(1) (H*=3.2b)}} & 123.1 & 7.57 & \textbf{1.7718} & \textbf{1.9223} & 1.8968 & \textbf{1.2835} & 2.0789 & $2.41\text{ B}$ \\
+$37.5\text{M}$ (60s) & \textbf{\texttt{ICENet-1-Scale O(1) (4.5b)}} & 130.6 & 8.03 & 1.7810 & 1.9393 & \textbf{1.8900} & 1.3009 & \textbf{2.0779} & $2.92\text{--}4.13\text{ B}$ \\
+$37.5\text{M}$ (60s) & \texttt{ICENet-2 O(1) (2-Stage)} & \textbf{144.2} & \textbf{8.86} & 1.8684 & 2.0041 & 1.9785 & 1.4321 & 2.1677 & $2.49\to 9.15\text{ B}$ \\
+\midrule
+$102\text{M}$ (100s) & \texttt{BPE-32K (13L 768d)} & \textbf{46.6} & \textbf{4.77} & \textbf{1.9222} & 2.0546 & \textbf{2.0213} & 1.5091 & \textbf{2.2272} & $3.09\text{ B}$ \\
+$102\text{M}$ (100s) & \texttt{ICENet-1 O(1) (H*=3.2b)} & 31.4 & 3.22 & 1.9389 & \textbf{2.0463} & 2.1034 & 1.4775 & 2.2606 & $2.30\text{ B}$ \\
+$102\text{M}$ (100s) & \textbf{\texttt{ICENet-1-Scale O(1) (4.5b)}} & 34.7 & 3.56 & 1.9349 & 2.0594 & 2.0859 & \textbf{1.4594} & 2.2379 & $2.82\text{--}3.81\text{ B}$ \\
+$102\text{M}$ (100s) & \texttt{ICENet-Adapt O(1) (4Slot+5.4b)} & 35.7 & 3.66 & 1.9475 & 2.0749 & 2.1023 & 1.4748 & 2.2564 & $3.17\text{--}4.14\text{ B}$ \\
+\midrule
+$260\text{M}$ (180s) & \texttt{BPE-32K (22L 1024d)} & \textbf{15.6} & \textbf{2.88} & \textbf{2.0622} & 2.1933 & \textbf{2.1000} & 1.7435 & \textbf{2.3735} & $3.09\text{ B}$ \\
+$260\text{M}$ (180s) & \texttt{ICENet-1 O(1) (Naive 3.2b)} & 9.7 & 1.78 & 2.1036 & \textbf{2.1578} & 2.3395 & \textbf{1.6415} & 2.3925 & $1.91\text{ B}$ \\
+$260\text{M}$ (180s) & \texttt{ICENet-1-Scale O(1) (1Slot 4.5b)} & 11.0 & 2.02 & 2.1185 & 2.1858 & 2.3189 & 1.6834 & 2.4041 & $2.61\text{--}3.53\text{ B}$ \\
+$260\text{M}$ (180s) & \textbf{\texttt{ICENet-Adapt O(1) (246.6M, 4Slot+6.1b)}} & \textbf{13.0} & \textbf{2.39} & \textbf{2.0793} & \textbf{2.1649} & 2.2640 & \textbf{1.6975} & 2.3821 & $3.38\text{--}4.28\text{ B}$ \\
+$260\text{M}$ (180s) & \texttt{ICENet-HG O(1) (2+11+2 Hourglass)} & 13.2 & 2.43 & 2.2388 & 2.2738 & 2.4631 & 1.8531 & 2.5318 & $2.62\to 6.74\text{ B}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\takeaway{Key Systems \& Scaling Result}{Combining a fixed $384\text{d}$ byte shell ($7.9\%$ of parameters at $260\text{M}$), Decoupled Router Warmup, and 4-Slot Sub-Chunk Dechunking delivers unbroken Iso-Data scaling superiority ($-0.1334$, $-0.1221$, and $-0.0946\text{ BPB}$ across $37.5\text{M} \to 102\text{M} \to 260\text{M}$, with $102.8\text{M}$ ICENet beating $260.3\text{M}$ \texttt{BPE-32K} by $-0.1011\text{ BPB}$, $96.8\text{M}$ \texttt{ICENet-v2} sweeping all four domains including Japanese, and $261.6\text{M}$ \texttt{ICENet-4Slot} leading Rust/CUDA by $-0.1976\text{ BPB}$), strictly constant MiB-scale runtime state ($15.1\times$--$50.4\times$ smaller than \texttt{BPE-32K}), $-91.4\%$ fewer wasted Trunk calls on noise, and $2.06\times$ faster 1-byte streaming decode with $0\%$ invalid UTF-8 emissions.}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \textbf{ICENet}, unifying exact RFC-3629 UTF-8 automaton routing, MDL uniform-capped recoverable-surprisal gating, a strictly $O(1)$-memory $[\text{SWA},\;\text{QAKS DTPR-H},\;\text{SWA}\cup\text{NoPE MES-KV}]$ Trunk, and exact 1-byte Trunk-skipping autoregressive generation in \texttt{galois-rs}. Across $37.5\text{M}$ to $260\text{M}$ parameters, ICENet eliminates static vocabulary tables, mid-codepoint UTF-8 fractures, and entropy-routing noise explosions while preserving constant memory and superior sample efficiency across natural language and systems code.
+
+\begin{thebibliography}{11}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\small
+\bibitem{pagnoni2025blt}
+Artidoro Pagnoni, Ramakanth Pasunuru, Pedro Rodriguez, John Nguyen, Benjamin Muller, Margaret Li, Chunting Zhou, Lili Yu, Jason~E. Weston, Luke Zettlemoyer, Gargi Ghosh, Mike Lewis, Ari Holtzman, and Srini Iyer.
+\newblock Byte Latent Transformer: Patches Scale Better Than Tokens.
+\newblock In \emph{Proceedings of ACL (Volume 1: Long Papers)}, pages 9238--9258, \href{https://aclanthology.org/2025.acl-long.453/}{doi:10.18653/v1/2025.acl-long.453}, 2025.
+
+\bibitem{hwang2025hnet}
+Sukjun Hwang, Brandon Wang, and Albert Gu.
+\newblock Dynamic Chunking for End-to-End Hierarchical Sequence Modeling.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2507.07955}{arXiv:2507.07955}, 2025.
+
+\bibitem{yu2023megabyte}
+Lili Yu, D\'aniel Simig, Colin Flaherty, Armen Aghajanyan, Luke Zettlemoyer, and Mike Lewis.
+\newblock {MEGABYTE}: Predicting Million-byte Sequences with Multiscale Transformers.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2305.07185}{arXiv:2305.07185}, 2023.
+
+\bibitem{nawrot2022hierarchical}
+Piotr Nawrot, Szymon Tworkowski, Micha\l{} Tyrolski, Lukasz Kaiser, Yuhuai Wu, Christian Szegedy, and Henryk Michalewski.
+\newblock Hierarchical Transformers Are More Efficient Language Models.
+\newblock In \emph{Findings of NAACL}, pages 1559--1571, \href{https://aclanthology.org/2022.findings-naacl.117/}{doi:10.18653/v1/2022.findings-naacl.117}, 2022.
+
+\bibitem{wang2024mambabyte}
+Junxiong Wang, Tushaar Gangavarapu, Jing~Nathan Yan, and Alexander~M. Rush.
+\newblock {MambaByte}: Token-free Selective State Space Model.
+\newblock In \emph{Conference on Language Modeling (COLM)}, \href{https://arxiv.org/abs/2401.13660}{arXiv:2401.13660}, 2024.
+
+\bibitem{yang2024deltanet}
+Songlin Yang, Bailin Wang, Yu~Zhang, Yikang Shen, and Yoon Kim.
+\newblock Parallelizing Linear Transformers with the Delta Rule over Sequence Length.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, \href{https://arxiv.org/abs/2406.06484}{arXiv:2406.06484}, 2024.
+
+\bibitem{yang2024gated}
+Songlin Yang, Jan Kautz, and Ali Hatamizadeh.
+\newblock Gated Delta Networks: Improving {Mamba2} with Delta Rule.
+\newblock \emph{arXiv:2412.06464}, 2024.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream v1.1}: A Three-Tier {$O(1)$}-State Sequence Architecture with Read--Think--Consolidate Iterative Depth.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25110505}{doi:10.5281/zenodo.25110505}, 2026.
+
+\bibitem{mikan2026meskv}
+mikan-919.
+\newblock {MES-KV}: Constant-Memory Explicit Softmax {KV} Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25060605}{doi:10.5281/zenodo.25060605}, 2026.
+
+\bibitem{mikan2026mesmoe}
+mikan-919.
+\newblock {MES-MoE}: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25129971}{doi:10.5281/zenodo.25129971}, 2026.
+\end{thebibliography}
+
+\end{document}
