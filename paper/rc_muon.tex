@@ -1,0 +1,404 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.78in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\hypersetup{
+  pdftitle={RC-Muon: Rate- and Coherence-Aware Spectral Orthogonal Optimization for Dynamic-Token Foundation Models},
+  pdfauthor={mikan-919},
+  pdfsubject={Spectral Orthogonal Optimization Under Variable Token Workloads},
+  pdfkeywords={Muon, NorMuon, Spectral Optimization, Newton-Schulz Orthogonalization, Mixture-of-Experts, Supervised Fine-Tuning, Dynamic Chunking, Byte-Level Language Models, CUDA}
+}
+
+\setlength{\parskip}{4.5pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{0pt}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{4pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2.5pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2.5pt}%
+    }%
+  }\vspace{4pt}%
+}
+
+\title{\Large\textbf{RC-Muon: Rate- and Coherence-Aware Spectral Orthogonal\\Optimization for Dynamic-Token Foundation Models}}
+\author{mikan-919\\{\small Project Galois (\texttt{galois-rs}) \quad \url{https://github.com/mikan-919/galois}}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Matrix-orthogonalized optimizers such as Muon and NorMuon accelerate dense Transformer pretraining by mapping Nesterov momentum buffers onto their nearest semi-orthogonal polar factors via Newton-Schulz iterations. However, existing spectral optimizers advance momentum decay ($\beta_1$), row-variance tracking ($\beta_2$), decoupled weight decay, and spectral step radii along a rigid \emph{integer step clock} ($t \mapsto t+1$). Across modern foundation-model pipelines, step-indexed spectral updates break whenever the effective supervision token workload $M_{k,t}$ processed by a parameter matrix $W_k$ varies across steps or submodules---spanning (i)~elastic multi-tile sequence packing and dynamic batch resizing, (ii)~prompt-masked Supervised Fine-Tuning (SFT) and Chain-of-Thought (CoT) post-training with $>30\times$ per-step active-token swings, (iii)~DeepSeek-style Shared-plus-Routed Sparse Mixture-of-Experts (MoE) under bursty per-expert load skew, and (iv)~hierarchical dynamic-chunking byte-level language models. We introduce \textbf{RC-Muon} (\emph{Rate- and Coherence-Aware Spectral Orthogonal Update}), a zero-retuning generalization of NorMuon that re-indexes momentum, row-RMS second moments, telescoping bias correction, and decoupled weight decay onto each matrix's \emph{continuous data clock} $\Delta\tau_{k,t} = M_{k,t} / M_{\text{ref},k}$, while scaling spectral step radii quasi-ballistically ($\Delta\tau_{k,t}^{0.74 + 0.16 c_{\text{snr},t}}$) gated by a Jensen-bounded, white-noise-debiased Frobenius drift-to-diffusion SNR ($c_{\text{snr},t} \in [0,1]$) and an \texttt{NS5}-equilibrium-centered momentum-gradient cosine trust gate that preserves exact polar singular-value conditioning. Implemented as a single-pass vectorized CUDA kernel in \texttt{galois-rs} storing only $8\text{ bytes}$ of extra scalar state per matrix inside trailing slots of the existing NorMuon row-variance vector ($0.00\%$ extra 2D tensor VRAM), RC-Muon degenerates cleanly to NorMuon on static fixed-batch dense training while delivering consistent zero-retuning gains across four verified RTX~5060~Ti benchmark suites: $\mathbf{-0.3972\text{ BPB}}$ ($4$-tile packed) and $\mathbf{-0.2100\text{ BPB}}$ (dynamic multi-rate) on a $10.82\text{M}$ standard-RoPE dense Transformer; $\mathbf{-0.0845\text{ BPB}}$ over NorMuon and $\mathbf{-0.0410\text{ BPB}}$ over tuned $\sqrt{M_{\text{act}}}$-LR scaling on prompt-masked SFT/CoT ($33.5\times$ active-token range); $\mathbf{-0.2943\text{ BPB}}$ over $1\times\text{LR}$ NorMuon and $\mathbf{-0.1903\text{ BPB}}$ superior specialist code retention over globally doubled $2\times\text{LR}$ NorMuon on an $11.81\text{M}$ Shared+$8$-Routed Top-$1$ Sparse MoE; and $\mathbf{-0.7770\text{ BPB}}$ ($4$-tile packed) and $\mathbf{-0.6770\text{ BPB}}$ ($20\text{ s}$ equal wall-clock dynamic core) on a $66.52\text{M}$ $2$-stage hierarchical dynamic-chunking byte model.
+\end{abstract}
+
+\section{Introduction: Why Step-Indexed Spectral Optimizers Break Under Dynamic Token Workloads}
+\label{sec:intro}
+
+Matrix-preconditioned spectral optimizers---pioneered by Muon~\cite{jordan2024muon,bernstein2024old} and scaled via decoupled weight decay~\cite{liu2025moonlight} and neuron-wise row-RMS normalization in NorMuon~\cite{normuon2026}---replace coordinate-wise diagonal AdamW updates on 2D hidden weight matrices $W \in \mathbb{R}^{m \times n}$ with approximate polar orthogonalization of the momentum matrix via five BF16 Newton-Schulz iterations (\texttt{NS5}). By equalizing singular values across principal gradient directions, Muon and NorMuon substantially improve token efficiency when every optimization step processes a fixed, homogeneous batch of $M_{\text{ref}}$ active tokens across every layer.
+
+In realistic foundation-model training and post-training, however, the assumption that \emph{one optimizer step equals one fixed quantum of supervision across every matrix} fails systematically. Contrary to the intuition that variable token rates arise only in specialized dynamic-chunking architectures, four mainstream regimes violate step-clock homogeneity:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Elastic Multi-Tile Packing and Dynamic Batch Resizing:} When packing $K$ variable-length tiles or scaling batch token count by $\Delta\tau = M_t / M_{\text{ref}} > 1$ under a fixed token budget, total optimizer steps contract by $1/\Delta\tau$. Because polar orthogonalization normalizes every update to unit spectral norm regardless of gradient magnitude, $1\times\text{LR}$ NorMuon suffers severe \emph{step starvation}, while its fixed $\beta_1 = 0.95$ exponential horizon silently stretches by $\Delta\tau\times$ in data volume. Conversely, classical $\sqrt{\Delta\tau}$ learning-rate rules~\cite{bestopt2026,muoncbs2026} under-compensate coherent momentum overlap ($\sim 90\%$ overlap across consecutive $1$-tile steps) while amplifying transient batch-shift shocks.
+    \item \textbf{Prompt-Masked Variable-Length SFT and Chain-of-Thought (CoT) Post-Training:} Standard instruction tuning and reasoning post-training mask user prompts, system headers, and multi-turn context ($w_i = 0$), backpropagating loss exclusively over assistant responses. Within a single training run, brief factual replies and multi-step CoT traces produce $>30\times$ swings in active supervision tokens per step ($832\text{ B}$ to $27{,}904\text{ B}$ in Section~\ref{sec:sft}). Step-indexed NorMuon amplifies noisy $832\text{ B}$ micro-gradients to the exact same spectral norm as high-SNR $27.9\text{ KB}$ CoT gradients and applies identical decoupled weight decay to both, degrading post-training convergence~\cite{rethinkingmuon2026}.
+    \item \textbf{Shared-plus-Routed Sparse Mixture-of-Experts (MoE) Load Skew:} DeepSeek-style Sparse MoE backbones pair an always-active Shared Expert ($M_{\text{shared},t} = M_{\text{batch},t}$) with $E$ routed experts whose per-step token loads $M_{e,t}$ fluctuate over nearly two orders of magnitude during domain bursts ($\Delta\tau_{e,t} \in [0.25, 9.4]$, alongside completely idle experts $M_{e,t} = 0$). Under a uniform step clock, cold routed experts suffer continuous weight-decay erosion on steps where they process almost no data, yet jump by a full unit-spectral-norm step whenever a handful of out-of-domain tokens trickle through the router. Attempting to compensate for sparse routing by raising the global learning rate ($2\times\text{LR}$) over-drives shared projections and triggers catastrophic forgetting on specialist domains (such as systems code).
+    \item \textbf{Hierarchical Dynamic-Chunking Byte-Level Language Models:} Content-adaptive tokenization-free architectures such as BLT~\cite{pagnoni2025blt}, H-Net~\cite{hwang2025hnet}, and ICENet~\cite{mikan2026icenet} dynamically compress raw UTF-8 bytes across stages with data-dependent compression ratios $c_1(t), c_2(t)$, desynchronizing effective gradient update rates and high-frequency gradient averaging across byte-shell, mid-chunker, and macro-core modules within every step.
+\end{enumerate}
+
+We resolve all four failure modes with \textbf{RC-Muon} (\emph{Rate- and Coherence-Aware Spectral Orthogonal Update}), a drop-in, zero-retuning spectral optimizer implemented in custom CUDA C++ (\texttt{sm\_120}) within \texttt{galois-rs}. RC-Muon advances each parameter matrix $W_k$ along its own continuous supervision clock $\Delta\tau_{k,t} = M_{k,t} / M_{\text{ref},k}$ (with exact zero-drift freeze when $M_{k,t} = 0$), pairs continuous data-clock decay ($\beta_{1,t} = 0.95^{\Delta\tau_{k,t}}$) and per-token-invariant decoupled weight decay with a convexity-bounded scalar Frobenius drift-to-diffusion SNR estimator ($c_{\text{snr},t} \in [0,1]$) and an \texttt{NS5}-equilibrium-centered cosine alignment trust gate, and computes all five required matrix inner products inside a single fused Nesterov memory pass using only $8\text{ bytes}$ of extra state per matrix.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Spectral and Polar Matrix Optimizers.} Muon~\cite{jordan2024muon} and its steepest-descent duality under the spectral norm~\cite{bernstein2024old} demonstrated that orthogonalizing 2D hidden momentum matrices via Newton-Schulz polynomial iterations accelerates Transformer pretraining relative to AdamW. Subsequent analyses scaled Muon to large LLMs by matching RMS update norms and decoupling weight decay~\cite{liu2025moonlight}, restoring gradient-norm directionality in PolarGrad~\cite{polargrad2025}, adding element-wise second-moment buffers in AdaMuon~\cite{adamuon2025}, and replacing full $O(mn)$ second-moment tensors with neuron-wise $O(m)$ row-RMS normalization in NorMuon~\cite{normuon2026}. All of these formulations remain strictly step-indexed: $\beta_1$, $\beta_2$, bias correction, weight decay, and learning-rate schedules advance by one uniform tick per step regardless of per-step or per-expert active token volume.
+
+\textbf{Critical Batch Size and Low-SNR Spectral Instabilities.} Recent theoretical and empirical studies highlight Muon's sensitivity to batch-size shifts and low-SNR regimes. Analyses of Muon's critical batch size~\cite{muoncbs2026} show that optimal step-size scaling transitions across batch regimes depending on curvature quantities that cannot be predicted statically before training, while large-batch comparisons~\cite{bestopt2026} observe significant $\sqrt{B}$-scaling degradation in MuonW when batch sizes deviate from their tuned operating point, alongside curvature-stabilization dynamics near the edge of stability~\cite{muoneos2026}. Outside dense pretraining, \emph{Rethinking Muon Beyond Pretraining}~\cite{rethinkingmuon2026} documents spectral collapse when low-SNR fine-tuning or reinforcement-learning gradients are amplified to unit singular values by polar projection. Rather than applying static high-pass filters or allocating a full $O(mn)$ Adam second-moment tensor as in AdaMuon~\cite{adamuon2025}, RC-Muon estimates drift-to-diffusion coherence directly from a provably $[0,1]$-bounded scalar Frobenius energy ratio at zero extra tensor VRAM cost.
+
+\textbf{Momentum-Gradient Alignment vs.\ Orthogonality Preservation.} Coordinate-wise alignment masks such as Cautious Optimizers~\cite{cautious2026} and MGUP~\cite{mgup2026} gate or zero individual entries where update and gradient signs disagree ($u_i g_i < 0$). Applied after Newton-Schulz polar orthogonalization, however, element-wise masking zeroes a sparse submatrix of the polar factor and destroys its unit singular-value conditioning. RC-Muon instead evaluates global Frobenius cosine alignment centered around \texttt{NS5}'s steady-state top-singular-mode negative autocorrelation ($-0.05$), modulating scalar spectral trust while preserving exact semi-orthogonality of the update matrix.
+
+\textbf{Dynamic-Token Training Regimes.} Per-module workload heterogeneity arises naturally in DeepSeek-style Shared-plus-Routed Sparse MoE architectures, prompt-masked instruction and CoT post-training, dynamic sequence packing, and tokenization-free dynamic byte-patching hierarchies including BLT~\cite{pagnoni2025blt}, H-Net~\cite{hwang2025hnet}, and constant-memory byte architectures built on \texttt{MES-KV}~\cite{mikan2026meskv}, \texttt{MES-MoE}~\cite{mikan2026mesmoe,altena2026deltastream}, and \texttt{ICENet}~\cite{mikan2026icenet}. RC-Muon provides a unified optimizer clock across all four regimes without hyperparameter retuning.
+
+\section{RC-Muon Mathematical Formulation and Zero-VRAM Fused CUDA Design}
+\label{sec:method}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.86cm, inner sep=4.8pt, line width=0.65pt},
+    clkbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    fusbox/.style={box, draw=primary!80!black, fill=primary!7},
+    polbox/.style={box, draw=kvcol!80!black, fill=kvcol!8},
+    vrmbox/.style={box, draw=tprcol!85!black, fill=tprcol!9},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt, color=primary!85!black}
+]
+  \node[clkbox] (clk) {\textbf{Submodule Data Clock}\\{\scriptsize $\Delta\tau_{k,t} = \mathrm{clamp}(M_{k,t}/M_{\text{ref},k}, 0.25, 16)$}\\{\scriptsize $\beta_{1,t} = 0.95^{\Delta\tau_{k,t}},\; b_{c,t} = 1 - 0.95^{\tau_{k,t}}$}};
+  \node[fusbox, right=7mm of clk] (nes) {\textbf{1-Pass Fused Nesterov + 5-Stat}\\{\scriptsize $M_t, X_t$ + $\langle M_{t-1},\tilde{G}_t\rangle, \|M_t\|_F^2, \|\tilde{G}_t\|_F^2$}\\{\scriptsize \texttt{float4} vectorized register reduction}};
+  \node[vrmbox, right=7mm of nes] (coh) {\textbf{SNR \& \texttt{NS5}-Centered Gate}\\{\scriptsize $c_{\text{snr},t} \in [0,1]$, $\cos_{\text{eff}} = \cos\theta_t + 0.05 w_t$}\\{\scriptsize $\mu_t = \Delta\tau^{0.74 + 0.16 c_{\text{snr}}} g_{\text{align}}$}};
+  \node[polbox, right=7mm of coh] (ns5) {\textbf{BF16 \texttt{NS5} + Row-RMS}\\{\scriptsize 5-step Polar $U_5 = \mathrm{NS}_5(X_t/\|X_t\|_F)$}\\{\scriptsize Data-clocked $\lambda\Delta\tau$ decay + NorMuon $v_i$}};
+
+  \draw[arr, rtcol!85!black] (clk) -- (nes);
+  \draw[arr] (nes) -- (coh);
+  \draw[arr, tprcol!85!black] (coh) -- (ns5);
+  \draw[arr, dashed, kvcol!80!black] (coh.south) -- ++(0,-5.5mm) -| node[pos=0.26, below=1pt, font=\scriptsize\sffamily, color=kvcol!80!black]{Zero Extra 2D Tensor VRAM: $[e_t,\;\tau_{k,t}]$ ($8\text{ bytes}$) stored in trailing slots \texttt{v\_row + m} of row-RMS vector $v \in \mathbb{R}^{m+2}$} (ns5.south);
+\end{tikzpicture}%
+}
+\caption{RC-Muon fused execution pipeline. Each 2D matrix $W_k \in \mathbb{R}^{m \times n}$ advances by its active supervision workload $\Delta\tau_{k,t}$ (with exact $0$-FLOP freeze when $M_{k,t}=0$). A single vectorized CUDA pass updates Nesterov momentum and reduces five Frobenius norms/inner products to compute Jensen-bounded drift-to-diffusion coherence $c_{\text{snr},t}$ and \texttt{NS5}-centered cosine trust $g_{\text{align}}$ before BF16 Newton-Schulz orthogonalization.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Submodule Continuous Data Clock and Per-Token Weight-Decay Invariance}
+Consider a 2D weight matrix $W_k \in \mathbb{R}^{m \times n}$ (such as an attention projection, dense FFN matrix, or individual routed MoE expert matrix) that receives $M_{k,t} \ge 0$ active supervision tokens (or active unmasked bytes) at step $t$, relative to its reference single-tile workload $M_{\text{ref},k} > 0$. When $M_{k,t} = 0$ (an unrouted MoE expert or fully masked span), RC-Muon sets $\Delta\tau_{k,t} = 0$ and skips the update completely, preventing spurious weight-decay erosion and zero-gradient momentum dilution. Whenever $M_{k,t} > 0$, RC-Muon defines the bounded step data increment and cumulative data clock:
+\begin{equation}
+\label{eq:clock}
+\Delta\tau_{k,t} = \mathrm{clamp}\!\left(\frac{M_{k,t}}{M_{\text{ref},k}},\; 0.25,\; 16.0\right), \qquad \tau_{k,t} = \tau_{k,t-1} + \Delta\tau_{k,t}, \qquad \tau_{k,0} = 0.
+\end{equation}
+Using the canonical Muon/NorMuon reference decay $\beta_{\text{ref}} = 0.95$, the step-adaptive momentum factor, row-variance factor, and exact telescoping bias-correction denominator are parameterized continuously by $\Delta\tau_{k,t}$:
+\begin{equation}
+\label{eq:betas}
+\beta_{1,t} = \mathrm{clamp}\!\left(0.95^{\Delta\tau_{k,t}},\; 0.65,\; 0.97\right), \quad \beta_{2,t} = \mathrm{clamp}\!\left(0.95^{\Delta\tau_{k,t}},\; 0.65,\; 0.99\right), \quad b_{c,t} = \max\!\left(1 - 0.95^{\tau_{k,t}},\; 10^{-6}\right).
+\end{equation}
+
+\begin{proposition}[Continuous Data-Clock Horizon and Weight-Decay Invariance]
+\label{prop:clock}
+For any variable workload sequence $\{M_{k,s}\}_{s=1}^t$ within the unclamped interior $\Delta\tau_{k,s} \in [0.60, 8.31]$ (covering $>13\times$ dynamic range), $\beta_{1,s} = 0.95^{\Delta\tau_{k,s}}$ satisfies exact semigroup composition $\prod_{s=s_0+1}^t \beta_{1,s} = 0.95^{\tau_{k,t} - \tau_{k,s_0}}$, rendering both the effective exponential memory horizon ($H_{\mathrm{tokens}} = M_{\text{ref},k} / |\ln 0.95| \approx 19.5\,M_{\text{ref},k}$) and the telescoping bias correction $1 - \prod_{s=1}^t \beta_{1,s} = 1 - 0.95^{\tau_{k,t}}$ strictly invariant to how a fixed data stream is partitioned across steps. Moreover, scaling decoupled weight decay by $\Delta\tau_{k,t}$ with aspect-ratio factor $\alpha_{\text{asp}} = \sqrt{\max(1, m/n)}$,
+\begin{equation}
+\label{eq:wd}
+W_k \leftarrow \left(1 - \mathrm{clamp}\!\left(\eta_{\text{base}}\,\alpha_{\text{asp}}\,\lambda\,\Delta\tau_{k,t},\; 0,\; 0.05\right)\right) W_k,
+\end{equation}
+makes cumulative first-order log-shrinkage $-\eta_{\text{base}}\alpha_{\text{asp}}\lambda \sum_{s=1}^t \Delta\tau_{k,s}$ proportional strictly to cumulative supervision tokens processed by $W_k$ rather than global step count.
+\end{proposition}
+\begin{proof}
+Under $\beta_{1,s} = 0.95^{\Delta\tau_{k,s}}$ with $M_0 = 0$, unrolling $M_t = \beta_{1,t} M_{t-1} + (1 - \beta_{1,t})\tilde{G}_t$ gives EMA weights $\omega_{s,t} = (1 - 0.95^{\Delta\tau_{k,s}})\,0.95^{\tau_{k,t} - \tau_{k,s}}$, which telescope identically across arbitrary partitions: $\sum_{s=1}^t \omega_{s,t} = \sum_{s=1}^t (0.95^{\tau_{k,t}-\tau_{k,s}} - 0.95^{\tau_{k,t}-\tau_{k,s-1}}) = 1 - 0.95^{\tau_{k,t}}$. Similarly, for $\eta_{\text{base}}\alpha_{\text{asp}}\lambda\Delta\tau_{k,s} \ll 1$, $\sum_{s=1}^t \ln(1 - \eta_{\text{base}}\alpha_{\text{asp}}\lambda\Delta\tau_{k,s}) = -\eta_{\text{base}}\alpha_{\text{asp}}\lambda\,\tau_{k,t} + O(\sum_s \Delta\tau_{k,s}^2 \eta_{\text{base}}^2 \lambda^2)$, eliminating excess shrinkage on sparsely routed experts and short SFT steps.
+\end{proof}
+
+\subsection{Jensen-Bounded Drift-to-Diffusion SNR and White-Noise Floor De-biasing}
+Let $\tilde{G}_t = G_t / \max(1, \|G_t\|_F / g_{\max})$ denote the Frobenius-clipped gradient of $W_k$. Rather than storing an $m \times n$ element-wise second-moment matrix as in AdamW or AdaMuon~\cite{adamuon2025}, RC-Muon tracks a single scalar energy EMA $e_t$ alongside the momentum buffer $M_t$ and Nesterov lookahead $X_t$:
+\begin{equation}
+\label{eq:ema}
+M_t = \beta_{1,t} M_{t-1} + (1 - \beta_{1,t})\tilde{G}_t, \qquad X_t = \beta_{1,t} M_t + (1 - \beta_{1,t})\tilde{G}_t, \qquad e_t = \beta_{1,t} e_{t-1} + (1 - \beta_{1,t})\|\tilde{G}_t\|_F^2.
+\end{equation}
+
+\begin{proposition}[Convexity Bound and Stationary White-Noise Floor of Frobenius Drift Ratio]
+\label{prop:snr}
+Assume $M_0 = 0$, $e_0 = 0$, and unclamped data-clock decay $\beta_{1,s} = 0.95^{\Delta\tau_{k,s}}$. Then the bias-corrected drift-to-diffusion energy ratio $\rho_t^2 \coloneqq \|M_t\|_F^2 / (b_{c,t} e_t + \epsilon)$ satisfies $0 \le \rho_t^2 \le 1$ deterministically for every gradient sequence $\{\tilde{G}_s\}_{s=1}^t$. Furthermore, if $\{\tilde{G}_s\}$ is an uncorrelated zero-mean noise sequence ($\mathbb{E}[\langle \tilde{G}_s, \tilde{G}_r \rangle_F] = 0$ for $s \neq r$) with stationary energy $\mathbb{E}[\|\tilde{G}_s\|_F^2] = \sigma^2$ at constant decay $\beta_{1,s} \equiv \beta \in (0,1)$, then as $t \to \infty$,
+\begin{equation}
+\label{eq:noisefloor}
+\lim_{t \to \infty} \frac{\mathbb{E}[\|M_t\|_F^2]}{\mathbb{E}[b_{c,t} e_t]} = \frac{1 - \beta}{1 + \beta} \eqqcolon \gamma(\beta).
+\end{equation}
+\end{proposition}
+\begin{proof}
+Define normalized weights $p_s = \omega_{s,t} / b_{c,t} \ge 0$ for $s=1,\dots,t$, which satisfy $\sum_{s=1}^t p_s = 1$ by Proposition~\ref{prop:clock}. Expressing $M_t / b_{c,t} = \sum_{s=1}^t p_s \tilde{G}_s$ and $e_t / b_{c,t} = \sum_{s=1}^t p_s \|\tilde{G}_s\|_F^2$, convexity of the squared Frobenius norm $\|\cdot\|_F^2$ on $\mathbb{R}^{m \times n}$ implies $\|M_t / b_{c,t}\|_F^2 \le \sum_{s=1}^t p_s \|\tilde{G}_s\|_F^2 = e_t / b_{c,t}$ by Jensen's inequality. Since $b_{c,t} \in (0, 1]$, $\|M_t\|_F^2 = b_{c,t}^2 \|M_t / b_{c,t}\|_F^2 \le b_{c,t} e_t$, proving $0 \le \rho_t^2 \le 1$. Under uncorrelated zero-mean gradients at constant $\beta$, $\mathbb{E}[\|M_t\|_F^2] = (1 - \beta)^2 \sigma^2 \sum_{s=0}^{t-1} \beta^{2s} \to \frac{(1-\beta)^2}{1-\beta^2}\sigma^2 = \frac{1-\beta}{1+\beta}\sigma^2$, while $\mathbb{E}[b_{c,t} e_t] \to \sigma^2$, yielding $\gamma(\beta) = \frac{1-\beta}{1+\beta}$.
+\end{proof}
+
+Guided by Proposition~\ref{prop:snr}, RC-Muon clamps the empirical ratio $\rho_t^2 = \mathrm{clamp}\!\big(\|M_t\|_F^2 / (b_{c,t} e_t + \epsilon),\; 0,\; 1\big)$, subtracts the instantaneous white-noise floor $\gamma_t = (1 - \beta_{1,t}) / (1 + \beta_{1,t})$, and applies a smooth cold-start ramp $w_t = \mathrm{clamp}(\tau_{k,t-1}/4, 0, 1)$ so early transient steps remain anchored at baseline gain:
+\begin{equation}
+\label{eq:csnr}
+c_{\text{snr},t} = w_t \cdot \mathrm{clamp}\!\left(\frac{\rho_t^2 - \gamma_t}{1 - \gamma_t},\; 0,\; 1\right) \in [0, 1].
+\end{equation}
+When gradients are dominated by stochastic mini-batch variance ($\rho_t^2 \le \gamma_t$), $c_{\text{snr},t} = 0$; when gradients maintain consistent directional drift across steps ($\rho_t^2 \to 1$), $c_{\text{snr},t} \to 1$.
+
+\subsection{\texttt{NS5}-Centered Cosine Alignment Gate and Quasi-Ballistic Rate Scaling}
+To prevent overshooting during abrupt batch-size transitions, masked SFT length swings, or MoE domain bursts without breaking polar singular-value equalization, RC-Muon computes global Frobenius cosine alignment between prior momentum $M_{t-1}$ and incoming gradient $\tilde{G}_t$:
+\begin{equation}
+\label{eq:cos}
+\cos\theta_t = w_t\,\frac{\langle M_{t-1}, \tilde{G}_t \rangle_F}{\|M_{t-1}\|_F\,\|\tilde{G}_t\|_F + \epsilon} \in [-1, 1], \qquad \cos_{\text{eff},t} = \cos\theta_t + 0.05\,w_t.
+\end{equation}
+The $+0.05\,w_t$ offset accounts for an intrinsic geometric property of polar orthogonalization: because 5-step Newton-Schulz (\texttt{NS5}) aggressively steps along low-singular-value directions while normalizing the top singular mode to unity, stationary fixed-batch training settles around $\mathbb{E}[\cos\theta_t] \approx -0.05$. Centering at $\cos_{\text{eff},t} = 0$ ensures neutral $1.00\times$ trust in steady-state fixed-tile training while remaining asymmetrically responsive to directional drift and reversals:
+\begin{equation}
+\label{eq:galign}
+g_{\text{align},t} = \begin{cases}
+1 + 0.25\,\cos_{\text{eff},t} + 0.15\,c_{\text{snr},t}, & \cos_{\text{eff},t} \ge 0, \\[3pt]
+\left(1 - 0.45\,\cos_{\text{eff},t}\right)^{-1}, & \cos_{\text{eff},t} < 0.
+\end{cases}
+\end{equation}
+
+Next, consider how spectral step size must scale with data increment $\Delta\tau_{k,t}$. Within the $\sim 19.5$-tile exponential half-life ($\sim 39$-tile window) of $\beta_{\text{ref}} = 0.95$, $\Delta\tau$ consecutive $1$-tile momentum states share $\approx 90\%$ overlap; consequently, their orthogonalized polar factors add quasi-ballistically rather than as independent random walks ($\Delta\tau^{0.5}$) or perfectly collinear vectors ($\Delta\tau^{1.0}$). RC-Muon interpolates the rate-scaling exponent smoothly between $0.74$ (low-SNR diffusion) and $0.90$ (high-SNR ballistic drift):
+\begin{equation}
+\label{eq:mult}
+r_{\text{rate},t} = \Delta\tau_{k,t}^{\,0.74 + 0.16\,c_{\text{snr},t}}, \qquad \mu_t = \mathrm{clamp}\!\left(r_{\text{rate},t}\,g_{\text{align},t},\; 0.55,\; \max(1.45,\; 1.15\,\Delta\tau_{k,t})\right).
+\end{equation}
+At $\Delta\tau_{k,t} = 1.0$, $r_{\text{rate},t} \equiv 1.0$, so RC-Muon introduces zero rate inflation on static single-tile workloads.
+
+\subsection{Polar Orthogonalization, Companion Clocks, and Zero-VRAM CUDA Kernel}
+Given Nesterov lookahead $X_t$, RC-Muon normalizes $\hat{U}_0 = X_t / (\|X_t\|_F + \epsilon)$ (transposing logically when $m > n$), runs five BF16 Tensor-Core Newton-Schulz iterations $\hat{U}_{j+1} = a\hat{U}_j + (b A_j + c A_j^2)\hat{U}_j$ with $A_j = \hat{U}_j \hat{U}_j^\top$ and $(a,b,c) = (3.4445, -4.7750, 2.0315)$~\cite{jordan2024muon}, and applies bias-corrected NorMuon row-RMS normalization~\cite{normuon2026}:
+\begin{equation}
+\label{eq:normuon}
+v_{i,t} = \beta_{2,t} v_{i,t-1} + (1 - \beta_{2,t})\frac{1}{n}\sum_{j=1}^n \hat{U}_{5,ij}^2, \qquad W_{k,ij} \leftarrow W_{k,ij} - \eta_{\text{base}}\,\alpha_{\text{asp}}\,\psi_{\text{stage}}\,\mu_t\,\frac{\hat{U}_{5,ij}}{\sqrt{v_{i,t}/b_{c,t} + \epsilon}\,\hat{s}_{\text{col}}},
+\end{equation}
+where $\hat{s}_{\text{col}}$ normalizes overall post-row-scaled Frobenius RMS to match canonical NorMuon scale. Non-matrix 1D parameters (RMSNorm gains, router weights, embeddings) advance on a synchronized companion AdamW data clock ($\eta_{1\text{D}} \propto \Delta\tau^{0.68}$, $\beta_{1,\text{Adam}} = 0.90^{\Delta\tau}$, $\beta_{2,\text{Adam}} = 0.95^{\Delta\tau}$, decoupled $\lambda_{\text{eff}} = \lambda\Delta\tau^{0.32}$). In hierarchical dynamic-chunking models with live stage compression ratios $c_1(t), c_2(t)$, inter-stage multi-rate gains $\psi_2 = 1.0$ (macro Core), $\psi_1 = \mathrm{clamp}((c_2/c_1)^{0.22}, 1.0, 1.35)$ (Stage-1 chunker), and $\psi_0 = \mathrm{clamp}(c_2^{0.16}, 1.0, 1.45)$ (Stage-0 byte shell) compensate for high-frequency gradient averaging across fine-grained stages.
+
+\textbf{Zero Extra Tensor VRAM and Single-Pass Fused Kernel.} Because NorMuon already maintains an $m$-element FP32 row-variance vector $v \in \mathbb{R}^m$ per matrix, RC-Muon allocates $v \in \mathbb{R}^{m+2}$ and stores $[e_t, \tau_{k,t}]$ at pointer offset \texttt{v\_row + m} ($8\text{ bytes}$ per matrix, $0.00\%$ extra 2D tensor VRAM). Our batched CUDA kernel (\texttt{k\_rc\_muon\_nesterov\_stats\_batched\_vec\_ex}) performs \texttt{float4}-vectorized loads of $(M_{t-1}, G_t)$, writes $(M_t, X_t)$, and reduces $\|X_t\|_F^2$, $\|M_t\|_F^2$, $\|M_{t-1}\|_F^2$, $\|\tilde{G}_t\|_F^2$, and $\langle M_{t-1}, \tilde{G}_t \rangle_F$ in warp/block shared registers in a single global-memory pass, keeping end-to-end wall-clock overhead below $2\%$ on dense Transformers.
+
+\section{Empirical Verification Across Four Foundation-Model Regimes}
+\label{sec:experiments}
+
+All experiments are executed in \texttt{galois-rs} on a single NVIDIA GeForce RTX~5060~Ti ($16\text{ GiB}$ GDDR7, Blackwell \texttt{sm\_120}, CUDA~13.5) and evaluated in exact bits-per-byte ($\text{BPB}$, lower is better) across held-out English prose (\texttt{EN}), multibyte UTF-8 Japanese (\texttt{JA}), and Rust/CUDA systems code (\texttt{Code}). Across every suite, RC-Muon uses the \emph{exact same} base learning rate $\eta_{\text{base}}$ and weight decay $\lambda$ as baseline $1\times\text{LR}$ NorMuon with \textbf{zero hyperparameter retuning}.
+
+\subsection{Suite 1: Non-H-Net Dense Transformer Under Static, Packed, and Dynamic Multi-Rate Pretraining}
+\label{sec:dense}
+
+To test whether RC-Muon requires hierarchical byte chunking to be effective---and to verify exact degeneracy when token workloads are constant---we train a standard single-stage 6-layer dense Transformer with standard RoPE ($10.82\text{M}$ parameters: $d = 384$, $H = 6$, $d_h = 64$, SwiGLU $d_{\text{ff}} = 1{,}024$) on an identical $400\text{-tile} \times 8{,}192\text{ B} = 3.28\text{ MB}$ multilingual and code stream at fixed $\eta_{\text{base}} = 4.5 \times 10^{-4}$ ($M_{\text{ref}} = 8{,}192\text{ B}$) across three batch-rate schedules (Table~\ref{tab:dense}): (A)~\textbf{Fixed $1$-Tile} ($8\text{ KB/step}$, $400$ steps, $\Delta\tau \equiv 1.0$), (B)~\textbf{$4$-Tile Packed} ($32\text{ KB/step}$, $100$ steps, $\Delta\tau \equiv 4.0$), and (C)~\textbf{Dynamic Multi-Rate} cycling $[1\text{t}, 4\text{t}, 2\text{t}, 3\text{t}]$ ($8\text{--}32\text{ KB/step}$, $160$ steps).
+
+\begin{table}[!htbp]
+\centering
+\caption{Suite~1: Standard-RoPE 6-Layer Dense Transformer ($10.82\text{M}$ params, non-H-Net) trained on an identical $3.28\text{ MB}$ ($400 \times 8\text{ KB}$) token budget at fixed $\eta_{\text{base}} = 4.5 \times 10^{-4}$ with zero hyperparameter retuning.}
+\label{tab:dense}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llcccccc}
+\toprule
+\textbf{Batch-Rate Regime (Iso-Data $3.28\text{ MB}$)} & \textbf{Optimizer} & \textbf{Steps} & \textbf{Auto Mult $\bar{\mu}$} & \textbf{Val BPB All $\downarrow$} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{BPB Code} \\
+\midrule
+Regime A: Fixed $1$-Tile ($8\text{ KB/step}$, $\Delta\tau=1.0$) & Standard NorMuon ($1\times\text{LR}$) & 400 & $\times 1.00$ & \textbf{2.1124} & 2.3756 & \textbf{2.1275} & \textbf{1.8340} \\
+Regime A: Fixed $1$-Tile ($8\text{ KB/step}$, $\Delta\tau=1.0$) & \textbf{RC-Muon (Zero Retuning)} & 400 & $\times 1.00$ & 2.1140 & \textbf{2.3745} & 2.1295 & 1.8379 \\
+\midrule
+Regime B: $4$-Tile Packed ($32\text{ KB/step}$, $\Delta\tau=4.0$) & Standard NorMuon ($1\times\text{LR}$) & 100 & $\times 1.00$ & 3.0234 & 3.1922 & 2.9371 & 2.9408 \\
+Regime B: $4$-Tile Packed ($32\text{ KB/step}$, $\Delta\tau=4.0$) & \textbf{RC-Muon (Zero Retuning)} & 100 & $\mathbf{\times 2.81}$ & \textbf{2.6262} ($\mathbf{-0.3972}$) & \textbf{2.8784} & \textbf{2.5649} & \textbf{2.4352} \\
+\midrule
+Regime C: Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$) & Standard NorMuon ($1\times\text{LR}$) & 160 & $\times 1.00$ & 2.6559 & 2.8646 & 2.5937 & 2.5093 \\
+Regime C: Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$) & \textbf{RC-Muon (Zero Retuning)} & 160 & $\mathbf{\times 2.20}$ & \textbf{2.4459} ($\mathbf{-0.2100}$) & \textbf{2.6835} & \textbf{2.4027} & \textbf{2.2515} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+On static $1$-Tile training, RC-Muon settles at $\bar{\mu} = \times 1.00$, matching baseline NorMuon in both validation BPB ($2.1140$ vs.\ $2.1124$) and wall-clock execution time ($16.2\text{ s}$ vs.\ $16.3\text{ s}$). Under $4$-Tile Packing and Dynamic Multi-Rate schedules, step-indexed NorMuon degrades severely from step starvation, whereas RC-Muon automatically adapts its continuous momentum horizon and selects quasi-ballistic multipliers ($\bar{\mu} = \times 2.81$ and $\times 2.20$), improving validation loss by $\mathbf{-0.3972\text{ BPB}}$ ($-0.5056\text{ BPB}$ on \texttt{Code}) and $\mathbf{-0.2100\text{ BPB}}$, respectively.
+
+\subsection{Suite 2: Non-H-Net Prompt-Masked Variable-Length SFT and CoT Post-Training}
+\label{sec:sft}
+
+Next, we evaluate mainstream post-training where architectural token routing is completely absent, yet loss masking over prompts creates severe active-supervision variance. Starting from an identical warm-started checkpoint of the 6-layer Standard-RoPE Dense Transformer ($10.82\text{M}$ params, step~$80$, initial masked response $\text{Val BPB} = 3.1966$: $\text{EN}=3.3221$, $\text{JA}=3.1615$, $\text{Code}=3.1062$), we run $160$ SFT steps ($1.62\text{ MB}$ active response bytes, $\eta_{\text{base}} = 4.2 \times 10^{-4}$, $M_{\text{ref}} = 4{,}096\text{ B}$) alternating across long-prompt/short-answer pairs, balanced instruction turns, and multi-chain CoT packs. Active unmasked supervision bytes swing by $\mathbf{33.5\times}$ per step ($832\text{ B}$ to $27{,}904\text{ B}$). We compare RC-Muon against both step-indexed NorMuon and an explicit active-token square-root heuristic ($\eta_t = \eta_{\text{base}}\sqrt{M_{\text{act},t}/M_{\text{ref}}}$).
+
+\begin{table}[!htbp]
+\centering
+\caption{Suite~2: Prompt-Masked Variable-Length SFT / CoT Post-Training on a 6-Layer Standard-RoPE Dense Transformer ($10.82\text{M}$ params, $33.5\times$ active-token range $832\text{--}27{,}904\text{ B/step}$, warm-started from $\text{BPB}=3.1966$).}
+\label{tab:sft}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Post-Training Optimizer ($160$ Steps, $1.62\text{ MB}$ Active Responses)} & \textbf{Wall Time} & \textbf{Response BPB All $\downarrow$} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{BPB Code} & \textbf{$\Delta$ vs.\ NorMuon} \\
+\midrule
+1.\ Standard NorMuon (Step-Indexed, $1\times\text{LR}$) & $18.2\text{ s}$ & 2.5398 & 2.6635 & 2.4219 & 2.5340 & --- \\
+2.\ NorMuon + Active-Token $\sqrt{M_{\text{act}}/M_{\text{ref}}}$ LR Heuristic & $18.0\text{ s}$ & 2.4963 & 2.6280 & 2.3818 & 2.4792 & $-0.0435$ \\
+3.\ \textbf{RC-Muon (Active-Token Data Clock, Zero Retuning)} & $18.6\text{ s}$ & \textbf{2.4553} & \textbf{2.6022} & \textbf{2.3274} & \textbf{2.4362} & $\mathbf{-0.0845}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:sft} confirms that RC-Muon outperforms step-indexed NorMuon by $\mathbf{-0.0845\text{ BPB}}$ and beats the active-token $\sqrt{M_{\text{act}}}$ LR heuristic by $\mathbf{-0.0410\text{ BPB}}$ across every domain ($\mathbf{-0.0544\text{ BPB}}$ on Japanese, $\mathbf{-0.0430\text{ BPB}}$ on Code). Unlike naive LR scaling---which leaves $\beta_1 = 0.95$ and weight decay step-locked---RC-Muon contracts momentum memory and expands spectral trust ($\bar{\mu} = \times 4.09$) on dense $4$-tile CoT batches while damping noisy $832\text{ B}$ short-reply steps and shrinking their weight decay proportionally.
+
+\subsection{Suite 3: Non-H-Net DeepSeek-Style Shared + 8-Routed Top-1 Sparse MoE}
+\label{sec:moe}
+
+To isolate spatial per-submodule token skew in modern Sparse MoE LLMs, we construct a 4-layer Standard-RoPE MoE Transformer ($11.81\text{M}$ total parameters: $d = 256$, $H = 4$, $d_{\text{ff}} = 384$) where every layer pairs $1$ always-active Shared Expert ($M_{\text{ref,dense}} = 8{,}192\text{ B}$) with $8$ Top-$1$ Routed Experts ($M_{\text{ref,exp}} = 2{,}048\text{ B}$) governed by a learned sigmoid affinity router. Training over $300$ domain-burst tiles ($2.46\text{ MB}$ total stream cycling $[1\text{t}, 3\text{t}, 2\text{t}]$ bursts across EN, JA, and Code at $\eta_{\text{base}} = 4.5 \times 10^{-4}$) induces live routed-expert data increments spanning $\Delta\tau_{e,t} \in [0.25, 9.4]$ alongside idle experts ($M_{e,t} = 0$). We compare RC-Muon ($1\times\text{LR}$) against uniform-clock NorMuon at both $1\times\text{LR}$ and globally doubled $2\times\text{LR}$ (Table~\ref{tab:moe}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Suite~3: DeepSeek-Style Shared + $8$-Routed Top-$1$ Sparse MoE Transformer ($11.81\text{M}$ params, non-H-Net) under domain-burst pretraining ($2.46\text{ MB}$, live routed-expert rates $\Delta\tau_{e,t} \in [0.25, 9.4]$).}
+\label{tab:moe}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Sparse MoE Optimizer} & \textbf{Wall Time} & \textbf{Val BPB All $\downarrow$} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{Specialist BPB Code $\downarrow$} & \textbf{$\Delta$ vs.\ $1\times$ NorMuon} \\
+\midrule
+1.\ Standard NorMuon (Uniform Step Clock, $1\times\text{LR}$) & $31.8\text{ s}$ & 3.2299 & 3.3643 & 3.1489 & 3.1764 & --- \\
+2.\ Standard NorMuon (Uniform Step Clock, $2\times\text{LR}$) & $32.2\text{ s}$ & 2.9639 & \textbf{3.0567} & \textbf{2.8063} & 3.0288 & $-0.2660$ \\
+3.\ \textbf{RC-Muon (Per-Expert Token Clock, $1\times\text{LR}$)} & $35.8\text{ s}$ & \textbf{2.9356} & 3.1352 & 2.8330 & \textbf{2.8385} ($\mathbf{-0.1903}$ vs.\ $2\times$) & $\mathbf{-0.2943}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:moe} exposes a striking trade-off in Sparse MoE optimization. Uniform $1\times\text{LR}$ NorMuon severely under-trains routed experts during high-volume bursts ($3.2299\text{ BPB}$). Globally doubling the learning rate ($2\times\text{LR}$ NorMuon) accelerates shared attention and prose representations, yet inflicts severe specialist forgetting on \texttt{Code} ($3.0288\text{ BPB}$) because off-domain steps continue to decay specialist code experts and perturb them with full-radius polar jumps on trickle-routed noise tokens. By clocking each expert independently by its routed token count---freezing idle experts at $\Delta\tau_{e,t} = 0$ and accelerating hot burst experts up to $\Delta\tau_{e,t} = 9.4$---RC-Muon achieves the best overall validation loss ($\mathbf{2.9356\text{ BPB}}$, $\mathbf{-0.2943\text{ BPB}}$ vs.\ $1\times\text{LR}$) while outperforming $2\times\text{LR}$ NorMuon on specialist \texttt{Code} by $\mathbf{-0.1903\text{ BPB}}$ ($2.8385$ vs.\ $3.0288$).
+
+\subsection{Suite 4: 2-Stage Hierarchical Dynamic-Chunking Byte-LM and Geometric Synergy}
+\label{sec:multiscale}
+
+Finally, we evaluate RC-Muon on its motivating multiscale setting: a $66.52\text{M}$-parameter asymmetric $2$-stage dynamic-chunking byte-level language model (\texttt{2stage\_tiny} in \texttt{galois-rs}, combining a Stage-$0$ byte shell, Stage-$1$ UTF-8/MDL mid-chunker, and Stage-$2$ constant-memory hybrid Core~\cite{mikan2026icenet}) at $\eta_{\text{base}} = 4.2 \times 10^{-4}$ (Table~\ref{tab:multiscale}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Suite~4: Asymmetric $2$-Stage Hierarchical Dynamic-Chunking Byte-LM ($66.52\text{M}$ params) across $1$-tile, $4$-tile packed ($3.28\text{ MB}$ iso-data), and $20\text{ s}$ equal wall-clock dynamic core-packing ($\text{TargetCoreTokens}=2{,}048$).}
+\label{tab:multiscale}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{2-Stage Multiscale Regime ($66.52\text{M}$)} & \textbf{Optimizer} & \textbf{Val BPB All $\downarrow$} & \textbf{BPB EN} & \textbf{BPB JA} & \textbf{BPB Code} & \textbf{$\Delta$ Gain} \\
+\midrule
+$1$-Tile Fixed ($8\text{ KB/step}$, $400$ steps) & Standard NorMuon ($1\times\text{LR}$) & 2.2785 & 2.6350 & 2.0939 & 1.9664 & --- \\
+$1$-Tile Fixed ($8\text{ KB/step}$, $400$ steps) & \textbf{RC-Muon (Inter-Stage $\psi_0,\psi_1$)} & \textbf{2.2056} & \textbf{2.5969} & \textbf{2.0348} & \textbf{1.8188} & $\mathbf{-0.0729}$ \\
+\midrule
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & Standard NorMuon ($1\times\text{LR}$) & 3.1427 & --- & --- & --- & --- \\
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & NorMuon (Manual $\sqrt{4}=2\times\text{LR}$) & 2.6698 & --- & --- & --- & $-0.4729$ \\
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & \textbf{RC-Muon ($1\times\text{LR}$, auto $\times 2.77$)} & \textbf{2.3657} & --- & --- & --- & $\mathbf{-0.7770}$ \\
+\midrule
+$20\text{ s}$ Equal Wall-Clock Dynamic Core Pack & Standard NorMuon ($1\times\text{LR}$) & 3.2048 & --- & --- & --- & --- \\
+$20\text{ s}$ Equal Wall-Clock Dynamic Core Pack & \textbf{RC-Muon (Zero Retuning)} & \textbf{2.5278} & --- & --- & --- & $\mathbf{-0.6770}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Even on $1$-tile multiscale training, inter-stage multi-rate compensation ($\psi_0, \psi_1$) lowers validation loss by $\mathbf{-0.0729\text{ BPB}}$ ($\mathbf{-0.1476\text{ BPB}}$ on highly compressible \texttt{Code} where $c_2(t)$ expands). On $4$-tile packed training, RC-Muon ($\times 2.77$ automatic multiplier) surpasses $1\times\text{LR}$ NorMuon by $\mathbf{-0.7770\text{ BPB}}$ and beats manually tuned $\sqrt{4}=2\times\text{LR}$ NorMuon by $\mathbf{-0.3041\text{ BPB}}$, while delivering a $\mathbf{-0.6770\text{ BPB}}$ gain under $20\text{ s}$ equal wall-clock dynamic core-token packing.
+
+\textbf{Orthogonality with Geometric Attention Transport.} As an auxiliary sanity check on the $10.82\text{M}$ $4$-tile packed Dense Transformer benchmark (Suite~1B), we tested $2 \times 2$ factorial composition of RC-Muon with an iso-parameter non-Abelian $\mathrm{Spin}(4)$ parallel-transport attention geometry: validation loss improves from $3.0234$ (Standard RoPE + NorMuon) to $2.6262$ ($-0.3972$, RC-Muon alone) and $2.9399$ ($-0.0834$, geometric transport alone), reaching $\mathbf{2.5067\text{ BPB}}$ when combined ($\mathbf{-0.5166\text{ BPB}}$ total, a $\mathbf{-0.0360\text{ BPB}}$ super-additive synergy), confirming that coherence-gated spectral clocks compose constructively with curved positional representations.
+
+\takeaway{Summary of Findings Across Non-H-Net and Multiscale Regimes}{RC-Muon is \emph{not} restricted to hierarchical chunking networks: any training pipeline with temporal batch-token variance (elastic packing, prompt-masked SFT/CoT) or spatial per-module routing variance (Shared+Routed Sparse MoE) suffers under step-indexed polar updates and improves substantially under RC-Muon ($-0.0845$ to $-0.7770\text{ BPB}$) at $0.00\%$ extra 2D tensor VRAM and zero learning-rate retuning.}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \textbf{RC-Muon}, replacing the rigid integer step clock of spectral orthogonal optimizers with a per-matrix continuous supervision data clock, per-token-invariant decoupled weight decay, a Jensen-bounded scalar Frobenius drift-to-diffusion SNR estimator, and an \texttt{NS5}-equilibrium-centered cosine alignment trust gate. Fused into a single-pass vectorized CUDA kernel requiring only $8\text{ bytes}$ of scalar state per matrix, RC-Muon matches baseline NorMuon on static dense batches while unlocking large, zero-retuning convergence gains across elastic multi-tile pretraining, prompt-masked variable-length SFT/CoT, Shared-plus-Routed Sparse MoE, and hierarchical dynamic-chunking byte models.
+
+\begin{thebibliography}{18}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\small
+\bibitem{jordan2024muon}
+Keller Jordan, Yuchen Jin, Vlado Boza, Jiacheng You, Franz Cesista, Laker Newhouse, and Jeremy Bernstein.
+\newblock Muon: An optimizer for hidden layers in neural networks, 2024.
+
+\bibitem{bernstein2024old}
+Jeremy Bernstein and Laker Newhouse.
+\newblock Old Optimizer, New Norm: An Anthology.
+\newblock \emph{arXiv preprint}, 2024.
+
+\bibitem{liu2025moonlight}
+Jingyuan Liu et~al.
+\newblock Muon is Scalable for {LLM} Training.
+\newblock Technical report (referenced in \href{https://arxiv.org/html/2507.11005v3}{arXiv:2507.11005v3}), 2025.
+
+\bibitem{normuon2026}
+{NorMuon Authors}.
+\newblock {NorMuon}: Making {Muon} More Efficient and Scalable.
+\newblock \emph{ICLR 2026 Submission}, \url{https://openreview.net/pdf?id=7TeJXgr7L6}, 2026.
+
+\bibitem{polargrad2025}
+{PolarGrad Authors}.
+\newblock {PolarGrad}: A Class of Matrix-Gradient Optimizers from a Unifying Preconditioning Perspective.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2505.21799}{arXiv:2505.21799}, 2025.
+
+\bibitem{adamuon2025}
+{AdaMuon Authors}.
+\newblock {AdaMuon}: Adaptive {Muon} Optimizer.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2507.11005}{arXiv:2507.11005}, 2025.
+
+\bibitem{muoncbs2026}
+{Muon Critical Batch Size Authors}.
+\newblock Convergence Bound and Critical Batch Size of {Muon} Optimizer.
+\newblock \emph{arXiv preprint}, \url{https://arxiv.org/html/2507.01598v5}, 2026.
+
+\bibitem{bestopt2026}
+{Batch Size Scaling Authors}.
+\newblock The Best Optimizer Depends on Batch Size.
+\newblock \emph{preprint}, \url{https://www.alphaxiv.org/abs/2610.08975}, 2026.
+
+\bibitem{rethinkingmuon2026}
+{Rethinking Muon Authors}.
+\newblock Rethinking {Muon} Beyond Pretraining: Spectral Failures and High-Pass Remedies for {VLA} and {RLVR}.
+\newblock \emph{arXiv preprint}, \url{https://arxiv.org/html/2605.19282v1}, 2026.
+
+\bibitem{muoneos2026}
+{Edge of Stability Authors}.
+\newblock {Muon} Sublates the Edge of Stability in {LLM} Pretraining.
+\newblock \emph{arXiv preprint}, \url{https://arxiv.org/html/2609.34915v1}, 2026.
+
+\bibitem{cautious2026}
+{Cautious Optimizers Authors}.
+\newblock Cautious Optimizers: Improving Training with One Line of Code.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, \url{https://openreview.net/forum?id=zBPZeRjfgu}, 2026.
+
+\bibitem{mgup2026}
+{MGUP Authors}.
+\newblock {MGUP}: A Momentum-Gradient Alignment Update Policy for Stochastic Optimization.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2606.17526}{arXiv:2606.17526}, 2026.
+
+\bibitem{pagnoni2025blt}
+Artidoro Pagnoni et~al.
+\newblock Byte Latent Transformer: Patches Scale Better Than Tokens.
+\newblock In \emph{Proceedings of ACL (Volume 1: Long Papers)}, pages 9238--9258, \url{https://aclanthology.org/2025.acl-long.453/}, 2025.
+
+\bibitem{hwang2025hnet}
+Sukjun Hwang, Brandon Wang, and Albert Gu.
+\newblock Dynamic Chunking for End-to-End Hierarchical Sequence Modeling.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2507.07955}{arXiv:2507.07955}, 2025.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream} v1.1: Constant-Memory Linear Sequence Modeling via Unit-Sphere Query-Aligned Key Shift (\texttt{QAKS}) and \texttt{FixedPointZCore}.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25110505}{doi:10.5281/zenodo.25110505}, 2026.
+
+\bibitem{mikan2026meskv}
+mikan-919.
+\newblock Minimum-Entropy Slot {KV} Eviction (\texttt{MES-KV}) for Constant-Memory Episodic Attention.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25060605}{doi:10.5281/zenodo.25060605}, 2026.
+
+\bibitem{mikan2026mesmoe}
+mikan-919.
+\newblock \texttt{MES-MoE}: Orthogonal Division of Labor Between Constant-Memory Episodic {NoPE} Slots and Householder Tensor-Product Recurrence.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25129971}{doi:10.5281/zenodo.25129971}, 2026.
+
+\bibitem{mikan2026icenet}
+mikan-919.
+\newblock {ICENet}: Iso-Information Causal Elastic Networks for Constant-Memory, {UTF-8}-Exact, and Noise-Immune Byte-Level Language Modeling.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25142663}{doi:10.5281/zenodo.25142663}, 2026.
+\end{thebibliography}
+
+\end{document}

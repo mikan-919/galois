@@ -249,6 +249,82 @@ __global__ void k_rope_qk_bwd_batched_f32(float* __restrict__ dq, float* __restr
     dk[base + 1] = -k0 * sn + k1 * cs;
 }
 
+// YaRN (Peng et al., 2024, arXiv:2309.00071): NTK-by-parts frequency ramp (alpha=1, beta=32)
+// + attention temperature scaling m_scale = 0.1 * ln(scale) + 1.0 applied symmetrically to Q and K.
+__global__ void k_rope_qk_yarn_batched_f32(float* __restrict__ q, float* __restrict__ k,
+                                           int batch, int seq_len, int n_heads,
+                                           int head_dim, int offset, float rope_base,
+                                           float scale, int orig_max_pos) {
+    int half = head_dim >> 1;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * seq_len * n_heads * half;
+    if (idx >= total) return;
+    int pair = (int)(idx % half);
+    size_t tmp = idx / half;
+    int h = (int)(tmp % n_heads);
+    tmp /= n_heads;
+    int t = (int)(tmp % seq_len);
+    int b = (int)(tmp / seq_len);
+
+    float inv_freq = __expf((-2.0f * (float)pair / (float)head_dim) * __logf(rope_base));
+    float m_scale = 1.0f;
+    if (scale > 1.0001f) {
+        float rotations = ((float)orig_max_pos * inv_freq) * 0.15915494309189535f;
+        float gamma = fminf(1.0f, fmaxf(0.0f, (rotations - 1.0f) / 31.0f));
+        inv_freq = (1.0f - gamma) * (inv_freq / scale) + gamma * inv_freq;
+        m_scale = 0.1f * __logf(scale) + 1.0f;
+    }
+    float angle = (float)(offset + t) * inv_freq;
+    float sn, cs;
+    __sincosf(angle, &sn, &cs);
+    cs *= m_scale;
+    sn *= m_scale;
+    size_t base = (((size_t)b * seq_len + t) * n_heads + h) * head_dim + (pair << 1);
+    float q0 = q[base], q1 = q[base + 1];
+    q[base]     = q0 * cs - q1 * sn;
+    q[base + 1] = q0 * sn + q1 * cs;
+    float k0 = k[base], k1 = k[base + 1];
+    k[base]     = k0 * cs - k1 * sn;
+    k[base + 1] = k0 * sn + k1 * cs;
+}
+
+__global__ void k_rope_qk_yarn_bwd_batched_f32(float* __restrict__ dq, float* __restrict__ dk,
+                                               int batch, int seq_len, int n_heads,
+                                               int head_dim, int offset, float rope_base,
+                                               float scale, int orig_max_pos) {
+    int half = head_dim >> 1;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * seq_len * n_heads * half;
+    if (idx >= total) return;
+    int pair = (int)(idx % half);
+    size_t tmp = idx / half;
+    int h = (int)(tmp % n_heads);
+    tmp /= n_heads;
+    int t = (int)(tmp % seq_len);
+    int b = (int)(tmp / seq_len);
+
+    float inv_freq = __expf((-2.0f * (float)pair / (float)head_dim) * __logf(rope_base));
+    float m_scale = 1.0f;
+    if (scale > 1.0001f) {
+        float rotations = ((float)orig_max_pos * inv_freq) * 0.15915494309189535f;
+        float gamma = fminf(1.0f, fmaxf(0.0f, (rotations - 1.0f) / 31.0f));
+        inv_freq = (1.0f - gamma) * (inv_freq / scale) + gamma * inv_freq;
+        m_scale = 0.1f * __logf(scale) + 1.0f;
+    }
+    float angle = (float)(offset + t) * inv_freq;
+    float sn, cs;
+    __sincosf(angle, &sn, &cs);
+    cs *= m_scale;
+    sn *= m_scale;
+    size_t base = (((size_t)b * seq_len + t) * n_heads + h) * head_dim + (pair << 1);
+    float q0 = dq[base], q1 = dq[base + 1];
+    dq[base]     =  q0 * cs + q1 * sn;
+    dq[base + 1] = -q0 * sn + q1 * cs;
+    float k0 = dk[base], k1 = dk[base + 1];
+    dk[base]     =  k0 * cs + k1 * sn;
+    dk[base + 1] = -k0 * sn + k1 * cs;
+}
+
 // =============================================================================
 // 2. Batched RoPE & float4-Vectorized SwiGLU / SiLU
 // =============================================================================
@@ -1639,6 +1715,16 @@ void galois_cuda_rope_qk_bwd_batched_f32(float* dq, float* dk, int batch, int se
     k_rope_qk_bwd_batched_f32<<<(int)((total + 255) / 256), 256>>>(dq, dk, batch, seq_len, n_heads, head_dim, offset, rope_base);
 }
 
+void galois_cuda_rope_qk_yarn_batched_f32(float* q, float* k, int batch, int seq_len, int n_heads, int head_dim, int offset, float rope_base, float scale, int orig_max_pos) {
+    size_t total = (size_t)batch * seq_len * n_heads * (head_dim / 2);
+    k_rope_qk_yarn_batched_f32<<<(int)((total + 255) / 256), 256>>>(q, k, batch, seq_len, n_heads, head_dim, offset, rope_base, scale, orig_max_pos);
+}
+
+void galois_cuda_rope_qk_yarn_bwd_batched_f32(float* dq, float* dk, int batch, int seq_len, int n_heads, int head_dim, int offset, float rope_base, float scale, int orig_max_pos) {
+    size_t total = (size_t)batch * seq_len * n_heads * (head_dim / 2);
+    k_rope_qk_yarn_bwd_batched_f32<<<(int)((total + 255) / 256), 256>>>(dq, dk, batch, seq_len, n_heads, head_dim, offset, rope_base, scale, orig_max_pos);
+}
+
 void galois_cuda_swiglu_f32(const float* ab, float* out, int rows, int hidden) {
     if ((hidden & 3) == 0 && (((uintptr_t)ab & 15ULL) == 0) && (((uintptr_t)out & 15ULL) == 0)) {
         int h4 = hidden >> 2;
@@ -2485,6 +2571,417 @@ static inline void muon_bf16_bmm(
     }
 }
 
+// =============================================================================
+// RC-Muon: Rate- & Coherence-Aware Spectral Update (Zero Extra Tensor VRAM)
+// =============================================================================
+
+static float* g_rc_muon_telem_dev = nullptr;
+
+__device__ __forceinline__ void rc_muon_clock_params(
+    float raw_dtau, int rc_mode, float wd_base_lr, float aspect, float wd,
+    float* out_dtau, float* out_beta1, float* out_beta2, float* out_decay)
+{
+    if (rc_mode == 5 || rc_mode == 6) {
+        // Clamp-free continuous semigroup clock (only positive safety bound)
+        float dt = fminf(fmaxf(raw_dtau, 1e-3f), 64.0f);
+        float b = powf(0.95f, dt);
+        float wd_step = fminf(fmaxf((wd_base_lr * aspect) * wd * dt, 0.0f), 0.5f);
+        *out_dtau = dt;
+        *out_beta1 = b;
+        *out_beta2 = b;
+        *out_decay = 1.0f - wd_step;
+    } else {
+        float dt = fminf(fmaxf(raw_dtau, 0.25f), 16.0f);
+        *out_dtau = dt;
+        *out_beta1 = fminf(fmaxf(powf(0.95f, dt), 0.65f), 0.97f);
+        *out_beta2 = fminf(fmaxf(powf(0.95f, dt), 0.65f), 0.99f);
+        float wd_step = fminf(fmaxf((wd_base_lr * aspect) * wd * dt, 0.0f), 0.05f);
+        *out_decay = 1.0f - wd_step;
+    }
+}
+
+__device__ __forceinline__ float rc_muon_eval_scale_mode(
+    float nm_sq, float nmp_sq, float ng_sq, float dot_mg,
+    float* v_meta, float dtau, float beta1_step, int rc_mode, float* out_bc2, float* telem_dev)
+{
+    float e_prev = v_meta[0];
+    float tau_prev = v_meta[1];
+    float tau_now = tau_prev + dtau;
+    float e_now = beta1_step * e_prev + (1.0f - beta1_step) * ng_sq;
+    v_meta[0] = e_now;
+    v_meta[1] = tau_now;
+
+    // Exact telescoping bias correction for time-varying dtau: 1 - beta_ref^(sum dtau_k)
+    float bc = fmaxf(1.0f - powf(0.95f, tau_now), 1e-6f);
+    *out_bc2 = bc;
+
+    // Convexity-bounded Drift-to-Diffusion Coherence Ratio: rho^2 = ||M_hat||^2 / e_hat in [0, 1]
+    float rho_sq = fminf(fmaxf(nm_sq / (bc * e_now + 1e-30f), 0.0f), 1.0f);
+    float gamma = (1.0f - beta1_step) / (1.0f + beta1_step);
+    float raw_csnr = fminf(fmaxf((rho_sq - gamma) / fmaxf(1.0f - gamma, 1e-5f), 0.0f), 1.0f);
+
+    float denom = sqrtf(nmp_sq * ng_sq) + 1e-20f;
+    float raw_cos = (nmp_sq > 0.0f && ng_sq > 0.0f) ? fminf(fmaxf(dot_mg / denom, -1.0f), 1.0f) : 0.0f;
+
+    float warm = (rc_mode == 5 || rc_mode == 6)
+        ? fmaxf(1.0f - powf(0.95f, tau_prev), 0.0f)
+        : fminf(fmaxf(tau_prev * 0.25f, 0.0f), 1.0f);
+    float c_snr = warm * raw_csnr;
+    float cos_th = warm * raw_cos;
+
+    float mult = 1.0f;
+    if (rc_mode == 1) {
+        // Mode 1: Continuous Data-Clock Only (beta1, beta2, bc, per-token WD, idle freeze), mult = 1.0
+        mult = 1.0f;
+    } else if (rc_mode == 2) {
+        // Mode 2: Data-Clock + Classical Sqrt Rate (dtau^0.50)
+        mult = sqrtf(fmaxf(dtau, 1e-3f));
+    } else if (rc_mode == 3) {
+        // Mode 3: Data-Clock + Fixed Quasi-Ballistic Exponent (dtau^0.74)
+        mult = powf(fmaxf(dtau, 0.25f), 0.74f);
+    } else if (rc_mode == 4) {
+        // Mode 4: Data-Clock + SNR Exponent (dtau^(0.74 + 0.16*c_snr)), NO align_gate (exact dtau=1 degeneracy!)
+        mult = powf(fmaxf(dtau, 0.25f), 0.74f + 0.16f * c_snr);
+    } else if (rc_mode == 5) {
+        // Mode 5: Zero-Constant Analytic RC-Muon: diffusive 0.5 -> ballistic 1.0 via natural 1 - 0.95^tau_prev ramp
+        mult = powf(dtau, 0.50f + 0.50f * c_snr);
+    } else if (rc_mode == 6) {
+        // Mode 6: 1-Constant Analytic RC-Muon: 0.75 -> 1.00 ballistic ceiling, zero clamps/gates/offsets
+        mult = powf(dtau, 0.75f + 0.25f * c_snr);
+    } else {
+        // Mode 0: Original Full RC-Muon (with NS5 -0.05 centered align_gate)
+        float rate_mult = powf(fmaxf(dtau, 0.25f), 0.74f + 0.16f * c_snr);
+        float cos_eff = cos_th + 0.05f * warm;
+        float align_gate = (cos_eff >= 0.0f)
+            ? (1.0f + 0.25f * cos_eff + 0.15f * c_snr)
+            : (1.0f / (1.0f - 0.45f * cos_eff));
+        float max_mult = fmaxf(1.45f, 1.15f * dtau);
+        mult = fminf(fmaxf(rate_mult * align_gate, 0.55f), max_mult);
+    }
+
+    if (telem_dev != nullptr) {
+        atomicAdd(&telem_dev[0], mult);
+        atomicAdd(&telem_dev[1], c_snr);
+        atomicAdd(&telem_dev[2], cos_th);
+        atomicAdd(&telem_dev[3], 1.0f);
+    }
+    return mult;
+}
+
+__device__ __forceinline__ float rc_muon_eval_scale(
+    float nm_sq, float nmp_sq, float ng_sq, float dot_mg,
+    float* v_meta, float dtau, float beta1_step, float* out_bc2, float* telem_dev)
+{
+    return rc_muon_eval_scale_mode(nm_sq, nmp_sq, ng_sq, dot_mg, v_meta, dtau, beta1_step, 0, out_bc2, telem_dev);
+}
+
+template <bool G_BF16, bool M_BF16>
+__global__ void k_rc_muon_nesterov_stats_batched_vec_ex(
+    const void* const* __restrict__ g_ptrs, void* const* __restrict__ m_ptrs,
+    float* __restrict__ x_all, float* __restrict__ stats_arr, int count, int n, float beta1,
+    const float* __restrict__ global_norm_sq_dev, float grad_scale, float max_grad_norm)
+{
+    int b = blockIdx.y;
+    const void* g_raw = g_ptrs[b]; void* m_raw = m_ptrs[b]; float* x = x_all + (size_t)b * n;
+    const float gscale = compute_clipped_gscale(global_norm_sq_dev, grad_scale, max_grad_norm);
+    const float ob1 = 1.0f - beta1;
+    float acc_x = 0.0f, acc_m = 0.0f, acc_mp = 0.0f, acc_g = 0.0f, acc_dot = 0.0f;
+    uintptr_t g_mask = G_BF16 ? 7ULL : 15ULL;
+    uintptr_t m_mask = M_BF16 ? 7ULL : 15ULL;
+    if ((n & 3) == 0 && (((uintptr_t)g_raw & g_mask) == 0) && (((uintptr_t)m_raw & m_mask) == 0) && (((uintptr_t)x & 15ULL) == 0)) {
+        int n4 = n >> 2;
+        float4* x4 = reinterpret_cast<float4*>(x);
+        for (int i4 = blockIdx.x * blockDim.x + threadIdx.x; i4 < n4; i4 += gridDim.x * blockDim.x) {
+            float4 gv, mv, xv;
+            if constexpr (G_BF16) {
+                uint2 u = reinterpret_cast<const uint2*>(g_raw)[i4];
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                gv = make_float4(f01.x, f01.y, f23.x, f23.y);
+            } else {
+                gv = reinterpret_cast<const float4*>(g_raw)[i4];
+            }
+            if constexpr (M_BF16) {
+                uint2 u = reinterpret_cast<const uint2*>(m_raw)[i4];
+                float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                mv = make_float4(f01.x, f01.y, f23.x, f23.y);
+            } else {
+                mv = reinterpret_cast<const float4*>(m_raw)[i4];
+            }
+            #define RCMN(L) do { \
+                float gi = gv.L * gscale; \
+                float mp = mv.L; \
+                float mi = beta1 * mp + ob1 * gi; \
+                mv.L = mi; \
+                float xi = beta1 * mi + ob1 * gi; \
+                xv.L = xi; \
+                acc_x += xi * xi; \
+                acc_m += mi * mi; \
+                acc_mp += mp * mp; \
+                acc_g += gi * gi; \
+                acc_dot += mp * gi; \
+            } while (0)
+            RCMN(x); RCMN(y); RCMN(z); RCMN(w);
+            #undef RCMN
+            if constexpr (M_BF16) {
+                __nv_bfloat162 b01 = __floats2bfloat162_rn(mv.x, mv.y);
+                __nv_bfloat162 b23 = __floats2bfloat162_rn(mv.z, mv.w);
+                reinterpret_cast<uint2*>(m_raw)[i4] = {*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23)};
+            } else {
+                reinterpret_cast<float4*>(m_raw)[i4] = mv;
+            }
+            x4[i4] = xv;
+        }
+    } else {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+            float gi = (G_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(g_raw)[i]) : reinterpret_cast<const float*>(g_raw)[i]) * gscale;
+            float mp = M_BF16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m_raw)[i]) : reinterpret_cast<const float*>(m_raw)[i];
+            float mi = beta1 * mp + ob1 * gi;
+            if constexpr (M_BF16) reinterpret_cast<__nv_bfloat16*>(m_raw)[i] = __float2bfloat16_rn(mi);
+            else reinterpret_cast<float*>(m_raw)[i] = mi;
+            float xi = beta1 * mi + ob1 * gi; x[i] = xi;
+            acc_x += xi * xi;
+            acc_m += mi * mi;
+            acc_mp += mp * mp;
+            acc_g += gi * gi;
+            acc_dot += mp * gi;
+        }
+    }
+    __shared__ float sh[5][8];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nwarps = blockDim.x >> 5;
+    acc_x = warp_reduce_sum(acc_x);
+    acc_m = warp_reduce_sum(acc_m);
+    acc_mp = warp_reduce_sum(acc_mp);
+    acc_g = warp_reduce_sum(acc_g);
+    acc_dot = warp_reduce_sum(acc_dot);
+    if (lane == 0) {
+        sh[0][wid] = acc_x;
+        sh[1][wid] = acc_m;
+        sh[2][wid] = acc_mp;
+        sh[3][wid] = acc_g;
+        sh[4][wid] = acc_dot;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float vx = (lane < nwarps) ? sh[0][lane] : 0.0f;
+        float vm = (lane < nwarps) ? sh[1][lane] : 0.0f;
+        float vmp = (lane < nwarps) ? sh[2][lane] : 0.0f;
+        float vg = (lane < nwarps) ? sh[3][lane] : 0.0f;
+        float vd = (lane < nwarps) ? sh[4][lane] : 0.0f;
+        vx = warp_reduce_sum(vx);
+        vm = warp_reduce_sum(vm);
+        vmp = warp_reduce_sum(vmp);
+        vg = warp_reduce_sum(vg);
+        vd = warp_reduce_sum(vd);
+        if (lane == 0) {
+            atomicAdd(&stats_arr[b], vx);
+            atomicAdd(&stats_arr[count + b], vm);
+            atomicAdd(&stats_arr[2 * count + b], vmp);
+            atomicAdd(&stats_arr[3 * count + b], vg);
+            atomicAdd(&stats_arr[4 * count + b], vd);
+        }
+    }
+}
+
+__global__ void k_rc_muon_compute_scale(
+    float* const* __restrict__ v_ptrs, const float* __restrict__ stats_arr,
+    float* __restrict__ lr_out, float* __restrict__ bc2_out,
+    int count, int rows, float lr_base, float dtau, float beta1_step, float* telem_dev)
+{
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= count) return;
+    float nm_sq = stats_arr[count + b];
+    float nmp_sq = stats_arr[2 * count + b];
+    float ng_sq = stats_arr[3 * count + b];
+    float dot_mg = stats_arr[4 * count + b];
+    float bc2 = 1.0f;
+    float mult = rc_muon_eval_scale(nm_sq, nmp_sq, ng_sq, dot_mg, v_ptrs[b] + rows, dtau, beta1_step, &bc2, telem_dev);
+    lr_out[b] = lr_base * mult;
+    bc2_out[b] = bc2;
+}
+
+__global__ void k_rc_muon_apply_bf16_batched_vec(
+    float* const* __restrict__ p_ptrs, const __nv_bfloat16* __restrict__ x_bf_all,
+    float* const* __restrict__ v_ptrs, __nv_bfloat16* const* __restrict__ bf16_w_ptrs,
+    const float* __restrict__ lr_arr, const float* __restrict__ bc2_arr,
+    int rows, int cols, float beta2, float decay)
+{
+    int r = blockIdx.x, b = blockIdx.y;
+    if (r >= rows) return;
+    size_t roff = (size_t)r * cols;
+    float* p = p_ptrs[b] + roff;
+    const __nv_bfloat16* x = x_bf_all + (size_t)b * rows * cols + roff;
+    float* v_row = v_ptrs[b];
+    __nv_bfloat16* bf_w = (bf16_w_ptrs && bf16_w_ptrs[b]) ? (bf16_w_ptrs[b] + roff) : nullptr;
+    float lr_eff = lr_arr[b];
+    float bc2 = bc2_arr[b];
+    bool vec4 = ((cols & 3) == 0) && (((uintptr_t)p & 15ULL) == 0) && (((uintptr_t)x & 7ULL) == 0)
+             && (bf_w == nullptr || (((uintptr_t)bf_w & 7ULL) == 0));
+
+    float ss = 0.0f;
+    if (vec4) {
+        int cols4 = cols >> 2;
+        const uint2* x4 = reinterpret_cast<const uint2*>(x);
+        for (int c4 = threadIdx.x; c4 < cols4; c4 += blockDim.x) {
+            uint2 u = x4[c4];
+            float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            ss += f01.x * f01.x + f01.y * f01.y + f23.x * f23.x + f23.y * f23.y;
+        }
+    } else {
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) { float v = __bfloat162float(x[c]); ss += v * v; }
+    }
+    float row_ss = block_reduce_sum(ss);
+    __shared__ float s_scale;
+    if (threadIdx.x == 0) {
+        float vr = beta2 * v_row[r] + (1.0f - beta2) * (row_ss / (float)cols);
+        v_row[r] = vr;
+        s_scale = fminf(fmaxf(rsqrtf((float)cols) / sqrtf(fmaxf(vr / bc2, 1e-12f)), 0.25f), 4.0f);
+    }
+    __syncthreads();
+    float sc = s_scale;
+    if (vec4) {
+        int cols4 = cols >> 2;
+        const uint2* x4 = reinterpret_cast<const uint2*>(x);
+        float4* p4 = reinterpret_cast<float4*>(p);
+        uint2* w4 = bf_w ? reinterpret_cast<uint2*>(bf_w) : nullptr;
+        for (int c4 = threadIdx.x; c4 < cols4; c4 += blockDim.x) {
+            uint2 u = x4[c4];
+            float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            float4 pv = p4[c4];
+            pv.x = pv.x * decay - lr_eff * (f01.x * sc);
+            pv.y = pv.y * decay - lr_eff * (f01.y * sc);
+            pv.z = pv.z * decay - lr_eff * (f23.x * sc);
+            pv.w = pv.w * decay - lr_eff * (f23.y * sc);
+            p4[c4] = pv;
+            if (w4) {
+                __nv_bfloat162 b01 = __floats2bfloat162_rn(pv.x, pv.y);
+                __nv_bfloat162 b23 = __floats2bfloat162_rn(pv.z, pv.w);
+                w4[c4] = {*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23)};
+            }
+        }
+    } else {
+        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+            float pn = p[c] * decay - lr_eff * (__bfloat162float(x[c]) * sc);
+            p[c] = pn;
+            if (bf_w) bf_w[c] = __float2bfloat16_rn(pn);
+        }
+    }
+}
+
+__global__ void k_rc_muon_small_rows_batched_ex(
+    float* const* __restrict__ p_ptrs, const void* const* __restrict__ g_ptrs,
+    void* const* __restrict__ m_ptrs, float* const* __restrict__ v_ptrs,
+    __nv_bfloat16* const* __restrict__ bf16_w_ptrs,
+    int rows, int cols, float lr_base, float beta1, float beta2, float decay, float dtau,
+    const float* __restrict__ global_norm_sq_dev, float grad_scale, float max_grad_norm,
+    int g_is_bf16, int m_is_bf16, float* telem_dev)
+{
+    int b = blockIdx.x, tid = threadIdx.x, n = rows * cols;
+    float* p = p_ptrs[b]; const void* g_raw = g_ptrs[b]; void* m_raw = m_ptrs[b]; float* v_row = v_ptrs[b];
+    __nv_bfloat16* bf_w = bf16_w_ptrs ? bf16_w_ptrs[b] : nullptr;
+    __shared__ float s_X[8192], s_A[256], s_B[256], s_rscale[16], s_inv_n, s_lr_eff, s_bc2;
+    __shared__ float sh_red[5][8];
+
+    const float gscale = compute_clipped_gscale(global_norm_sq_dev, grad_scale, max_grad_norm);
+    float sq = 0.0f, acc_m = 0.0f, acc_mp = 0.0f, acc_g = 0.0f, acc_dot = 0.0f;
+    for (int idx = tid; idx < n; idx += 256) {
+        float gi = (g_is_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(g_raw)[idx]) : reinterpret_cast<const float*>(g_raw)[idx]) * gscale;
+        float mp = m_is_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(m_raw)[idx]) : reinterpret_cast<const float*>(m_raw)[idx];
+        float mi = beta1 * mp + (1.0f - beta1) * gi;
+        if (m_is_bf16) reinterpret_cast<__nv_bfloat16*>(m_raw)[idx] = __float2bfloat16_rn(mi);
+        else reinterpret_cast<float*>(m_raw)[idx] = mi;
+        float ui = beta1 * mi + (1.0f - beta1) * gi;
+        s_X[idx] = ui;
+        sq += ui * ui;
+        acc_m += mi * mi;
+        acc_mp += mp * mp;
+        acc_g += gi * gi;
+        acc_dot += mp * gi;
+    }
+    int lane = tid & 31, wid = tid >> 5;
+    sq = warp_reduce_sum(sq);
+    acc_m = warp_reduce_sum(acc_m);
+    acc_mp = warp_reduce_sum(acc_mp);
+    acc_g = warp_reduce_sum(acc_g);
+    acc_dot = warp_reduce_sum(acc_dot);
+    if (lane == 0) {
+        sh_red[0][wid] = sq;
+        sh_red[1][wid] = acc_m;
+        sh_red[2][wid] = acc_mp;
+        sh_red[3][wid] = acc_g;
+        sh_red[4][wid] = acc_dot;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float vx = (lane < 8) ? sh_red[0][lane] : 0.0f;
+        float vm = (lane < 8) ? sh_red[1][lane] : 0.0f;
+        float vmp = (lane < 8) ? sh_red[2][lane] : 0.0f;
+        float vg = (lane < 8) ? sh_red[3][lane] : 0.0f;
+        float vd = (lane < 8) ? sh_red[4][lane] : 0.0f;
+        vx = warp_reduce_sum(vx);
+        vm = warp_reduce_sum(vm);
+        vmp = warp_reduce_sum(vmp);
+        vg = warp_reduce_sum(vg);
+        vd = warp_reduce_sum(vd);
+        if (lane == 0) {
+            s_inv_n = 1.0f / (sqrtf(vx) + 1e-7f);
+            float bc2_loc = 1.0f;
+            float mult = rc_muon_eval_scale(vm, vmp, vg, vd, v_row + rows, dtau, beta1, &bc2_loc, telem_dev);
+            s_lr_eff = lr_base * mult;
+            s_bc2 = bc2_loc;
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < n; idx += 256) s_X[idx] *= s_inv_n;
+    __syncthreads();
+
+    const float a_c = 3.4445f, b_c = -4.7750f, c_c = 2.0315f;
+    int rr = rows * rows;
+    for (int it = 0; it < 5; ++it) {
+        if (tid < rr) {
+            int r = tid / rows, c = tid % rows; float acc = 0.0f;
+            for (int k = 0; k < cols; ++k) acc += s_X[r * cols + k] * s_X[c * cols + k];
+            s_A[tid] = acc;
+        }
+        __syncthreads();
+        if (tid < rr) {
+            int r = tid / rows, c = tid % rows; float a2 = 0.0f;
+            for (int k = 0; k < rows; ++k) a2 += s_A[r * rows + k] * s_A[k * rows + c];
+            s_B[tid] = b_c * s_A[tid] + c_c * a2;
+        }
+        __syncthreads();
+        for (int col = tid; col < cols; col += 256) {
+            float xc[16];
+            for (int r = 0; r < rows; ++r) xc[r] = s_X[r * cols + col];
+            for (int r = 0; r < rows; ++r) {
+                float bx = 0.0f;
+                for (int k = 0; k < rows; ++k) bx += s_B[r * rows + k] * xc[k];
+                s_X[r * cols + col] = a_c * xc[r] + bx;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < rows) {
+        float acc = 0.0f;
+        for (int c = 0; c < cols; ++c) acc += s_X[tid * cols + c] * s_X[tid * cols + c];
+        float vr = beta2 * v_row[tid] + (1.0f - beta2) * (acc / (float)cols);
+        v_row[tid] = vr;
+        s_rscale[tid] = fminf(fmaxf(rsqrtf((float)cols) / sqrtf(fmaxf(vr / s_bc2, 1e-12f)), 0.25f), 4.0f);
+    }
+    __syncthreads();
+    float lr_eff = s_lr_eff;
+    for (int idx = tid; idx < n; idx += 256) {
+        float pn = p[idx] * decay - lr_eff * (s_X[idx] * s_rscale[idx / cols]);
+        p[idx] = pn;
+        if (bf_w) bf_w[idx] = __float2bfloat16_rn(pn);
+    }
+}
+
 extern "C" {
 
 void galois_cuda_multi_zero_f32(float* const* ptrs_host, const int* lens_host, int count) {
@@ -2721,6 +3218,133 @@ void galois_cuda_normuon_batched_f32(
     galois_cuda_normuon_batched_clipped_f32(
         p_ptrs_host, g_ptrs_host, m_ptrs_host, v_ptrs_host,
         count, rows, cols, lr, beta1, beta2, wd, bc2, nullptr, gscale, 0.0f);
+}
+
+void galois_cuda_rc_muon_reset_telemetry() {
+    if (!g_rc_muon_telem_dev) cudaMalloc(&g_rc_muon_telem_dev, 4 * sizeof(float));
+    cudaMemsetAsync(g_rc_muon_telem_dev, 0, 4 * sizeof(float), 0);
+}
+
+void galois_cuda_rc_muon_read_telemetry(float* out_mult, float* out_csnr, float* out_cos) {
+    float h[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    if (g_rc_muon_telem_dev) {
+        cudaMemcpy(h, g_rc_muon_telem_dev, 4 * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    float c = fmaxf(h[3], 1.0f);
+    if (out_mult) *out_mult = (h[3] > 0.0f) ? (h[0] / c) : 1.0f;
+    if (out_csnr) *out_csnr = (h[3] > 0.0f) ? (h[1] / c) : 0.0f;
+    if (out_cos)  *out_cos  = (h[3] > 0.0f) ? (h[2] / c) : 0.0f;
+}
+
+void galois_cuda_rc_muon_batched_clipped_ex(
+    float* const* p_ptrs_host, const void* const* g_ptrs_host,
+    void* const* m_ptrs_host, float* const* v_ptrs_host,
+    int count, int rows, int cols, float lr, float wd_base_lr, float wd, float dtau,
+    const float* norm_sq_dev_ptr, float grad_scale, float max_grad_norm,
+    int g_is_bf16, int m_is_bf16)
+{
+    if (count <= 0) return;
+    if (!g_rc_muon_telem_dev) {
+        cudaMalloc(&g_rc_muon_telem_dev, 4 * sizeof(float));
+        cudaMemsetAsync(g_rc_muon_telem_dev, 0, 4 * sizeof(float), 0);
+    }
+    const size_t max_batch_elems = 24ULL << 20;
+    if (!(rows <= 16 && (size_t)rows * cols <= 8192) && count > 1 && (size_t)count * rows * cols > max_batch_elems) {
+        int step_c = (int)(max_batch_elems / ((size_t)rows * cols));
+        if (step_c < 1) step_c = 1;
+        for (int off = 0; off < count; off += step_c) {
+            int sub = (off + step_c <= count) ? step_c : (count - off);
+            galois_cuda_rc_muon_batched_clipped_ex(
+                p_ptrs_host + off, g_ptrs_host + off, m_ptrs_host + off, v_ptrs_host + off,
+                sub, rows, cols, lr, wd_base_lr, wd, dtau, norm_sq_dev_ptr, grad_scale, max_grad_norm,
+                g_is_bf16, m_is_bf16);
+        }
+        return;
+    }
+
+    ++g_wcache_epoch;
+    int n = rows * cols;
+    float aspect = sqrtf(fmaxf(1.0f, (float)rows / (float)cols));
+    float lr_base = lr * aspect;
+    float dtau_clamped = fminf(fmaxf(dtau, 0.25f), 16.0f);
+    // Token-clock continuous-time momentum & row-variance half-life
+    float beta1 = fminf(fmaxf(powf(0.95f, dtau_clamped), 0.65f), 0.97f);
+    float beta2 = fminf(fmaxf(powf(0.95f, dtau_clamped), 0.65f), 0.99f);
+    // Decoupled data-clock weight decay (strictly invariant per MB of training data)
+    float wd_step = fminf(fmaxf((wd_base_lr * aspect) * wd * dtau_clamped, 0.0f), 0.05f);
+    float decay = 1.0f - wd_step;
+    const float a_c = 3.4445f, b_c = -4.7750f, c_c = 2.0315f;
+
+    size_t p_bytes = (size_t)count * 5 * sizeof(void*);
+    size_t sq_bytes = (size_t)count * 7 * sizeof(float);
+    char* hm = static_cast<char*>(get_pinned_scratch(p_bytes + sq_bytes));
+    auto* hp = reinterpret_cast<float**>(hm);
+    auto* hg = reinterpret_cast<const void**>(hm + (size_t)count * sizeof(void*));
+    auto* hm_p = reinterpret_cast<void**>(hm + (size_t)count * 2 * sizeof(void*));
+    auto* hv = reinterpret_cast<float**>(hm + (size_t)count * 3 * sizeof(void*));
+    auto* hw = reinterpret_cast<__nv_bfloat16**>(hm + (size_t)count * 4 * sizeof(void*));
+    memset(hm + p_bytes, 0, sq_bytes);
+    for (int i = 0; i < count; ++i) {
+        hp[i] = p_ptrs_host[i]; hg[i] = g_ptrs_host[i]; hm_p[i] = m_ptrs_host[i];
+        hv[i] = v_ptrs_host[i]; hw[i] = lookup_cached_w_bf16_buf(p_ptrs_host[i]);
+    }
+    char* dm = ensure_buf(g_muon_meta_dev, g_muon_meta_cap, p_bytes + sq_bytes);
+    cudaMemcpyAsync(dm, hm, p_bytes + sq_bytes, cudaMemcpyHostToDevice, 0);
+    auto* pd = reinterpret_cast<float**>(dm);
+    auto* gd = reinterpret_cast<const void**>(dm + (size_t)count * sizeof(void*));
+    auto* md = reinterpret_cast<void**>(dm + (size_t)count * 2 * sizeof(void*));
+    auto* vd = reinterpret_cast<float**>(dm + (size_t)count * 3 * sizeof(void*));
+    auto* wd_bf = reinterpret_cast<__nv_bfloat16**>(dm + (size_t)count * 4 * sizeof(void*));
+    auto* stats = reinterpret_cast<float*>(dm + p_bytes);
+    float* lr_arr = stats + 5 * count;
+    float* bc2_arr = stats + 6 * count;
+
+    if (rows <= 16 && n <= 8192) {
+        k_rc_muon_small_rows_batched_ex<<<count, 256>>>(
+            pd, gd, md, vd, wd_bf, rows, cols, lr_base, beta1, beta2, decay, dtau_clamped,
+            norm_sq_dev_ptr, grad_scale, max_grad_norm, g_is_bf16, m_is_bf16, g_rc_muon_telem_dev);
+        return;
+    }
+
+    int s = (rows <= cols) ? rows : cols;
+    size_t tot_n = (size_t)count * n, tot_s2 = (size_t)count * s * s;
+    float* x_all = ensure_buf(g_muon_x, g_muon_x_cap, tot_n);
+    int n_units = ((n & 3) == 0) ? (n >> 2) : n;
+    int nb = (n_units + 255) / 256; if (nb < 1) nb = 1; if (nb > 64) nb = 64;
+    if (g_is_bf16) {
+        if (m_is_bf16) k_rc_muon_nesterov_stats_batched_vec_ex<true, true><<<dim3(nb, count), 256>>>(gd, md, x_all, stats, count, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+        else           k_rc_muon_nesterov_stats_batched_vec_ex<true, false><<<dim3(nb, count), 256>>>(gd, md, x_all, stats, count, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+    } else {
+        if (m_is_bf16) k_rc_muon_nesterov_stats_batched_vec_ex<false, true><<<dim3(nb, count), 256>>>(gd, md, x_all, stats, count, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+        else           k_rc_muon_nesterov_stats_batched_vec_ex<false, false><<<dim3(nb, count), 256>>>(gd, md, x_all, stats, count, n, beta1, norm_sq_dev_ptr, grad_scale, max_grad_norm);
+    }
+
+    k_rc_muon_compute_scale<<<(count + 63) / 64, 64>>>(
+        vd, stats, lr_arr, bc2_arr, count, rows, lr_base, dtau_clamped, beta1, g_rc_muon_telem_dev);
+
+    __nv_bfloat16* x_bf  = ensure_buf(g_muon_xbf,  g_muon_xbf_cap,  tot_n);
+    __nv_bfloat16* a_bf  = ensure_buf(g_muon_abf,  g_muon_abf_cap,  tot_s2);
+    __nv_bfloat16* a2_bf = ensure_buf(g_muon_b_bf, g_muon_b_bf_cap, tot_s2);
+    __nv_bfloat16* bx_bf = ensure_buf(g_muon_ybf,  g_muon_ybf_cap,  tot_n);
+    k_scale_to_bf16_batched_vec<<<dim3((n_units + 255) / 256, count), 256>>>(x_all, x_bf, stats, n);
+
+    long long sx = (long long)n, sa = (long long)s * s;
+    for (int it = 0; it < 5; ++it) {
+        if (rows <= cols) {
+            muon_bf16_bmm(CUBLAS_OP_T, CUBLAS_OP_N, rows, rows, cols, x_bf, cols, sx, x_bf, cols, sx, a_bf, rows, sa, count);
+            muon_bf16_bmm(CUBLAS_OP_N, CUBLAS_OP_N, rows, rows, rows, a_bf, rows, sa, a_bf, rows, sa, a2_bf, rows, sa, count);
+            launch_ns_combine_b_bf16(a_bf, a2_bf, a2_bf, (int)tot_s2, b_c, c_c);
+            muon_bf16_bmm(CUBLAS_OP_N, CUBLAS_OP_N, cols, rows, rows, x_bf, cols, sx, a2_bf, rows, sa, bx_bf, cols, sx, count);
+        } else {
+            muon_bf16_bmm(CUBLAS_OP_N, CUBLAS_OP_T, cols, cols, rows, x_bf, cols, sx, x_bf, cols, sx, a_bf, cols, sa, count);
+            muon_bf16_bmm(CUBLAS_OP_N, CUBLAS_OP_N, cols, cols, cols, a_bf, cols, sa, a_bf, cols, sa, a2_bf, cols, sa, count);
+            launch_ns_combine_b_bf16(a_bf, a2_bf, a2_bf, (int)tot_s2, b_c, c_c);
+            muon_bf16_bmm(CUBLAS_OP_N, CUBLAS_OP_N, cols, rows, cols, a2_bf, cols, sa, x_bf, cols, sx, bx_bf, cols, sx, count);
+        }
+        launch_ns_update_x_bf16(x_bf, bx_bf, (int)tot_n, a_c);
+    }
+    k_rc_muon_apply_bf16_batched_vec<<<dim3(rows, count), (cols < 256) ? 64 : 256>>>(
+        pd, x_bf, vd, wd_bf, lr_arr, bc2_arr, rows, cols, beta2, decay);
 }
 
 } // extern "C"

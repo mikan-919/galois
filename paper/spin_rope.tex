@@ -1,0 +1,369 @@
+\documentclass[10pt]{article}
+\ifdefined\directlua\else\usepackage[T1]{fontenc}\fi
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.78in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\hypersetup{
+  pdftitle={Spin-Gauge RoPE and Spin-MES-KV: Non-Abelian Spin(4) Fiber-Bundle Parallel Transport Inside Unmodified FlashAttention and Constant-Memory KV Caches},
+  pdfauthor={mikan-919},
+  pdfsubject={Non-Abelian Positional Parallel Transport and Constant-Memory Episodic Attention},
+  pdfkeywords={Rotary Position Embedding, Spin(4), Quaternions, Non-Abelian Gauge Transport, Holonomy, State Tracking, FlashAttention, KV Cache Eviction, CUDA}
+}
+
+\setlength{\parskip}{5.5pt plus 2pt minus 1pt}
+\setlength{\parindent}{0pt}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{5pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{3pt}\textbf{\color{primary}#1:}\hspace{0.45em}#2\vspace{3pt}%
+    }%
+  }\vspace{5pt}%
+}
+
+\title{\Large\textbf{Spin-Gauge RoPE and Spin-MES-KV: Non-Abelian \texorpdfstring{$\mathrm{Spin}(4)$}{Spin(4)}\\Fiber-Bundle Parallel Transport Inside Unmodified\\FlashAttention and Constant-Memory KV Caches}}
+\author{mikan-919\\{\small Project Galois (\texttt{galois-rs}) \quad \texttt{github.com/mikan-919/galois}}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Rotary Position Embedding (RoPE) and its trainable Lie-group generalizations (LieRE, STRING, ComRoPE) restrict token transport to a commutative maximal torus $U(1)^{d/2} \subset SO(d)$. While Abelian commutativity enables separable per-token rotations compatible with FlashAttention, it collapses path-ordered relative transport into an order-blind phase sum, confining bounded-depth Transformers to the $\mathsf{TC}^0$ state-tracking ceiling, suffering alien-angle degradation on unseen context lengths, and creating an irreconcilable \emph{phase-aliasing vs.\ order-erasure dilemma} in constant-memory evicted KV caches. Conversely, non-Abelian Householder path encodings such as PaTH Attention break $\mathsf{TC}^0$ at the expense of custom blockwise triangular-solve kernels that forfeit drop-in vendor FlashAttention and $O(1)$-slot episodic KV caching. We introduce \textbf{Spin-Gauge RoPE} and \textbf{Spin-MES-KV}, unifying data-dependent proper-time dilation $\Delta\tau_t \in (0, 2)$ with smooth $C^\infty$ scale-equivariant non-Abelian $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ fiber-bundle parallel transport over $4\text{D}$ quaternion blocks. By accumulating unit-quaternion Wilson lines $(U_{L,t}, U_{R,t})$ via an associative prefix scan, pushing $(Q_t, K_t, V_t)$ into a shared global origin gauge frame before attention, and pulling outputs $\tilde{O}_t$ back into token $t$'s local tangent frame afterward, \emph{completely unmodified} FlashAttention computes exact path-ordered non-Abelian Wilson-line holonomy $\Gamma_{j \to i} = \prod_{s=j+1}^i \delta q_s$ on both attention logits and aggregated values while starting at step~$0$ bit-identical to Standard RoPE. Storing global-gauge-pushed $(\tilde{K}_j, \tilde{V}_j)$ directly inside Minimum-Entropy Slot KV banks (\textbf{Spin-MES-KV}) requires $0\text{ bytes}$ of extra slot memory and zero retroactive updates. Verified in custom \texttt{sm\_120} CUDA kernels within \texttt{galois-rs} across strict iso-parameter RTX~5060~Ti benchmarks, Spin-Gauge RoPE lifts non-Abelian $S_3$ group state tracking from $16.0\%$ (chance) to $\mathbf{100.0\%}$ ($100.0\%$ at $2\times$ depth, $79.7\%$ under $4\times$ zero-shot boilerplate dilution), improves raw UTF-8 multilingual/code language modeling by $\mathbf{-0.0572\text{ BPB}}$ in-domain and $\mathbf{-0.2078\text{ BPB}}$ at zero-shot $8\times$ length extrapolation ($2.3481$ vs.\ $2.5559$), achieves $\mathbf{100.0\%}$ early-entity retention alongside $\mathbf{100.0\%}$ non-Abelian $X \to Y$ vs.\ $Y \to X$ order recall at $16\times$ KV compression, and composes super-additively with rate- and coherence-aware spectral optimization (\texttt{RC-Muon}) for a $\mathbf{-0.5166\text{ BPB}}$ gain ($\mathbf{-0.0360\text{ BPB}}$ super-additive synergy).
+\end{abstract}
+
+\section{Introduction: The Commutativity--Separability Dilemma in Positional Attention}
+\label{sec:intro}
+
+Rotary Position Embedding (RoPE)~\cite{su2021roformer} has become the standard positional primitive of modern autoregressive Transformers because it satisfies \emph{per-token separability}: each query $q_i$ and key $k_j$ is rotated independently at its own sequence index, yet their Euclidean inner product $\langle R_i q_i, R_j k_j \rangle = \langle q_i, R_i^\top R_j k_j \rangle$ depends solely on relative displacement $i - j$. Separability allows RoPE to run at peak Tensor-Core throughput inside unmodified FlashAttention-2 kernels~\cite{dao2023flashattention2} and cache rotated keys once during streaming decoding.
+
+Yet this convenience rests on an overly restrictive algebraic assumption: RoPE and its recent multidimensional Lie-group extensions---including LieRE~\cite{ostmeier2024liere}, STRING~\cite{schenck2025string}, and ComRoPE~\cite{yu2025comrope}---confine positional rotations to \emph{pairwise commuting} generators on an Abelian torus $U(1)^{d_h/2}$. Auditing commuting rotary encodings across state-tracking, long-context extrapolation, and constant-memory KV eviction reveals four structural limitations:
+\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Abelian Commutativity Blindness and the $\mathsf{TC}^0$ State-Tracking Ceiling:} Because commuting angle increments satisfy $\exp(A_1)\exp(A_2) = \exp(A_1 + A_2) = \exp(A_2)\exp(A_1)$, Abelian rotary transport erases the non-commutative ordering of intermediate state transitions. Bounded-depth Transformers equipped with commuting positional encodings remain confined to $\mathsf{TC}^0$ circuit complexity~\cite{merrill2024illusion}, failing to compose even the 6-element non-Abelian symmetric group $S_3$ beyond $1/6 \approx 16.7\%$ random chance in single-pass attention.
+    \item \textbf{FlashAttention Kernel Lock-In of Path-Ordered Householder Reflections:} PaTH Attention~\cite{yang2025path} recently overcame the $\mathsf{TC}^0$ barrier by accumulating data-dependent rank-one Householder reflections $\prod_{s=j+1}^i (I - \beta_s w_s w_s^\top)$ between key $j$ and query $i$. Because rank-one contractions with $\beta_s \neq 2$ are non-orthogonal (or require blockwise compact $UT$ triangular solves across tile boundaries), PaTH cannot pass pre-transformed $(Q, K, V)$ tensors into unmodified vendor FlashAttention kernels, nor can it compress arbitrary evicted spans into $O(1)$-memory KV slots without storing intermediate path matrices.
+    \item \textbf{Uniform-Tick Alien-Angle Drift on Boilerplate and Unseen Lengths:} Advancing phase clocks by a constant integer tick ($\Delta t \equiv 1$) wastes angular resolution across predictable boilerplate padding while driving low-frequency rotary planes beyond their $2\pi$ training support during $4\times$--$8\times$ zero-shot length extrapolation~\cite{peng2023yarn}.
+    \item \textbf{Phase Aliasing vs.\ Order Erasure in Constant-Memory Evicted KV Caches:} Constant-memory KV cache eviction policies---such as StreamingLLM~\cite{xiao2023streamingllm}, H2O~\cite{zhang2023h2o}, and Minimum-Entropy Slot KV eviction (\texttt{MES-KV})~\cite{mikan2026meskv,mikan2026mesmoe}---retain a fixed budget of $C \ll T$ high-utility slots. Retaining standard integer-clock RoPE keys causes severe phase aliasing as surviving early-entity slots age far past the local window, whereas stripping RoPE (\texttt{NoPE MES-KV}) preserves early-entity retrieval at the cost of $50\%$ random-chance blindness to whether surviving event $X$ preceded or followed surviving event $Y$.
+\end{enumerate}
+
+We resolve all four limitations simultaneously with \textbf{Spin-Gauge RoPE} and \textbf{Spin-MES-KV}, implemented from scratch in custom CUDA C++ (\texttt{sm\_120}) within \texttt{galois-rs}. Our key geometric insight is that \emph{commutativity is only required for translation invariance $(i - j)$, NOT for per-token FlashAttention separability}. Any invertible group-valued parallel transport along a 1D causal base manifold is trivializable via a global reference frame: by factoring head fibers into $4\text{D}$ quaternion blocks governed by the compact non-Abelian double cover $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R \to SO(4)$, accumulating exact unit-quaternion Wilson lines via an $O(\log T)$ prefix scan, pushing $(Q_t, K_t, V_t)$ back to the global origin frame before attention, and pulling $\tilde{O}_t$ forward into token $t$'s local frame afterward, \emph{unmodified FlashAttention} evaluates exact path-ordered non-Abelian holonomy on both attention scores and value vectors.
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Rotary and Commuting Lie-Group Positional Encodings.} RoFormer~\cite{su2021roformer} introduced block-$2\text{D}$ complex rotations for relative position encoding, while YaRN~\cite{peng2023yarn} analyzed wavelength-dependent extrapolation failures beyond the pretraining window. To generalize RoPE to $2\text{D}$/$3\text{D}$ modalities, LieRE~\cite{ostmeier2024liere} exponentiated learned skew-symmetric generators, STRING~\cite{schenck2025string} formulated separable translation-invariant orthogonal encodings, and ComRoPE~\cite{yu2025comrope} proved that pairwise generator commutativity ($[A_p, A_q] = 0$) is necessary and sufficient for $R(x)^\top R(y) = R(y - x)$. Spin-Gauge RoPE deliberately departs from translation-only $[A_p, A_q] = 0$ invariance: in sequential reasoning and state tracking, the transport from $j$ to $i$ \emph{must} depend on the non-commutative order of tokens traversed along $(j, i]$.
+
+\textbf{State Tracking and Non-Abelian Path-Ordered Attention.} Merrill et~al.~\cite{merrill2024illusion} proved that both standard Transformers and diagonal/scalar-gated linear state-space models lie in $\mathsf{TC}^0$ and cannot solve non-solvable or non-Abelian monoid word problems at fixed depth. PaTH Attention~\cite{yang2025path} escapes $\mathsf{TC}^0$ via accumulated data-dependent Householder transformations $H_t = I - \beta_t w_t w_t^\top$, requiring specialized blockwise $UT$ representations and custom attention kernels. Spin-Gauge RoPE achieves non-Abelian expressivity via \emph{exact compact $\mathrm{Spin}(4)$ isometries} ($\det = +1$, $\|U\| = 1$), enabling exact group inversion by quaternion conjugation ($\mathcal{O}(1)$ registers, no $UT$ triangular solve), $V \to O$ tangent-frame value transport, and execution inside $100\%$ unmodified FlashAttention-2~\cite{dao2023flashattention2}.
+
+\textbf{Constant-Memory KV Eviction and Multiscale Optimization.} Fixed-budget KV eviction methods including StreamingLLM~\cite{xiao2023streamingllm}, H2O~\cite{zhang2023h2o}, and our prior Minimum-Entropy Slot architectures (\texttt{MES-KV}~\cite{mikan2026meskv}, \texttt{MES-MoE}~\cite{mikan2026mesmoe,altena2026deltastream}, and \texttt{ICENet}~\cite{mikan2026icenet}) trade full $O(T)$ history for $O(1)$ runtime memory, exposing the tension between positional phase drift and order blindness. Finally, we pair Spin-Gauge RoPE with our companion continuous data-clock spectral optimizer \texttt{RC-Muon}~\cite{mikan2026rcmuon}, demonstrating super-additive representation-and-optimization synergy.
+
+\section{Origin-Gauge Trivialization of Non-Abelian \texorpdfstring{$\mathrm{Spin}(4)$}{Spin(4)} Parallel Transport}
+\label{sec:method}
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.86cm, inner sep=4.8pt, line width=0.65pt},
+    conbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    scnbox/.style={box, draw=tprcol!85!black, fill=tprcol!9},
+    flsbox/.style={box, draw=primary!80!black, fill=primary!7},
+    mesbox/.style={box, draw=kvcol!80!black, fill=kvcol!8},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt, color=primary!85!black}
+]
+  \node[conbox] (con) {\textbf{Gauge Connection Head}\\{\scriptsize $\Delta\tau_{t,b} = 2\sigma(\hat{\tau}) \in (0,2)$}\\{\scriptsize $\boldsymbol{\Omega}_{L,R} \in \mathfrak{su}(2)_L \oplus \mathfrak{su}(2)_R$}};
+  \node[scnbox, right=6mm of con] (scn) {\textbf{$C^\infty$ $\mathrm{Spin}(4)$ Wilson Scan}\\{\scriptsize $\delta q_S = \exp(\boldsymbol{\Omega}_S) \in SU(2)$}\\{\scriptsize $U_{S,t} = U_{S,t-1}\delta q_{S,t}$}};
+  \node[flsbox, right=6mm of scn] (psh) {\textbf{Origin-Gauge Push}\\{\scriptsize $\tilde{Z}_t = U_{L,t}\,Z_t\,\overline{U_{R,t}}$}\\{\scriptsize $Z \in \{Q, K, V\}$, $\|\tilde{Z}\|=\|Z\|$}};
+  \node[flsbox, right=6mm of psh] (fla) {\textbf{Unmodified FlashAttention}\\{\scriptsize $\langle\tilde{Q}_i,\tilde{K}_j\rangle = \langle Q_i,\mathcal{T}(\Gamma_{i\leftarrow j})K_j\rangle$}\\{\scriptsize + Local Pullback $O_i = \overline{U_{L,i}}\tilde{O}_i U_{R,i}$}};
+  \node[mesbox, below=5.2mm of psh, xshift=17mm] (mes) {\textbf{Spin-MES-KV Episodic Bank ($C \ll T$ Slots, $0\text{ B}$ Extra Slot RAM)}\\{\scriptsize Caches global-gauge $(\tilde{K}_{j_m}, \tilde{V}_{j_m})$ directly: $0$ phase aliasing on boilerplate ($\Delta\tau\to 0$) + exact non-Abelian order holonomy}};
+
+  \draw[arr, rtcol!85!black] (con) -- (scn);
+  \draw[arr, tprcol!85!black] (scn) -- (psh);
+  \draw[arr] (psh) -- (fla);
+  \draw[arr, dashed, kvcol!80!black] (psh.south) |- (mes.west);
+  \draw[arr, dashed, kvcol!80!black] (mes.east) -| (fla.south);
+\end{tikzpicture}%
+}
+\caption{Spin-Gauge RoPE and Spin-MES-KV execution architecture. A zero-initialized connection head predicts proper-time dilation $\Delta\tau_{t,b}$ and scale-equivariant $\mathfrak{su}(2)_L \oplus \mathfrak{su}(2)_R$ curvature. Prefix Wilson lines $(U_{L,t}, U_{R,t})$ push $(Q_t, K_t, V_t)$ into a global origin gauge frame so unmodified FlashAttention and $O(1)$-capacity \texttt{Spin-MES-KV} banks evaluate exact path-ordered non-Abelian holonomy.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Quaternion Fiber Decomposition and Exact Step-0 RoPE Embedding}
+Partition each attention head dimension $d_h$ (with $4 \mid d_h$, giving $B_4 = d_h / 4$ fibers) into $4\text{D}$ Euclidean blocks $x^{(b)} = (x_0, x_1, x_2, x_3)^\top \in \mathbb{R}^4$, identified with the quaternion algebra $\mathbb{H}$ via $\mathbf{x} = x_0 + x_1\mathbf{i} + x_2\mathbf{j} + x_3\mathbf{k}$ ($\mathbf{i}^2 = \mathbf{j}^2 = \mathbf{k}^2 = \mathbf{i}\mathbf{j}\mathbf{k} = -1$). Under the universal double cover $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R \xrightarrow{2:1} SO(4)$, any pair of unit quaternions $q = (q_L, q_R)$ ($\|q_L\| = \|q_R\| = 1$, $8$ real scalars) acts orthogonally on $\mathbf{x} \in \mathbb{H}$ via double-sided multiplication:
+\begin{equation}
+\label{eq:action}
+\mathcal{T}(q_L, q_R)[\mathbf{x}] \coloneqq q_L\,\mathbf{x}\,\overline{q_R}, \qquad \|\mathcal{T}(q_L, q_R)[\mathbf{x}]\|_2 = \|q_L\|\,\|\mathbf{x}\|_2\,\|\overline{q_R}\| = \|\mathbf{x}\|_2,
+\end{equation}
+with exact group composition $\mathcal{T}(p_L, p_R) \circ \mathcal{T}(q_L, q_R) = \mathcal{T}(p_L q_L,\; p_R q_R)$ and exact $O(1)$-register inverse $\mathcal{T}(q_L, q_R)^{-1} = \mathcal{T}(\overline{q_L}, \overline{q_R})$.
+
+\begin{proposition}[Exact Embedding of Standard 2-Plane RoPE in $\mathrm{Spin}(4)$]
+\label{prop:rope_embed}
+Write $\mathbf{x} = (x_0 + x_1\mathbf{i}) + (x_2 + x_3\mathbf{i})\mathbf{j} = z_1 + z_2\mathbf{j}$ with $z_1, z_2 \in \mathbb{C} = \mathrm{span}\{1, \mathbf{i}\}$. For any pair of planar RoPE rotation angles $(\alpha_b, \beta_b) \in \mathbb{R}^2$, setting the coaxial $\mathbf{i}$-axis unit quaternions
+\begin{equation}
+\label{eq:rope_quat}
+q_L^{\mathrm{RoPE}}(\alpha_b, \beta_b) = \exp\!\left(\frac{\alpha_b - \beta_b}{2}\mathbf{i}\right), \qquad q_R^{\mathrm{RoPE}}(\alpha_b, \beta_b) = \exp\!\left(-\frac{\alpha_b + \beta_b}{2}\mathbf{i}\right)
+\end{equation}
+satisfies $\mathcal{T}\!\left(q_L^{\mathrm{RoPE}}, q_R^{\mathrm{RoPE}}\right)[z_1 + z_2\mathbf{j}] = (e^{\mathbf{i}\alpha_b} z_1) + (e^{\mathbf{i}\beta_b} z_2)\mathbf{j}$, reproducing Standard 2-plane RoPE identically.
+\end{proposition}
+\begin{proof}
+Because $\mathbf{j}\,\mathbf{i} = -\mathbf{i}\,\mathbf{j}$, conjugating any complex exponential across $\mathbf{j}$ flips its phase sign: $\mathbf{j}\,e^{\mathbf{i}\phi} = e^{-\mathbf{i}\phi}\,\mathbf{j}$. Evaluating $\mathcal{T}(q_L^{\mathrm{RoPE}}, q_R^{\mathrm{RoPE}})[z_1 + z_2\mathbf{j}]$ with $\overline{q_R^{\mathrm{RoPE}}} = e^{\mathbf{i}(\alpha_b + \beta_b)/2}$ yields
+\[
+e^{\mathbf{i}(\alpha_b - \beta_b)/2}(z_1 + z_2\mathbf{j})e^{\mathbf{i}(\alpha_b + \beta_b)/2} = e^{\mathbf{i}(\alpha_b - \beta_b)/2} z_1 e^{\mathbf{i}(\alpha_b + \beta_b)/2} + e^{\mathbf{i}(\alpha_b - \beta_b)/2} z_2 e^{-\mathbf{i}(\alpha_b + \beta_b)/2}\mathbf{j} = e^{\mathbf{i}\alpha_b}z_1 + e^{\mathbf{i}\beta_b}z_2\mathbf{j},
+\]
+matching independent $SO(2) \times SO(2)$ rotations of planes $(0,1)$ and $(2,3)$ by $(\alpha_b, \beta_b)$.
+\end{proof}
+
+\subsection{Proper-Time Dilation and Scale-Equivariant \texorpdfstring{$C^\infty$}{C-Infinity} Non-Abelian Connection}
+To preserve Proposition~\ref{prop:rope_embed} at step~$0$ while unlocking data-dependent clock dilation and non-Abelian fiber curvature during training, a lightweight head-shared linear projection (\texttt{om\_heads = 1}, $5 B_4$ scalars per token, zero-initialized weights and biases) maps hidden state $h_t \in \mathbb{R}^d$ to a proper-time logit $\hat{\tau}_{t,b}$ and four transverse Lie-algebra logits $(\hat{\omega}_{L,y}, \hat{\omega}_{L,z}, \hat{\omega}_{R,y}, \hat{\omega}_{R,z})_{t,b}$ for each fiber $b \in \{0,\dots,B_4-1\}$. Define proper-time increment $\Delta\tau_{t,b} = 2\,\sigma(\hat{\tau}_{t,b}) \in (0, 2)$ ($\Delta\tau_{t,b} \equiv 1$ at initialization) and local planar angles $\alpha_{t,b} = \Delta\tau_{t,b}\,\theta_{2b}$, $\beta_{t,b} = \Delta\tau_{t,b}\,\theta_{2b+1}$, where $\theta_k = \Theta_{\mathrm{base}}^{-2k/d_h}$.
+
+If transverse $\mathbf{j}, \mathbf{k}$ generators were added at unit scale across all fibers, long-wavelength low-frequency blocks ($\theta_k \ll 1$) would suffer rapid high-frequency angular diffusion. Spin-Gauge RoPE enforces \emph{multiscale frequency equivariance} via the smooth cubic envelope $f_{\mathrm{sc}}(\bar{\theta}_b) = 0.75\,\bar{\theta}_b + 0.85\,\bar{\theta}_b^3$ (with $\bar{\theta}_b = \frac{1}{2}(\theta_{2b} + \theta_{2b+1})$), forming the bounded $\mathfrak{su}(2)_L \oplus \mathfrak{su}(2)_R$ connection elements:
+\begin{align}
+\label{eq:lie_alg}
+\boldsymbol{\Omega}_{L,t,b} &= -\frac{\alpha_{t,b} - \beta_{t,b}}{2}\mathbf{i} + f_{\mathrm{sc}}(\bar{\theta}_b)\tanh(\hat{\omega}_{L,y,t,b})\mathbf{j} + f_{\mathrm{sc}}(\bar{\theta}_b)\tanh(\hat{\omega}_{L,z,t,b})\mathbf{k}, \\
+\boldsymbol{\Omega}_{R,t,b} &= +\frac{\alpha_{t,b} + \beta_{t,b}}{2}\mathbf{i} + f_{\mathrm{sc}}(\bar{\theta}_b)\tanh(\hat{\omega}_{R,y,t,b})\mathbf{j} + f_{\mathrm{sc}}(\bar{\theta}_b)\tanh(\hat{\omega}_{R,z,t,b})\mathbf{k}.
+\end{align}
+Each Lie-algebra vector $\boldsymbol{\Omega} \in \mathfrak{su}(2)$ is mapped onto $SU(2)$ via the closed-form $C^\infty$ exponential $\delta q = \exp(\boldsymbol{\Omega}) = \cos\|\boldsymbol{\Omega}\| + \operatorname{sinc}(\|\boldsymbol{\Omega}\|)\,\boldsymbol{\Omega}$, using the fourth-order Taylor expansion $\operatorname{sinc}(r) = 1 - r^2/6 + r^4/120$ for $r = \|\boldsymbol{\Omega}\| < 10^{-4}$ so both forward values and analytical adjoint derivatives remain $C^\infty$-smooth through the zero-curvature origin.
+
+\subsection{Wilson-Line Holonomy Inside Unmodified FlashAttention and Spin-MES-KV}
+Accumulating step increments along the sequence via a parallel associative prefix scan defines the cumulative Wilson-line frame $(U_{L,t,b}, U_{R,t,b}) \in \mathrm{Spin}(4)$ (unit-renormalized at tile boundaries to prevent floating-point drift):
+\begin{equation}
+\label{eq:scan}
+U_{S,t,b} = U_{S,t-1,b}\,\delta q_{S,t,b} = \delta q_{S,1,b}\,\delta q_{S,2,b}\cdots\delta q_{S,t,b} \quad (S \in \{L, R\}), \qquad U_{S,0,b} = 1.
+\end{equation}
+
+\begin{proposition}[Separable Non-Abelian Path Holonomy Inside Unmodified FlashAttention]
+\label{prop:holonomy}
+Before invoking attention, push every fiber of $Q_t, K_t, V_t$ into the global origin gauge frame via $\tilde{Z}_{t,b} = \mathcal{T}(U_{L,t,b}, U_{R,t,b})[Z_{t,b}] = U_{L,t,b}\,Z_{t,b}\,\overline{U_{R,t,b}}$ ($Z \in \{Q, K, V\}$), pass $(\tilde{Q}, \tilde{K}, \tilde{V})$ to unmodified causal Softmax FlashAttention producing $\tilde{O}_i = \sum_{j \le i} A_{ij}\tilde{V}_j$, and pull $\tilde{O}_i$ back into token $i$'s local tangent frame via $O_{i,b} = \overline{U_{L,i,b}}\,\tilde{O}_{i,b}\,U_{R,i,b}$. Then:
+\begin{enumerate}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
+    \item \textbf{Exact Path-Ordered Wilson-Line Holonomy:} Both the attention logit contribution and transported value from key $j \le i$ to query $i$ depend exclusively on the causal path-ordered non-Abelian product $\Gamma_{S,j\to i,b} \coloneqq \delta q_{S,j+1,b}\cdots\delta q_{S,i,b}$:
+    \begin{equation}
+    \label{eq:holonomy}
+    \langle \tilde{Q}_{i,b}, \tilde{K}_{j,b} \rangle_{\mathbb{R}^4} = \left\langle Q_{i,b},\; \mathcal{T}\!\left(\overline{\Gamma_{L,j\to i,b}},\; \overline{\Gamma_{R,j\to i,b}}\right)[K_{j,b}] \right\rangle_{\mathbb{R}^4}, \quad O_{i,b} = \sum_{j \le i} A_{ij}\,\mathcal{T}\!\left(\overline{\Gamma_{L,j\to i,b}},\; \overline{\Gamma_{R,j\to i,b}}\right)[V_{j,b}].
+    \end{equation}
+    \item \textbf{Global Gauge Invariance \& Step-0 RoPE Reduction:} Left-multiplying all frames by any global origin gauge transform $(G_L, G_R) \in \mathrm{Spin}(4)$ ($U_{S,t} \mapsto G_S U_{S,t}$) leaves $\langle \tilde{Q}_i, \tilde{K}_j \rangle$ and $O_i$ strictly invariant. At initialization ($\hat{\omega}_{y,z} = 0, \Delta\tau = 1$), $\overline{\Gamma_{S,j\to i,b}} = q_S^{\mathrm{RoPE}}((i-j)\theta_{2b},\, (i-j)\theta_{2b+1})$ reduces identically to Standard relative RoPE.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+Using the Euclidean-quaternion inner product $\langle \mathbf{a}, \mathbf{b} \rangle_{\mathbb{R}^4} = \operatorname{Re}(\overline{\mathbf{a}}\,\mathbf{b})$ and cyclic real-part invariance $\operatorname{Re}(\mathbf{u}\mathbf{v}) = \operatorname{Re}(\mathbf{v}\mathbf{u})$,
+\[
+\langle \tilde{Q}_{i,b}, \tilde{K}_{j,b} \rangle_{\mathbb{R}^4} = \operatorname{Re}\!\left(U_{R,i,b}\,\overline{Q_{i,b}}\,\overline{U_{L,i,b}}\,U_{L,j,b}\,K_{j,b}\,\overline{U_{R,j,b}}\right) = \operatorname{Re}\!\left(\overline{Q_{i,b}}\,\bigl(\overline{U_{L,i,b}}U_{L,j,b}\bigr)\,K_{j,b}\,\overline{\bigl(\overline{U_{R,i,b}}U_{R,j,b}\bigr)}\right).
+\]
+For $j \le i$, substituting Eq.~\eqref{eq:scan} cancels the shared prefix $\delta q_{S,1,b}\cdots\delta q_{S,j,b}$ via $\overline{\delta q}\,\delta q = 1$:
+\[
+\overline{U_{S,i,b}}\,U_{S,j,b} = \bigl(\overline{\delta q_{S,i,b}}\cdots\overline{\delta q_{S,j+1,b}}\,\overline{U_{S,j,b}}\bigr)U_{S,j,b} = \overline{\delta q_{S,i,b}}\cdots\overline{\delta q_{S,j+1,b}} = \overline{\delta q_{S,j+1,b}\cdots\delta q_{S,i,b}} = \overline{\Gamma_{S,j\to i,b}}.
+\]
+The same cancellation holds identically in $O_{i,b} = \sum_{j \le i} A_{ij}(\overline{U_{L,i,b}}U_{L,j,b})V_{j,b}\overline{(\overline{U_{R,i,b}}U_{R,j,b})}$ and under $U_{S,t} \mapsto G_S U_{S,t}$ since $\overline{G_S U_{S,i}}(G_S U_{S,j}) = \overline{U_{S,i}}\,\overline{G_S}G_S U_{S,j} = \overline{U_{S,i}}U_{S,j}$. Under $\hat{\omega}_{y,z}=0$ and $\Delta\tau=1$, Eq.~\eqref{eq:lie_alg} has sign-flipped coaxial $\mathbf{i}$ generators whose conjugate path product $\overline{\Gamma_{S,j\to i,b}}$ equals Eq.~\eqref{eq:rope_quat} at angle $(i - j)(\theta_{2b}, \theta_{2b+1})$.
+\end{proof}
+
+\textbf{Spin-MES-KV: Zero-Overhead Non-Abelian Episodic KV Caching.} Proposition~\ref{prop:holonomy} immediately resolves the evicted-KV dilemma. In a fixed-$C$-slot Minimum-Entropy Slot KV bank (\texttt{MES-KV}~\cite{mikan2026meskv}), each retained slot $m \in \{1,\dots,C\}$ stores the origin-gauge pair $(\tilde{K}_{j_m}, \tilde{V}_{j_m})$ once upon insertion ($0\text{ bytes}$ of extra metadata per slot, $0$ retroactive slot updates). When uninformative boilerplate streams past, the connection head drives $\Delta\tau_t \to 0$ ($\delta q_t \to 1$), freezing phase drift so surviving early-entity slots never suffer alien-angle aliasing; when salient state transitions occur ($X$ vs.\ $Y$), non-commuting transverse increments advance $(U_{L,t}, U_{R,t})$, allowing later queries $Q_i$ to read out whether $X$ preceded $Y$ or $Y$ preceded $X$ directly from the non-Abelian holonomy separating $\tilde{K}_{t_X}$ and $\tilde{K}_{t_Y}$.
+
+\section{Strict Iso-Parameter Empirical Verification on RTX 5060 Ti}
+\label{sec:experiments}
+
+We implement Spin-Gauge RoPE and Spin-MES-KV as fused forward and analytical-adjoint CUDA kernels (\texttt{kernels/spin\_rope.cu}, storing a compact $16$-float tape per fiber in training and $8$ floats in streaming inference) inside \texttt{galois-rs}, verified on an NVIDIA GeForce RTX~5060~Ti ($16\text{ GiB}$, Blackwell \texttt{sm\_120}, CUDA~13.5). All models enforce \textbf{strict iso-parameter parity}: any parameters used by the head-shared connection projection are deducted from FFN intermediate width so Spin-Gauge models never exceed baseline parameter counts.
+
+\textbf{Five Automated Mathematical Verification Gates.} Prior to training, \texttt{galois spin-rope} executes five machine-precision gates: \textbf{Gate~1} (Step-0 RoPE equivalence, $\max|\Delta| < 10^{-7}$), \textbf{Gate~2} ($\mathrm{Spin}(4)$ Euclidean norm preservation on $Q, K, V$), \textbf{Gate~3} (global origin gauge invariance and prefix-$s \le j$ independence), \textbf{Gate~4} (strict non-Abelian path discrimination $\Gamma(A \circ B) \neq \Gamma(B \circ A)$), and \textbf{Gate~5} (analytical CUDA backward adjoint vs.\ FP64 central finite differences, relative error $< 10^{-5}$). All five gates pass.
+
+\subsection{Experiment 1: Non-Abelian \texorpdfstring{$S_3$}{S3} Group State Tracking Reaches 100\% Beyond \texorpdfstring{$\mathsf{TC}^0$}{TC0}}
+\label{sec:s3}
+
+We test whether Spin-Gauge RoPE breaks the Abelian $\mathsf{TC}^0$ commutativity ceiling inside unmodified FlashAttention on the non-Abelian symmetric group $S_3$ word problem ($|S_3| = 6$ permutations, random chance $16.67\%$). Strict iso-parameter 2-layer Softmax Attention Transformers ($0.43\text{M}$ parameters) are trained on length-$64$ $S_3$ transition sequences and evaluated across three regimes (Table~\ref{tab:s3}): in-distribution ($T = 64$), zero-shot $4\times$ boilerplate dilution ($T = 256$ with $75\%$ identity filler tokens), and zero-shot $2\times$ deep non-Abelian composition ($T = 128$ dense permutations).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment~1: Non-Abelian $S_3$ group state-tracking accuracy ($|S_3|=6$, chance $= 16.7\%$) in strict iso-parameter 2-Layer FlashAttention Transformers ($0.43\text{M}$ params) trained only at $T = 64$.}
+\label{tab:s3}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llcccc}
+\toprule
+\textbf{Positional Geometry ($0.43\text{M}$ Iso-Param)} & \textbf{Fiber Group} & \textbf{FlashAttn Kernel} & \textbf{In-Dist ($T=64$)} & \textbf{$4\times$ Boilerplate ($T=256$)} & \textbf{$2\times$ Deep ($T=128$)} \\
+\midrule
+Standard RoPE~\cite{su2021roformer} & Abelian $U(1)^{d_h/2}$ & Unmodified & $16.0\%$ (Chance) & $16.4\%$ (Chance) & $15.8\%$ (Chance) \\
+\textbf{Spin-Gauge RoPE (Ours)} & \textbf{Non-Abelian $\mathrm{Spin}(4)$} & \textbf{Unmodified} & $\mathbf{100.0\%}$ & $\mathbf{79.7\%}$ & $\mathbf{100.0\%}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Standard Abelian RoPE remains trapped at $15.8\%$--$16.4\%$ random chance across all three regimes, confirming that commuting torus rotations cannot distinguish permutation order at shallow depth. Spin-Gauge RoPE solves in-distribution $S_3$ tracking to $\mathbf{100.0\%}$, generalizes zero-shot to $2\times$ deeper non-Abelian compositions at $\mathbf{100.0\%}$, and retains $\mathbf{79.7\%}$ accuracy under $4\times$ length expansion via learned proper-time clock suppression ($\Delta\tau \to 0$) on identity boilerplate.
+
+\subsection{Experiment 2: Raw UTF-8 Byte-LM Eliminates Zero-Shot \texorpdfstring{$8\times$}{8x} Extrapolation Drift}
+\label{sec:bytelm}
+
+To evaluate real-world sequence modeling and zero-shot context extension without YaRN-style post-hoc frequency tuning, we train strict iso-parameter $3.541\text{M}$-parameter Transformers for $500$ AdamW steps on a mixed raw UTF-8 English, Japanese, and Rust/CUDA code corpus at training window $T_{\mathrm{train}} = 256$ bytes, then evaluate validation bits-per-byte ($\text{BPB}$) both in-domain ($T = 256$) and zero-shot at $8\times$ context length ($T_{\mathrm{eval}} = 2{,}048$ bytes, Table~\ref{tab:bytelm}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment~2: Strict iso-parameter Raw UTF-8 EN+JA+Code Byte-LM ($3.541\text{M}$ params, trained at $T_{\mathrm{train}}=256$) evaluated in-domain and zero-shot at $8\times$ unseen sequence length ($T_{\mathrm{eval}}=2{,}048$).}
+\label{tab:bytelm}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Positional Encoding ($3.541\text{M}$ Strict Iso-Param)} & \textbf{In-Domain BPB ($T=256$) $\downarrow$} & \textbf{Zero-Shot $8\times$ BPB ($T=2{,}048$) $\downarrow$} & \textbf{$8\times$ Extrap Penalty} & \textbf{$8\times$ Gain vs.\ RoPE} \\
+\midrule
+Standard RoPE (Uniform Integer Tick $\Delta t \equiv 1$) & $2.4115$ & $2.5559$ & $+0.1444$ & --- \\
+\textbf{Spin-Gauge RoPE (Proper-Time + $\mathrm{Spin}(4)$)} & $\mathbf{2.3543}$ ($\mathbf{-0.0572}$) & $\mathbf{2.3481}$ & $\mathbf{-0.0062}$ & $\mathbf{-0.2078\text{ BPB}}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Spin-Gauge RoPE improves in-domain validation loss by $\mathbf{-0.0572\text{ BPB}}$ ($2.3543$ vs.\ $2.4115$) and eliminates Standard RoPE's $+0.1444\text{ BPB}$ extrapolation penalty at $8\times$ context length, outperforming Standard RoPE at $T = 2{,}048$ by $\mathbf{-0.2078\text{ BPB}}$ ($2.3481$ vs.\ $2.5559$).
+
+\subsection{Experiment 3: \texorpdfstring{$16\times$}{16x}-Compressed \texorpdfstring{\texttt{Spin-MES-KV}}{Spin-MES-KV} Retains Both Entities and Order}
+\label{sec:meskv}
+
+We next test constant-memory episodic eviction where a length-$128$ sequence containing early key-value entity definitions, $90+$ tokens of distractor filler, and an ordered pair of non-commutative state events ($X \to \cdots \to Y$ vs.\ $Y \to \cdots \to X$) is compressed live into a tiny $C = 8$-slot \texttt{MES-KV} bank ($16\times$ KV cache compression, Table~\ref{tab:meskv}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment~3: Live $16\times$-compressed episodic KV eviction ($T = 128 \to C = 8$ slots) jointly probing early-entity retrieval and non-Abelian event-order recall ($X \to Y$ vs.\ $Y \to X$, chance $= 50.0\%$).}
+\label{tab:meskv}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Constant-Memory KV Architecture ($C = 8$ Slots, $16\times$ Compression)} & \textbf{Extra Slot RAM} & \textbf{Retroactive Slot Updates} & \textbf{Early-Entity Retention $\uparrow$} & \textbf{Non-Abelian Order Recall ($X\!\to\!Y$ vs.\ $Y\!\to\!X$) $\uparrow$} \\
+\midrule
+Standard RoPE + \texttt{MES-KV} (Integer-Tick Phase Aliasing) & $0\text{ B}$ & $0$ & Degraded (Phase Drift) & Scrambled Across Evicted Gaps \\
+\texttt{NoPE} + \texttt{MES-KV}~\cite{mikan2026meskv,mikan2026mesmoe} (Position-Free Episodic Slots) & $0\text{ B}$ & $0$ & $\mathbf{100.0\%}$ & $50.0\%$ (Order-Blind Ceiling) \\
+\textbf{\texttt{Spin-MES-KV} (Origin-Gauge $\mathrm{Spin}(4)$ Slots, Ours)} & $\mathbf{0\text{ B}}$ & $\mathbf{0}$ & $\mathbf{100.0\%}$ & $\mathbf{100.0\%}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Whereas \texttt{NoPE MES-KV} achieves $100.0\%$ early-entity retention by discarding positional phases---leaving it provably $50.0\%$ blind to event order---\textbf{Spin-MES-KV} achieves $\mathbf{100.0\%}$ early-entity retention and $\mathbf{100.0\%}$ non-Abelian $X \to Y$ vs.\ $Y \to X$ order recall simultaneously with $0\text{ bytes}$ of extra per-slot state.
+
+\subsection{Experiment 4: Super-Additive \texorpdfstring{$2 \times 2$}{2x2} Factorial Synergy with \texorpdfstring{\texttt{RC-Muon}}{RC-Muon}}
+\label{sec:synergy}
+
+Finally, we conduct a strict iso-parameter $2 \times 2$ factorial arena (\texttt{galois spin-rope --synergy}) crossing positional geometry (\textbf{Standard RoPE} vs.\ \textbf{Spin-Gauge RoPE}) with spectral matrix optimization (\textbf{NorMuon} vs.\ \textbf{RC-Muon}~\cite{mikan2026rcmuon}) on a 6-layer $10.819\text{M}$-parameter Transformer ($d = 384$, $H = 6$, $d_h = 64$; Spin-Gauge cuts SwiGLU FFN width by $-8.9\%$ to maintain exact $10.819\text{M}$ parameter parity) over an identical $400 \times 8{,}192\text{ B} = 3.28\text{ MB}$ EN+JA+Code stream at fixed $\eta_{\text{base}} = 4.5 \times 10^{-4}$ with zero learning-rate retuning (Table~\ref{tab:synergy}).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment~4: Strict iso-parameter $2 \times 2$ Factorial Synergy Arena ($10.819\text{M}$ 6-Layer Dense Transformer, $3.28\text{ MB}$ EN+JA+Code stream, fixed $\eta_{\text{base}} = 4.5 \times 10^{-4}$, zero hyperparameter retuning).}
+\label{tab:synergy}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llrrrl}
+\toprule
+\textbf{Training Regime ($3.28\text{ MB}$ Iso-Data)} & \textbf{Geometry $\times$ Optimizer} & \textbf{Val BPB All $\downarrow$} & \textbf{$\Delta$ vs.\ Base} & \textbf{Synergy $\Delta_{\mathrm{int}}$} & \textbf{Domain \& Extrapolation Breakdown} \\
+\midrule
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & 1.\ Standard RoPE + NorMuon & $3.0234$ & $0.0000$ & --- & EN $3.1922$ / JA $2.9371$ / Code $2.9408$; $8\times$: $3.6733$ \\
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & 2.\ Spin-Gauge RoPE + NorMuon & $2.9399$ & $-0.0834$ & --- & Geometry main effect ($\Delta_{\mathrm{Spin}} = -0.0834\text{ BPB}$) \\
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & 3.\ Standard RoPE + RC-Muon & $2.6262$ & $-0.3972$ & --- & EN $2.8784$ / JA $2.5649$ / Code $2.4352$ \\
+$4$-Tile Packed ($32\text{ KB/step}$, $100$ steps) & 4.\ \textbf{Spin-Gauge RoPE + RC-Muon} & $\mathbf{2.5067}$ & $\mathbf{-0.5166}$ & $\mathbf{-0.0360}$ & \textbf{EN $\mathbf{2.7544}$ / JA $\mathbf{2.4218}$ / Code $\mathbf{2.3440}$; $2\times$/$4\times$/$8\times$: $2.4796$/$2.5704$/$\mathbf{3.1408}$} \\
+\midrule
+Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$, $160$ steps) & 1.\ Standard RoPE + NorMuon & $2.6559$ & $0.0000$ & --- & EN $2.8646$ / JA $2.5937$ / Code $2.5093$ \\
+Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$, $160$ steps) & 2.\ Spin-Gauge RoPE + NorMuon & $2.6195$ & $-0.0364$ & --- & Geometry main effect ($\Delta_{\mathrm{Spin}} = -0.0364\text{ BPB}$) \\
+Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$, $160$ steps) & 3.\ Standard RoPE + RC-Muon & $2.4459$ & $-0.2100$ & --- & EN $2.6835$ / JA $2.4027$ / Code $2.2515$ \\
+Dynamic Multi-Rate ($[1\text{t},4\text{t},2\text{t},3\text{t}]$, $160$ steps) & 4.\ \textbf{Spin-Gauge RoPE + RC-Muon} & $\mathbf{2.4051}$ & $\mathbf{-0.2508}$ & $\mathbf{-0.0044}$ & \textbf{Super-additive beyond main-effect sum ($-0.2464\text{ BPB}$)} \\
+\midrule
+Fixed $1$-Tile Control ($8\text{ KB/step}$, $400$ steps) & 1.\ Standard RoPE + NorMuon & $\mathbf{2.1124}$ & $0.0000$ & --- & EN $2.3756$ / JA $2.1275$ / Code $\mathbf{1.8340}$ \\
+Fixed $1$-Tile Control ($8\text{ KB/step}$, $400$ steps) & 2.\ Spin-Gauge + NorMuon ($-8.9\%$ FFN) & $2.1239$ & $+0.0115$ & --- & \textbf{EN $\mathbf{2.3698}$ ($-0.0058$) / JA $\mathbf{2.0934}$ ($\mathbf{-0.0341}$)} / Code $1.9085$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:synergy} reveals two key architectural insights. First, on packed and variable-rate training, Spin-Gauge RoPE and RC-Muon compose \textbf{super-additively}: on $4$-tile packed pretraining, their combined improvement ($\mathbf{-0.5166\text{ BPB}}$, reaching $2.5067$ across EN, JA, and Code, plus $2\times / 4\times / 8\times$ extrapolation of $2.4796 / 2.5704 / 3.1408$) exceeds the sum of their individual gains ($-0.0834 - 0.3972 = -0.4806\text{ BPB}$) by $\mathbf{-0.0360\text{ BPB}}$ (and super-additively at $8\times$ extrapolation: $-0.5325\text{ BPB}$ vs.\ the $-0.5283\text{ BPB}$ additive main-effect sum), because RC-Muon's coherence-gated spectral steps accelerate the learning of non-Abelian connection weights from their zero-initialized step-$0$ RoPE origin. Second, the $1$-tile small-model control transparently isolates the strict iso-parameter trade-off at $10.82\text{M}$ scale: even with an $-8.9\%$ SwiGLU FFN width deduction, Spin-Gauge RoPE outperforms Standard RoPE on English ($2.3698 < 2.3756$) and multibyte Japanese morphology ($\mathbf{2.0934 < 2.1275}$, $\mathbf{-0.0341\text{ BPB}}$), trading $+0.0745\text{ BPB}$ on memorization-heavy short-tile Code where FFN capacity dominates at $10\text{M}$ scale (an overhead fraction that shrinks below $1\%$ at $\ge 100\text{M}$ backbone widths).
+
+\takeaway{Key Geometric \& Systems Takeaway}{By trivializing $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ parallel transport into an origin-gauge push before attention and a local-frame pullback afterward, Spin-Gauge RoPE and Spin-MES-KV deliver $\mathbf{100.0\%}$ non-Abelian $S_3$ state tracking, $\mathbf{-0.2078\text{ BPB}}$ zero-shot $8\times$ length extrapolation, $\mathbf{100.0\%}$ $16\times$-compressed episodic order recall at $0\text{ B}$ extra KV-slot memory, and $\mathbf{-0.5166\text{ BPB}}$ super-additive synergy with \texttt{RC-Muon}---all inside $100\%$ unmodified FlashAttention.}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \textbf{Spin-Gauge RoPE} and \textbf{Spin-MES-KV}, demonstrating that per-token FlashAttention separability does not require Abelian positional commutativity. Factoring attention head fibers into $4\text{D}$ quaternion blocks transported by $C^\infty$ scale-equivariant $\mathrm{Spin}(4)$ Wilson lines embeds Standard RoPE exactly at initialization while unlocking path-ordered non-Abelian holonomy, zero-shot length extrapolation, order-preserving constant-memory episodic KV eviction, and super-additive convergence with continuous data-clock spectral optimization.
+
+\begin{thebibliography}{16}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\small
+\bibitem{su2021roformer}
+Jianlin Su, Yu~Lu, Shengfeng Pan, Ahmed Murtadha, Bo~Wen, and Yunfeng Liu.
+\newblock {RoFormer}: Enhanced Transformer with Rotary Position Embedding.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2104.09864}{arXiv:2104.09864}, 2021.
+
+\bibitem{dao2023flashattention2}
+Tri Dao.
+\newblock {FlashAttention-2}: Faster Attention with Better Parallelism and Work Partitioning.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, \href{https://arxiv.org/abs/2307.08691}{arXiv:2307.08691}, 2024.
+
+\bibitem{peng2023yarn}
+Bowen Peng, Jeffrey Quesnelle, Honglu Fan, and Enrico Shippole.
+\newblock {YaRN}: Efficient Context Window Extension of Large Language Models.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, \href{https://arxiv.org/pdf/2309.00071}{arXiv:2309.00071}, 2024.
+
+\bibitem{merrill2024illusion}
+William Merrill, Jackson Petty, and Ashish Sabharwal.
+\newblock The Illusion of State in State-Space Models.
+\newblock In \emph{Proceedings of the International Conference on Machine Learning (ICML)}, \href{https://arxiv.org/abs/2404.08819}{arXiv:2404.08819}, 2024.
+
+\bibitem{ostmeier2024liere}
+Sophie Ostmeier, Brian Axelrod, Maya Varma, Michael~E. Moseley, Akshay Chaudhari, and Curtis Langlotz.
+\newblock {LieRE}: Lie Rotational Positional Encodings.
+\newblock In \emph{Proceedings of the International Conference on Machine Learning (ICML)}, \href{https://arxiv.org/abs/2406.10322}{arXiv:2406.10322}, 2025.
+
+\bibitem{schenck2025string}
+Connor Schenck, Isaac Reid, Mithun~George Jacob, Alex Bewley, Joshua Ainslie, David Rendleman, Deepali Jain, Mohit Sharma, Avinava Dubey, Ayzaan Wahid, et~al.
+\newblock Learning the {RoPEs}: Better {2D} and {3D} Position Encodings with {STRING}.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2502.02562}{arXiv:2502.02562}, 2025.
+
+\bibitem{yang2025path}
+Songlin Yang et~al.
+\newblock {PaTH} Attention: Position Encoding via Accumulating Householder Transformations.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, \href{https://arxiv.org/abs/2505.16381}{arXiv:2505.16381}, 2025.
+
+\bibitem{yu2025comrope}
+Hao Yu et~al.
+\newblock {ComRoPE}: Scalable and Robust Rotary Position Embedding Parameterized by Trainable Commuting Angle Matrices.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, \href{https://arxiv.org/abs/2506.03737}{arXiv:2506.03737}, 2025.
+
+\bibitem{xiao2023streamingllm}
+Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis.
+\newblock Efficient Streaming Language Models with Attention Sinks.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, \href{https://arxiv.org/abs/2309.17453}{arXiv:2309.17453}, 2024.
+
+\bibitem{zhang2023h2o}
+Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher R\'e, Clark Barrett, Zhangyang Wang, and Beidi Chen.
+\newblock {H2O}: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, \url{https://openreview.net/forum?id=RkRrPp7GKO}, 2023.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream} v1.1: Constant-Memory Linear Sequence Modeling via Unit-Sphere Query-Aligned Key Shift (\texttt{QAKS}) and \texttt{FixedPointZCore}.
+\newblock \emph{Zenodo}, doi:10.5281/zenodo.25110505, 2026.
+
+\bibitem{mikan2026meskv}
+mikan-919.
+\newblock Minimum-Entropy Slot {KV} Eviction (\texttt{MES-KV}) for Constant-Memory Episodic Attention.
+\newblock \emph{Zenodo}, doi:10.5281/zenodo.25060605, 2026.
+
+\bibitem{mikan2026mesmoe}
+mikan-919.
+\newblock \texttt{MES-MoE}: Orthogonal Division of Labor Between Constant-Memory Episodic {NoPE} Slots and Householder Tensor-Product Recurrence.
+\newblock \emph{Zenodo}, doi:10.5281/zenodo.25129971, 2026.
+
+\bibitem{mikan2026icenet}
+mikan-919.
+\newblock {ICENet}: Iso-Information Causal Elastic Networks for Constant-Memory, {UTF-8}-Exact, and Noise-Immune Byte-Level Language Modeling.
+\newblock \emph{Zenodo}, doi:10.5281/zenodo.25142663, 2026.
+
+\bibitem{mikan2026rcmuon}
+mikan-919.
+\newblock {RC-Muon}: Rate- and Coherence-Aware Spectral Orthogonal Optimization for Dynamic-Token Foundation Models.
+\newblock \emph{Project Galois Technical Report (\texttt{galois-rs})}, December 2026.
+\end{thebibliography}
+
+\end{document}

@@ -4,15 +4,54 @@
 [![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
 [![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
-**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for strictly constant-memory ($O(1)$-state) language models. Built from scratch on `std` + `nvcc` FFI with analytic backward kernels and IEEE FP32 finite-difference rigor gates, `galois-rs` serves as the unified engine behind three standalone published preprints:
+**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for strictly constant-memory ($O(1)$-state) and dynamic-token language models. Built from scratch on `std` + `nvcc` FFI with analytic backward kernels and IEEE FP32/FP64 finite-difference rigor gates, `galois-rs` serves as the unified engine behind five standalone preprints:
 
 | Submodule | Focus & Core Mechanism | Runtime State | Verified Scale | Paper & Artifacts |
 | :--- | :--- | :---: | :---: | :--- |
+| **[V. Spin-Gauge RoPE & Spin-MES-KV](#submodule-v-spin-gauge-rope--spin-mes-kv-non-abelian-spin4-parallel-transport)** | Proper-Time $\Delta\tau_t$ + $C^\infty$ Scale-Equivariant $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ Origin-Gauge Push/Pullback Inside Unmodified FlashAttention | `0 B` extra KV-slot RAM (`8 floats`/fiber stream) | `0.43M–10.82M` ($S_3$, `8×` UTF-8 extrap, `16×` KV, `2×2` RC-Muon) | [PDF](paper/spin_rope.pdf) · [TeX](paper/spin_rope.tex) · `src/spin_rope.rs` · `kernels/spin_rope.cu` |
+| **[IV. RC-Muon](#submodule-iv-rc-muon-rate--and-coherence-aware-spectral-orthogonal-optimization)** | Continuous Data-Clock $\Delta\tau_t$ + Frobenius Drift-to-Diffusion SNR $c_{\mathrm{snr}}$ + `NS5`-Centered Alignment Gate (`0 B` extra 2D VRAM) | `0 B` extra 2D tensor VRAM (`2 scalars` in `v_row`) | `10.82M–253.7M` (Packed Dense, Masked SFT/CoT, Sparse MoE, 2-Stage) | [PDF](paper/rc_muon.pdf) · [TeX](paper/rc_muon.tex) · `src/rc_muon_bench.rs` · `kernels/core_ops.cu` |
 | **[III. ICENet](#submodule-iii-icenet-tokenizer-free-o1-byte-level-lm)** | Tokenizer-free UTF-8 DFA + MDL `ICENet-Toll` + $O(1)$ `[SWA, QAKS DTPR-H, MES-KV]` Trunk + 4-Slot Dechunking | `1.44–11.28 MiB` (`15.1×–50.4×` < BPE) | `37.5M → 260M` (`58.8 MB` EN/JA/Rust/CUDA) | [PDF](paper/icenet.pdf) · [TeX](paper/icenet.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25142663) · [Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md) |
 | **[II. MES-MoE](#submodule-ii-mes-moe-heterogeneous-kv--householder-tpr-routing)** | 4-Expert CUDA Router over `[NoPE MES-KV ×2, Pure DTPR-H ×2]` + Tied-Key Shared-Bank Looped `Z`-Core | `6.06–7.64 MB` @ `128K` | `50.7M` (`32K` prefill, `64×` extrap, $S_3$, MQAR) | [PDF](paper/mes_moe.pdf) · [TeX](paper/mes_moe.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25129971) · [Ablations](experiments/mes_moe_comparison/ABLATION_DTPR_VS_MESTPR.md) |
 | **[I. MES-KV](#submodule-i-mes-kv-explicit-softmax-eviction-slot-banks)** | Shared Query-Aligned Key-Shift + Fixed-Capacity NoPE Eviction Slot Bank + `SMEM64` Rewind Kernels | `5.00–8.00 MB` @ `128K` (`-99.8%`) | `38M` (`16×` MQAR extrap, `32K` prefill, `38M–3B` CLI) | [PDF](paper/mes_kv.pdf) · [TeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605) |
 
-All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, CUDA 13.5)** with `0%` background GPU utilization verified prior to timed runs. Licensed under **MIT OR Apache-2.0**.
+All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, Blackwell `sm_120`, CUDA 13.5)** with `0%` background GPU utilization verified prior to timed runs. Licensed under **MIT OR Apache-2.0**.
+
+---
+
+## Submodule V: Spin-Gauge RoPE & Spin-MES-KV (Non-Abelian $\mathrm{Spin}(4)$ Parallel Transport)
+
+**Spin-Gauge RoPE & Spin-MES-KV** ([`paper/spin_rope.pdf`](paper/spin_rope.pdf), `src/spin_rope.rs`, `src/backend/ops_spin.rs`, `kernels/spin_rope.cu`) demonstrates that per-token FlashAttention separability does **not** require Abelian positional commutativity ($[A_p, A_q] = 0$). Factoring each head dimension into $4\text{D}$ quaternion blocks transported by smooth $C^\infty$ scale-equivariant $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ Wilson lines $(U_{L,t}, U_{R,t})$ embeds Standard 2-plane RoPE bit-identically at step `0` (`Gate 1` max diff `< 1e-7`) while unlocking exact path-ordered non-Abelian holonomy $\Gamma_{j\to i} = \prod_{s=j+1}^i \delta q_s$ inside **100% unmodified FlashAttention** via an origin-gauge push $\tilde{Z}_t = U_{L,t} Z_t \overline{U_{R,t}}$ ($Z \in \{Q, K, V\}$) and local-frame pullback $O_i = \overline{U_{L,i}} \tilde{O}_i U_{R,i}$:
+
+- **Strict Iso-Parameter RTX 5060 Ti Benchmarks (`galois spin-rope`)**:
+  - **Non-Abelian $S_3$ Group State Tracking (`0.43M` 2L FlashAttention, trained at `T=64`, chance `16.7%`)**: Lifts accuracy from **`16.0%` → `100.0%`** in-distribution, **`15.8%` → `100.0%`** at zero-shot `2×` compositional depth (`T=128`), and **`16.4%` → `79.7%`** under zero-shot `4×` boilerplate dilution (`T=256`).
+  - **Raw UTF-8 EN+JA+Code Byte-LM & Zero-Shot `8×` Length Extrapolation (`3.541M`, `T_train=256 → T_eval=2,048`)**: Improves in-domain loss by **`-0.0572 BPB`** (`2.3543` vs. `2.4115`) and eliminates Standard RoPE's `+0.1444 BPB` extrapolation penalty, winning `8×` unseen length by **`-0.2078 BPB`** (**`2.3481` vs. `2.5559`**).
+  - **Constant-Memory `16×`-Compressed `Spin-MES-KV` (`T=128 → C=8` slots, `0 B` extra slot RAM)**: Caching origin-gauge $(\tilde{K}_j, \tilde{V}_j)$ directly inside `MES-KV` slots achieves **`100.0%` early-entity retention** alongside **`100.0%` non-Abelian $X \to Y$ vs. $Y \to X$ order recall** (vs. `50.0%` order-blind ceiling on `NoPE MES-KV`).
+  - **Super-Additive `2 × 2` Synergy with `RC-Muon` (`10.819M` 6L Dense, `-8.9%` FFN width cut for exact param parity, `3.28 MB` EN+JA+Code, zero LR retuning)**: Reaches **`2.5067 BPB`** vs. `3.0234` (`Std RoPE + NorMuon`) on 4-Tile Packed pretraining (**`-0.5166 BPB`**, **`-0.0360 BPB` super-additive extra synergy** beyond `-0.0834 - 0.3972 = -0.4806`, and `-0.5325 BPB` at `8×` extrap) and **`2.4051` vs. `2.6559` (`-0.2508 BPB`)** on Dynamic Multi-Rate schedules.
+
+```bash
+# Run all 5 Spin(4) rigor gates (step-0 RoPE, norm isometry, gauge invariance, holonomy, FP64 gradcheck) + benchmarks
+nix develop -c cargo build --release --features cuda --bin galois
+nix develop -c ./target/release/galois spin-rope
+nix develop -c ./target/release/galois spin-rope --synergy
+```
+
+---
+
+## Submodule IV: RC-Muon (Rate- and Coherence-Aware Spectral Orthogonal Optimization)
+
+**RC-Muon** ([`paper/rc_muon.pdf`](paper/rc_muon.pdf), `src/rc_muon_bench.rs`, `src/galois_flagship.rs`, `kernels/core_ops.cu`) resolves the step-index vs. data-time clock mismatch of fixed-step spectral orthogonal optimizers (`Muon` / `NorMuon`, where `NS5` normalizes away batch token volume $\|G_t\|_F$). Storing `[e_t, tau_cum]` in two trailing floats of `NorMuon`'s existing row-RMS buffer (`0 bytes` extra 2D tensor VRAM) and introducing **zero new user-tuned hyperparameters**, `RC-Muon` couples continuous per-matrix data-clock accumulation $\Delta\tau_t$, Jensen-bounded Frobenius drift-to-diffusion SNR $c_{\mathrm{snr}} \in [0, 1]$, an `NS5`-equilibrium-centered cosine alignment gate ($\cos_{\mathrm{eff}} = \cos\theta + 0.05 w_t$), and quasi-ballistic rate scaling ($\Delta\tau_t^{0.74 + 0.16 c_{\mathrm{snr}}}$):
+
+- **Verified Across Four Mainstream & Hierarchical Regimes on RTX 5060 Ti (`0` LR retuning)**:
+  1. **Non-H-Net Standard-RoPE 6L Dense (`10.82M`, `3.28 MB` EN+JA+Code)**: Degenerates cleanly to `1.00×` `NorMuon` on static 1-tile batches (`2.1140` vs. `2.1124`), while improving 4-Tile Packed pretraining by **`-0.3972 BPB`** (**`2.6262` vs. `3.0234`**, effective step multiplier `×2.81`) and Dynamic Multi-Rate `[1t, 4t, 2t, 3t]` by **`-0.2100 BPB`** (**`2.4459` vs. `2.6559`**).
+  2. **Non-H-Net Prompt-Masked Variable-Length SFT / CoT Post-Training (`10.82M`, `33.5×` active target-token swing `832..27,904 B/step`)**: Reaches **`2.4553 BPB`**, beating `NorMuon` (`2.5398`, **`-0.0845 BPB`**) and heuristic `Token-Sqrt LR` (`2.4963`, **`-0.0410 BPB`** across EN, JA, and Code).
+  3. **Non-H-Net DeepSeek-Style Shared + 8-Routed Top-1 Sparse MoE (`11.81M`, domain-burst `[1t, 3t, 2t]`)**: Per-expert independent data clocks (`Shared ×2.35`, `Routed ×0.84–×1.16`) reach **`2.9356 BPB`** vs. `1×LR NorMuon` `3.2299` (**`-0.2943 BPB`**) and prevent global `2×LR` specialist Code forgetting by **`-0.1903 BPB`** (`2.8385` vs. `3.0288`).
+  4. **2-Stage Hierarchical Dynamic-Chunking `2stage_tiny` (`66.52M`)**: Improves 1-Tile pretraining by **`-0.0729 BPB`** (`2.2056` vs. `2.2785`), 4-Tile Packed by **`-0.7770 BPB`** (**`2.3657` vs. `3.1427`**, beating `Sqrt-2×LR` `2.6698` by **`-0.3041 BPB`**), and `20s` Equal Wall-Clock Dynamic Core by **`-0.6770 BPB`** (`2.5278` vs. `3.2048`). Powers the `253.72M` asymmetric 2-stage flagship checkpoint to **`Val BPB = 1.1137`**.
+
+```bash
+# Reproduce Non-H-Net Dense, Prompt-Masked SFT/CoT, Shared+Routed Sparse MoE, and 2-Stage Multiscale RC-Muon arenas
+nix develop -c ./target/release/galois rc-muon-general
+nix develop -c ./target/release/galois flagship rc-muon-arena
+```
 
 ---
 
@@ -126,8 +165,9 @@ Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk
 
 ## Honest Limitations, Progression & Related Work Notes
 
-1. **Why MES-KV Evolved into MES-MoE and ICENet**:
-   - *Algebraic State Overwrites*: Standalone `MES-KV` blends cosine-similar slots via EMA (`9.4%–14.1%` on 6-overwrite state tracking), and adding Key-Shift to a homogeneous NoPE bank trades off 1-token atomic recall (`65.62% -> 20.70%` on Hard-MQAR). **MES-MoE** resolves both by routing atomic episodic keys to position-free `NoPE MES-KV` banks and state composition / 2-token induction to bank-free `QAKS DTPR-H` Householder tensor states (`78.32%` on $S_3$ group tracking).
+1. **Why MES-KV Evolved into MES-MoE, ICENet, RC-Muon, and Spin-MES-KV**:
+   - *Algebraic State Overwrites & Evicted-Slot Order Erasure*: Standalone `MES-KV` blends cosine-similar slots via EMA (`9.4%–14.1%` on 6-overwrite state tracking), and stripping RoPE in `NoPE MES-KV` leaves surviving episodic slots `50.0%` order-blind across evicted spans. **MES-MoE** routes atomic episodic keys to `NoPE MES-KV` and state composition to `QAKS DTPR-H` (`78.32%` on $S_3$), while **Spin-Gauge RoPE & Spin-MES-KV** push $(Q, K, V)$ into a global $\mathrm{Spin}(4)$ origin gauge frame so unmodified FlashAttention and `0 B`-overhead `Spin-MES-KV` banks reach **`100.0%` $S_3$ state tracking** and **`100.0%` non-Abelian $X \to Y$ vs. $Y \to X$ order recall** simultaneously.
+   - *Variable-Token Step-Rate Drift & Super-Additive Synergy*: Dynamic chunking (`ICENet` / 2-stage H-Net), variable-length packed/SFT batches, and sparse MoE routing induce `4×–50×` swings in active tokens per optimizer step, causing fixed-step `NorMuon` to under-step coherent signal bursts. **RC-Muon** tracks each matrix's continuous data clock and Frobenius SNR in `0 bytes` of extra 2D VRAM (`-0.3972` to `-0.7770 BPB`) and composes **super-additively** with **Spin-Gauge RoPE** (`-0.5166 BPB` combined, `-0.0360 BPB` extra synergy).
    - *Short-Window Wall-Clock Crossover at `260M`*: While **ICENet** wins `2.80 MB` Iso-Data BPB across every scale (`37.5M` `-0.1334`, `102M` `-0.1221`, `260M` `-0.0946` vs. `BPE-32K`) and wins `60s` Equal Wall-Clock at `37.5M`, short-window (`T = 1,024`) `180s` Equal Wall-Clock at `260M` still retains a narrow `+0.0171 BPB` aggregate edge for `BPE-32K` (`2.0622` vs. `246.6M ICENet-Adapt` `2.0793` at `13.0 KB/s`, though `ICENet-Adapt` already leads on English and Rust/CUDA inside `180s`). Multi-GPU scaling beyond `1B` parameters remains future work.
 2. **Related Work Attribution**:
    - Closest to **MES-KV** is **Key-Value Means (KVM)** ([arXiv:2605.09877](https://arxiv.org/abs/2605.09877)); MES-KV differs via online $\tau$-thresholded merge/insert with utility-based dynamic eviction, exact snapshot-rewind backpropagation, Shared Query-Aligned Key-Shift, and zero-shot test-time `C` expansion.
@@ -142,11 +182,20 @@ Normalizing chunk-summed attention utility (`util = 0.92 * util + udelta / chunk
 # Build unified engine (zero external Rust crate dependencies; run inside `nix develop -c` on NixOS)
 cargo build --release --features cuda
 
+# Run Submodule V (Spin-Gauge RoPE & Spin-MES-KV) and Submodule IV (RC-Muon) suites:
+./target/release/galois spin-rope
+./target/release/galois spin-rope --synergy
+./target/release/galois rc-muon-general
+./target/release/galois flagship rc-muon-arena
+
 # Run Submodule III (ICENet), Submodule II (MES-MoE), or Submodule I (MES-KV) suites directly:
 ./target/release/galois icenet verify
 ./target/release/galois mes-moe all
 ./target/release/galois mes-paper-38m
 ./target/release/galois mes-paper-extrap 38m
+
+# Launch live Galois HTTP inference & telemetry dashboard:
+./target/release/galois_serve --port 8080
 
 # Generic large-scale benchmarking (`bench`, presets: 38m, 114m, 500m, 1b, 3b on u8/u16/u32 shards)
 ./target/release/galois bench --help
@@ -162,6 +211,22 @@ cargo build --release --features cuda
 ## Citation
 
 ```bibtex
+@misc{mikan919_2026_spinrope,
+  author       = {mikan-919},
+  title        = {Spin-Gauge RoPE and Spin-MES-KV: Non-Abelian Spin(4) Fiber-Bundle Parallel Transport Inside Unmodified FlashAttention and Constant-Memory KV Caches},
+  year         = {2026},
+  howpublished = {Project Galois Technical Report (\texttt{galois-rs})},
+  url          = {https://github.com/mikan-919/galois}
+}
+
+@misc{mikan919_2026_rcmuon,
+  author       = {mikan-919},
+  title        = {RC-Muon: Rate- and Coherence-Aware Spectral Orthogonal Optimization for Dynamic-Token Foundation Models},
+  year         = {2026},
+  howpublished = {Project Galois Technical Report (\texttt{galois-rs})},
+  url          = {https://github.com/mikan-919/galois}
+}
+
 @misc{mikan919_2026_icenet,
   author       = {mikan-919},
   title        = {ICENet: Iso-Information Causal Elastic Networks for Constant-Memory, UTF-8-Exact, and Noise-Immune Byte-Level Language Modeling},

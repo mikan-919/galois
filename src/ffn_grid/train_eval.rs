@@ -349,7 +349,15 @@ impl FfnGridTrainer {
             refs.push(&g.v_res_alpha); refs.push(&g.out_proj_w); refs.push(&g.norm2);
             if b.attn_kind != AttnKind::FullCausal { refs.push(&g.gate_loc_w); refs.push(&g.gate_glb_w); }
             if (b.attn_kind == AttnKind::MesKv || b.attn_kind == AttnKind::Gdn) && !b.swa_only { refs.push(&g.beta_w); refs.push(&g.shift_w); }
-            if b.attn_kind == AttnKind::Gdn && !b.swa_only { refs.push(&g.gdn_b_a); refs.push(&g.gdn_b_b); refs.push(&g.gdn_norm); }
+            if b.attn_kind == AttnKind::Gdn && !b.swa_only {
+                refs.push(&g.gdn_b_a); refs.push(&g.gdn_b_b); refs.push(&g.gdn_norm);
+                if b.gdn_short_conv && b.gdn_conv_q.len() > 1 {
+                    refs.push(&g.gdn_conv_q); refs.push(&g.gdn_conv_k); refs.push(&g.gdn_conv_v);
+                }
+                if b.gdn_ks_w.len() > 1 {
+                    refs.push(&g.gdn_ks_w);
+                }
+            }
             if b.global_key_shift && b.ks_w.len() > 1 { refs.push(&g.ks_w); }
             if b.attn_kind == AttnKind::LiftingDsca { refs.push(&g.lift_w); refs.push(&g.lift_pos); refs.push(&g.lift_gamma); }
             if b.spec.dense_w > 0 || b.spec.looped_w > 0 || b.spec.clifford_w > 0 { refs.push(&g.w1); refs.push(&g.w2); }

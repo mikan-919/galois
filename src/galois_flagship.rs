@@ -784,7 +784,7 @@ impl Opt2D {
         let m_words = if m_is_bf16 { (rows * cols + 1) / 2 } else { rows * cols };
         Self {
             m: Buf::zeros(m_words),
-            v: Buf::zeros(if use_normuon { rows } else { rows * cols }),
+            v: Buf::zeros(if use_normuon { rows + 2 } else { rows * cols }),
             rows,
             cols,
             use_normuon,
@@ -3262,7 +3262,11 @@ impl FlagshipOptScratch {
     }
 
     fn push_local(&mut self, o: &mut LocalOpt, b: &mut LocalBlock, g: &LocalGrads, lr: f32, wd: f32) {
-        let swa_lr = lr * 2.0;
+        self.push_local_ex(o, b, g, lr, lr, wd);
+    }
+
+    fn push_local_ex(&mut self, o: &mut LocalOpt, b: &mut LocalBlock, g: &LocalGrads, lr: f32, ffn_lr: f32, wd: f32) {
+        let swa_lr = (lr * 2.0).max(ffn_lr);
         self.push_1d(&mut o.norm1, &mut b.norm1, &g.norm1, lr, 0.0, 0);
         self.push_2d(&mut o.qkv_w, &mut b.qkv_w, &g.qkv_w, swa_lr, wd, 0);
         self.push_1d(&mut o.q_norm, &mut b.q_norm, &g.q_norm, lr, 0.0, 0);
@@ -3272,9 +3276,9 @@ impl FlagshipOptScratch {
         self.push_2d(&mut o.out_proj_w, &mut b.out_proj_w, &g.out_proj_w, swa_lr, wd, 0);
         self.push_1d(&mut o.canon_w, &mut b.canon_w, &g.canon_w, lr * 2.0, 0.0, 0);
         self.push_1d(&mut o.norm2, &mut b.norm2, &g.norm2, lr, 0.0, 0);
-        self.push_2d(&mut o.w1, &mut b.w1, &g.w1, lr, wd, 0);
-        self.push_2d(&mut o.w2, &mut b.w2, &g.w2, lr, wd, 0);
-        self.push_2d(&mut o.engram_proj, &mut b.engram_proj, &g.engram_proj, lr, wd, 0);
+        self.push_2d(&mut o.w1, &mut b.w1, &g.w1, ffn_lr, wd, 0);
+        self.push_2d(&mut o.w2, &mut b.w2, &g.w2, ffn_lr, wd, 0);
+        self.push_2d(&mut o.engram_proj, &mut b.engram_proj, &g.engram_proj, ffn_lr, wd, 0);
         self.push_1d(&mut o.engram_gate, &mut b.engram_gate, &g.engram_gate, lr, 0.0, 0);
     }
 
@@ -3348,6 +3352,11 @@ pub struct FlagshipTrainer {
     pub last_c2_bytes: f32,
     pub last_m2_step: usize,
     pub last_core_tokens: usize,
+    pub rc_muon: bool,
+    pub ref_step_bytes: usize,
+    pub last_step_bytes: usize,
+    pub tau_data_cum: f64,
+    pub last_rc_telem: (f32, f32, f32),
     last_did_route1_sup: bool,
     last_did_route2_sup: bool,
     bf16_heavy_g: bool,
@@ -3540,6 +3549,11 @@ impl FlagshipTrainer {
             last_c2_bytes: 15.0,
             last_m2_step: 64,
             last_core_tokens: 256,
+            rc_muon: false,
+            ref_step_bytes: 8192,
+            last_step_bytes: 8192,
+            tau_data_cum: 0.0,
+            last_rc_telem: (1.0, 0.0, 0.0),
             last_did_route1_sup: false,
             last_did_route2_sup: false,
             bf16_heavy_g,
@@ -3568,6 +3582,11 @@ impl FlagshipTrainer {
             #[cfg(feature = "cuda")]
             opt_scratch: FlagshipOptScratch::default(),
         }
+    }
+
+    pub fn enable_rc_muon(&mut self, ref_step_bytes: usize) {
+        self.rc_muon = true;
+        self.ref_step_bytes = ref_step_bytes.max(1);
     }
 
     pub fn zero_grad(&mut self) {
@@ -3700,6 +3719,7 @@ impl FlagshipTrainer {
                     defer_loss_read,
                 );
             }
+            self.last_step_bytes = n_tiles.max(1) * tr;
             return tot;
         }
 
@@ -3709,6 +3729,7 @@ impl FlagshipTrainer {
             let tile_rows = b_tile * seq_len;
             let b_super = n_tiles * b_tile;
             let total_rows = b_super * seq_len;
+            self.last_step_bytes = total_rows;
             let dl = self.model.cfg.d_local;
             let ds1 = self.model.cfg.d_stage1();
             let dt = self.model.cfg.d_trunk;
@@ -4616,6 +4637,7 @@ impl FlagshipTrainer {
     ) -> f32 {
         self.sync_gpu_routers();
         let rows = batch * seq_len;
+        self.last_step_bytes = rows;
         let dl = self.model.cfg.d_local;
         let ds1 = self.model.cfg.d_stage1();
         let dt = self.model.cfg.d_trunk;
@@ -5204,6 +5226,20 @@ impl FlagshipTrainer {
         let s = self.step;
         self.model.sync_and_update_moe_balances();
 
+        let (dtau, psi_0, psi_1) = if self.rc_muon {
+            let dt = ((self.last_step_bytes.max(1) as f32) / (self.ref_step_bytes.max(1) as f32)).clamp(0.25, 16.0);
+            self.tau_data_cum += dt as f64;
+            let c1 = self.last_c1_bytes.clamp(1.0, 32.0);
+            let c2 = if self.model.cfg.is_multiscale() { self.last_c2_bytes.clamp(c1, 64.0) } else { c1 };
+            let p1 = if self.model.cfg.is_multiscale() { (c2 / c1).powf(0.22).clamp(1.0, 1.35) } else { 1.0 };
+            let p0 = c2.powf(0.16).clamp(1.0, 1.45);
+            (dt, p0, p1)
+        } else {
+            (1.0f32, 1.0f32, 1.0f32)
+        };
+        let lr_s0_ffn = lr * psi_0;
+        let lr_s1_mid = lr * psi_1;
+
         #[cfg(feature = "cuda")]
         {
             self.opt_scratch.clear_step();
@@ -5277,7 +5313,7 @@ impl FlagshipTrainer {
             for i in 0..self.model.span2_tables.len() {
                 sc.push_1d(&mut self.o_span2[i], &mut self.model.span2_tables[i], &self.g_span2_tables[i], lr * 3.5, 0.005, 0);
             }
-            sc.push_local(&mut self.o_enc, &mut self.model.enc_block, &self.g_enc, lr, wd);
+            sc.push_local_ex(&mut self.o_enc, &mut self.model.enc_block, &self.g_enc, lr, lr_s0_ffn, wd);
 
             if self.decouple_aux_opt {
                 let lr_aux = (lr * 4.0).max(2.0e-3);
@@ -5292,15 +5328,15 @@ impl FlagshipTrainer {
             }
 
             let gh = self.bf16_heavy_g;
-            sc.push_2d(&mut self.o_w_span_proj, &mut self.model.w_span_proj, &self.g_w_span_proj, lr, wd, 0);
+            sc.push_2d(&mut self.o_w_span_proj, &mut self.model.w_span_proj, &self.g_w_span_proj, lr_s0_ffn, wd, 0);
             sc.push_1d(&mut self.o_span_gate, &mut self.model.span_gate, &self.g_span_gate, lr, 0.0, 0);
             sc.push_1d(&mut self.o_pool_norm, &mut self.model.pool_norm, &self.g_pool_norm, lr, 0.0, 0);
             sc.push_1d(&mut self.o_pool_scale, &mut self.model.pool_scale, &self.g_pool_scale, lr, 0.0, 0);
-            sc.push_2d_ex(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr, wd, 0, gh);
+            sc.push_2d_ex(&mut self.o_w_up, &mut self.model.w_up, &self.g_w_up, lr_s0_ffn, wd, 0, gh);
 
             if self.model.cfg.is_multiscale() {
                 for i in 0..self.model.mid_enc_blocks.len() {
-                    sc.push_trunk(&mut self.o_mid_enc[i], &mut self.model.mid_enc_blocks[i], &self.g_mid_enc[i], lr, wd);
+                    sc.push_trunk(&mut self.o_mid_enc[i], &mut self.model.mid_enc_blocks[i], &self.g_mid_enc[i], lr_s1_mid, wd);
                 }
                 if self.last_did_route2_sup {
                     sc.push_1d(
@@ -5320,56 +5356,56 @@ impl FlagshipTrainer {
                     self.o_w_span2_proj.as_mut().unwrap(),
                     self.model.w_span2_proj.as_mut().unwrap(),
                     self.g_w_span2_proj.as_ref().unwrap(),
-                    lr, wd, 0,
+                    lr_s1_mid, wd, 0,
                 );
                 sc.push_1d(
                     self.o_span2_gate.as_mut().unwrap(),
                     self.model.span2_gate.as_mut().unwrap(),
                     self.g_span2_gate.as_ref().unwrap(),
-                    lr, 0.0, 0,
+                    lr_s1_mid, 0.0, 0,
                 );
                 sc.push_1d(
                     self.o_pool2_norm.as_mut().unwrap(),
                     self.model.pool2_norm.as_mut().unwrap(),
                     self.g_pool2_norm.as_ref().unwrap(),
-                    lr, 0.0, 0,
+                    lr_s1_mid, 0.0, 0,
                 );
                 sc.push_1d(
                     self.o_pool2_scale.as_mut().unwrap(),
                     self.model.pool2_scale.as_mut().unwrap(),
                     self.g_pool2_scale.as_ref().unwrap(),
-                    lr, 0.0, 0,
+                    lr_s1_mid, 0.0, 0,
                 );
                 sc.push_2d_ex(
                     self.o_w_up2.as_mut().unwrap(),
                     self.model.w_up2.as_mut().unwrap(),
                     self.g_w_up2.as_ref().unwrap(),
-                    lr, wd, 0, gh,
+                    lr_s1_mid, wd, 0, gh,
                 );
                 sc.push_2d_ex(
                     self.o_w_down2.as_mut().unwrap(),
                     self.model.w_down2.as_mut().unwrap(),
                     self.g_w_down2.as_ref().unwrap(),
-                    lr, wd, 0, gh,
+                    lr_s1_mid, wd, 0, gh,
                 );
                 sc.push_1d(
                     self.o_coarse_scale2.as_mut().unwrap(),
                     self.model.coarse_scale2.as_mut().unwrap(),
                     self.g_coarse_scale2.as_ref().unwrap(),
-                    lr, 0.0, 0,
+                    lr_s1_mid, 0.0, 0,
                 );
                 sc.push_1d(
                     self.o_chunk2_pos_emb.as_mut().unwrap(),
                     self.model.chunk2_pos_emb.as_mut().unwrap(),
                     self.g_chunk2_pos_emb.as_ref().unwrap(),
-                    lr * 2.0, 0.0, 0,
+                    lr_s1_mid * 2.0, 0.0, 0,
                 );
                 for i in 0..self.model.mid_dec_blocks.len() {
-                    sc.push_trunk(&mut self.o_mid_dec[i], &mut self.model.mid_dec_blocks[i], &self.g_mid_dec[i], lr, wd);
+                    sc.push_trunk(&mut self.o_mid_dec[i], &mut self.model.mid_dec_blocks[i], &self.g_mid_dec[i], lr_s1_mid, wd);
                 }
             }
 
-            sc.push_2d_ex(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr, wd, 0, gh);
+            sc.push_2d_ex(&mut self.o_w_down, &mut self.model.w_down, &self.g_w_down, lr_s0_ffn, wd, 0, gh);
             sc.push_1d(&mut self.o_coarse_scale, &mut self.model.coarse_scale, &self.g_coarse_scale, lr, 0.0, 0);
             sc.push_1d(&mut self.o_chunk_pos_emb, &mut self.model.chunk_pos_emb, &self.g_chunk_pos_emb, lr * 2.0, 0.0, 0);
 
@@ -5377,43 +5413,100 @@ impl FlagshipTrainer {
                 sc.push_trunk(&mut self.o_trunk[i], &mut self.model.trunk_blocks[i], &self.g_trunk[i], lr, wd);
             }
             for i in 0..self.model.dec_blocks.len() {
-                sc.push_local(&mut self.o_dec[i], &mut self.model.dec_blocks[i], &self.g_dec[i], lr, wd);
+                sc.push_local_ex(&mut self.o_dec[i], &mut self.model.dec_blocks[i], &self.g_dec[i], lr, lr_s0_ffn, wd);
             }
-            sc.push_2d(&mut self.o_out_engram_proj, &mut self.model.out_engram_proj, &self.g_out_engram_proj, lr, wd, 0);
+            sc.push_2d(&mut self.o_out_engram_proj, &mut self.model.out_engram_proj, &self.g_out_engram_proj, lr_s0_ffn, wd, 0);
             sc.push_1d(&mut self.o_out_engram_gate, &mut self.model.out_engram_gate, &self.g_out_engram_gate, lr, 0.0, 0);
             sc.push_1d(&mut self.o_norm_f, &mut self.model.norm_f, &self.g_norm_f, lr, 0.0, 0);
             sc.push_2d(&mut self.o_lm_head, &mut self.model.lm_head, &self.g_lm_head, lr * 2.0, wd, 0);
 
-            backend::multi_adamw_clipped(
-                &sc.adam_descs,
-                norm_sq_dev,
-                0.9,
-                0.95,
-                1e-8,
-                s,
-                grad_scale,
-                max_grad_norm,
-                AUX_LOSS_WEIGHT,
-                1.0,
-            );
-            for grp in &sc.nm_groups {
-                if !grp.p_ptrs.is_empty() {
-                    backend::normuon_step_batched_clipped_ex(
-                        &grp.p_ptrs,
-                        &grp.g_ptrs,
-                        &grp.m_ptrs,
-                        &grp.v_ptrs,
-                        grp.rows,
-                        grp.cols,
-                        grp.lr,
-                        grp.wd,
-                        s,
-                        norm_sq_dev,
-                        grad_scale,
-                        max_grad_norm,
-                        grp.g_is_bf16,
-                        grp.m_is_bf16,
-                    );
+            if self.rc_muon {
+                let lr_dt = dtau.powf(0.68);
+                for d in &mut sc.adam_descs {
+                    if d.use_aux_norm == 0 {
+                        // Quasi-ballistic EMA step scaling + exact data-clock invariant decoupled weight decay
+                        let wd_orig = d.wd;
+                        d.lr *= lr_dt;
+                        if wd_orig > 0.0 {
+                            d.wd = wd_orig * (dtau / lr_dt);
+                        }
+                    }
+                }
+                let b1_adam = 0.90f32.powf(dtau).clamp(0.45, 0.95);
+                let b2_adam = 0.95f32.powf(dtau).clamp(0.55, 0.995);
+                let bc1_adam = (1.0 - 0.90f64.powf(self.tau_data_cum)).max(1e-6) as f32;
+                let bc2_adam = (1.0 - 0.95f64.powf(self.tau_data_cum)).max(1e-6) as f32;
+                backend::multi_adamw_clipped_bc(
+                    &sc.adam_descs,
+                    norm_sq_dev,
+                    b1_adam,
+                    b2_adam,
+                    1e-8,
+                    bc1_adam,
+                    bc2_adam,
+                    grad_scale,
+                    max_grad_norm,
+                    AUX_LOSS_WEIGHT,
+                    1.0,
+                );
+                backend::rc_muon_reset_telemetry();
+                let wd_base_nm_lr = lr * 6.0;
+                for grp in &sc.nm_groups {
+                    if !grp.p_ptrs.is_empty() {
+                        backend::rc_muon_step_batched_clipped_ex(
+                            &grp.p_ptrs,
+                            &grp.g_ptrs,
+                            &grp.m_ptrs,
+                            &grp.v_ptrs,
+                            grp.rows,
+                            grp.cols,
+                            grp.lr,
+                            wd_base_nm_lr,
+                            grp.wd,
+                            dtau,
+                            norm_sq_dev,
+                            grad_scale,
+                            max_grad_norm,
+                            grp.g_is_bf16,
+                            grp.m_is_bf16,
+                        );
+                    }
+                }
+                if read_gnorm {
+                    self.last_rc_telem = backend::rc_muon_read_telemetry();
+                }
+            } else {
+                backend::multi_adamw_clipped(
+                    &sc.adam_descs,
+                    norm_sq_dev,
+                    0.9,
+                    0.95,
+                    1e-8,
+                    s,
+                    grad_scale,
+                    max_grad_norm,
+                    AUX_LOSS_WEIGHT,
+                    1.0,
+                );
+                for grp in &sc.nm_groups {
+                    if !grp.p_ptrs.is_empty() {
+                        backend::normuon_step_batched_clipped_ex(
+                            &grp.p_ptrs,
+                            &grp.g_ptrs,
+                            &grp.m_ptrs,
+                            &grp.v_ptrs,
+                            grp.rows,
+                            grp.cols,
+                            grp.lr,
+                            grp.wd,
+                            s,
+                            norm_sq_dev,
+                            grad_scale,
+                            max_grad_norm,
+                            grp.g_is_bf16,
+                            grp.m_is_bf16,
+                        );
+                    }
                 }
             }
             backend::invalidate_multi_w_cache();
@@ -8045,10 +8138,24 @@ pub fn run_pretrain(args: &[String]) {
     let mut en_path = format!("{}/.hyph/data/train.bin", home_dir);
     let val_en_path = format!("{}/.hyph/data/val.bin", home_dir);
     let mut eval_every_s = 120.0f64;
+    let mut use_rc_muon = false;
+    let mut ref_bytes_opt: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--opt" if i + 1 < args.len() => {
+                use_rc_muon = matches!(args[i + 1].as_str(), "rc-muon" | "rc_muon" | "rcmuon" | "rc");
+                i += 2;
+            }
+            "--rc-muon" => {
+                use_rc_muon = true;
+                i += 1;
+            }
+            "--ref-bytes" if i + 1 < args.len() => {
+                ref_bytes_opt = Some(args[i + 1].parse().unwrap_or(8192).max(256));
+                i += 2;
+            }
             "--tier" if i + 1 < args.len() => {
                 tier = args[i + 1].clone();
                 ckpt_dir = format!("checkpoints_flagship/{}", tier);
@@ -8139,6 +8246,11 @@ pub fn run_pretrain(args: &[String]) {
     let state_mib = model.cfg.constant_state_bytes() as f64 / (1024.0 * 1024.0);
     let mut tr = FlagshipTrainer::new(model, true, use_ckpt);
     tr.step = start_step;
+    if use_rc_muon {
+        let ref_b = ref_bytes_opt.unwrap_or(batch * seq);
+        tr.enable_rc_muon(ref_b);
+        println!("  [Optimizer] RC-Muon enabled (Rate- & Coherence-Aware Spectral Update, ref_step_bytes={} B)", ref_b);
+    }
 
     let mut en_disk = DiskStreamSource::open(&en_path);
     let mut ja_disk = DiskStreamSource::open("data/flagship/ja_train.utf8");
@@ -8301,11 +8413,17 @@ pub fn run_pretrain(args: &[String]) {
             } else {
                 format!("chunk={:.2}B ({}t M1={})", tr.last_c1_bytes, n_tiles, tr.last_core_tokens)
             };
+            let rc_str = if tr.rc_muon {
+                let (rm, rsnr, rcos) = tr.last_rc_telem;
+                format!(" | RC=[x{:.2} snr={:.2} cos={:+.2}]", rm, rsnr, rcos)
+            } else {
+                String::new()
+            };
             println!(
-                "  [step {:>5} | {:>5.1}m | {:>6.1} MB | {:>5.1} KB/s] train_bpb={:.4} (ema={:.4}) | lr={:.2e} gn={:.2} | {} | MoE=[KV {:.0}/{:.0}% TPR {:.0}/{:.0}%]",
+                "  [step {:>5} | {:>5.1}m | {:>6.1} MB | {:>5.1} KB/s] train_bpb={:.4} (ema={:.4}) | lr={:.2e} gn={:.2} | {} | MoE=[KV {:.0}/{:.0}% TPR {:.0}/{:.0}%]{}",
                 tr.step, now_s / 60.0, bytes_processed as f64 / 1e6, kb_s,
                 train_bpb, ema_bpb, cur_lr, gnorm, chunk_str,
-                gates[0] * 100.0, gates[1] * 100.0, gates[2] * 100.0, gates[3] * 100.0
+                gates[0] * 100.0, gates[1] * 100.0, gates[2] * 100.0, gates[3] * 100.0, rc_str
             );
             let _ = io::stdout().flush();
             last_print_t = now_s;
@@ -9228,6 +9346,269 @@ pub fn run_shift_bench(args: &[String]) {
     println!("==========================================================================================");
 }
 
+pub fn run_rc_muon_arena(args: &[String]) {
+    let mut tier = String::from("2stage_tiny");
+    let mut total_tiles = 400usize; // 400 tiles * 8192 B = 3.28 MB exact Iso-Byte stream
+    let mut batch = 8usize;
+    let mut seq = 1024usize;
+    let mut base_lr = 4.2e-4f32;
+    let mut wall_secs = 20.0f64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier" if i + 1 < args.len() => { tier = args[i + 1].clone(); i += 2; }
+            "--tiles" if i + 1 < args.len() => { total_tiles = (args[i + 1].parse().unwrap_or(400) / 4 * 4).max(16); i += 2; }
+            "--batch" if i + 1 < args.len() => { batch = args[i + 1].parse().unwrap_or(8).max(1); i += 2; }
+            "--seq" if i + 1 < args.len() => { seq = args[i + 1].parse().unwrap_or(1024).max(64); i += 2; }
+            "--lr" if i + 1 < args.len() => { base_lr = args[i + 1].parse().unwrap_or(4.2e-4); i += 2; }
+            "--wall-secs" if i + 1 < args.len() => { wall_secs = args[i + 1].parse().unwrap_or(20.0); i += 2; }
+            _ => { i += 1; }
+        }
+    }
+
+    let home_dir = std::env::var("HOME").unwrap_or_else(|_| String::from("."));
+    let en_path = format!("{}/.hyph/data/train.bin", home_dir);
+    let val_en_path = format!("{}/.hyph/data/val.bin", home_dir);
+    let mut en_disk = DiskStreamSource::open(&en_path);
+    let mut ja_disk = DiskStreamSource::open("data/flagship/ja_train.utf8");
+    let mut cd_disk = DiskStreamSource::open("data/flagship/code_train.utf8");
+    let ja_mem = if ja_disk.is_none() { load_ja_fallback() } else { Vec::new() };
+    let cd_mem = if cd_disk.is_none() { load_code_corpus(false) } else { Vec::new() };
+    let en_val = {
+        let mut v = vec![0u8; 512 * 1024];
+        if let Ok(mut f) = File::open(&val_en_path) {
+            let n = f.read(&mut v).unwrap_or(0);
+            v.truncate(n);
+        }
+        if v.len() < 16384 {
+            v = "Constant-memory language modeling on raw UTF-8 bytes without BPE tokenization.\n".repeat(512).into_bytes();
+        }
+        v
+    };
+    let ja_val = load_ja_val_fallback();
+    let cd_val = load_code_corpus(true);
+
+    let cfg = FlagshipConfig::from_tier(&tier);
+    let m0 = FlagshipModel::new(cfg.clone(), 42);
+    let n_params = m0.num_params();
+    drop(m0);
+    let tile_rows = batch * seq;
+    let total_bytes = total_tiles * tile_rows;
+
+    println!("==========================================================================================");
+    println!(
+        "  RC-MUON VERIFICATION & A/B ARENA | Tier={} ({:.2}M params, Multiscale={})",
+        cfg.tier_name, n_params as f64 / 1e6, cfg.is_multiscale()
+    );
+    println!(
+        "  Tile={}x{} ({} B) | Iso-Byte Stream={} tiles ({:.2} MB) | Base LR={:.2e} | WallClk={:.0}s",
+        batch, seq, tile_rows, total_tiles, total_bytes as f64 / 1e6, base_lr, wall_secs
+    );
+    println!("==========================================================================================");
+
+    // Pre-sample deterministic tile stream so 1-Tile and 4-Tile models consume the EXACT same bytes
+    let mut rng_data = Rng::new(20261214);
+    let mut stream_x = vec![0usize; total_bytes];
+    let mut stream_y = vec![0usize; total_bytes];
+    for g_bi in 0..(total_tiles * batch) {
+        let pick = (rng_data.next_u64() % 100) as usize;
+        let dx = &mut stream_x[g_bi * seq..(g_bi + 1) * seq];
+        let dy = &mut stream_y[g_bi * seq..(g_bi + 1) * seq];
+        if pick < 40 {
+            if let Some(ref mut d) = en_disk { d.sample_utf8_window(seq + 1, &mut rng_data, dx, dy); }
+            else { sample_mem_window(&en_val, seq, &mut rng_data, dx, dy); }
+        } else if pick < 75 {
+            if let Some(ref mut d) = ja_disk { d.sample_utf8_window(seq + 1, &mut rng_data, dx, dy); }
+            else { sample_mem_window(&ja_mem, seq, &mut rng_data, dx, dy); }
+        } else if let Some(ref mut d) = cd_disk {
+            d.sample_utf8_window(seq + 1, &mut rng_data, dx, dy);
+        } else {
+            sample_mem_window(&cd_mem, seq, &mut rng_data, dx, dy);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 1: Mathematical & Dynamic Tile-Switching Rigor Check (`1t -> 4t -> 2t -> 3t`)
+    // -------------------------------------------------------------------------
+    {
+        let mut tr = FlagshipTrainer::new(FlagshipModel::new(cfg.clone(), 42), true, true);
+        tr.enable_rc_muon(tile_rows);
+        let schedule = [1usize, 4, 2, 3, 4, 1];
+        let mut cur_off = 0usize;
+        for (si, &nt) in schedule.iter().enumerate() {
+            let sr = nt * tile_rows;
+            tr.zero_grad();
+            backend::fast_loss_reset();
+            let sl = tr.forward_backward_tiled_core(
+                &stream_x[cur_off..cur_off + sr],
+                &stream_y[cur_off..cur_off + sr],
+                nt, batch, seq, 1.0, true, false,
+            );
+            let gn = tr.step_opt_ex(base_lr, 0.05, 1.0, 1.0, true);
+            let loss_v = if cfg!(feature = "cuda") { backend::fast_loss_read() } else { sl };
+            let (rm, rsnr, rcos) = tr.last_rc_telem;
+            assert!(loss_v.is_finite() && gn.is_finite() && rm.is_finite(), "RC-Muon non-finite at step {}", si);
+            assert!((0.0..=1.0001).contains(&rsnr), "RC-Muon c_snr out of [0,1]: {}", rsnr);
+            assert!((-1.0001..=1.0001).contains(&rcos), "RC-Muon cos out of [-1,1]: {}", rcos);
+            cur_off += sr;
+        }
+        println!(
+            "  [Gate 1 PASS] Dynamic Tile-Switching (1t->4t->2t->3t->4t->1t) finite & convexity-bounded | tau_cum={:.1}",
+            tr.tau_data_cum
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 2: Iso-Byte Tile-Invariance & Convergence Arena (Identical Seed & Exact Same Byte Stream)
+    // -------------------------------------------------------------------------
+    println!("\n  --- Gate 2: Iso-Byte Convergence Arena ({:.2} MB exact shared byte stream, seed=42) ---", total_bytes as f64 / 1e6);
+    struct Variant {
+        name: &'static str,
+        n_tiles: usize,
+        use_rc: bool,
+        lr_mult: f32,
+    }
+    let variants = [
+        Variant { name: "1. NorMuon (1-Tile, 8KB/step)       ", n_tiles: 1, use_rc: false, lr_mult: 1.0 },
+        Variant { name: "2. NorMuon (4-Tile, 32KB/step, 1xLR)", n_tiles: 4, use_rc: false, lr_mult: 1.0 },
+        Variant { name: "3. NorMuon (4-Tile, Sqrt-2xLR)      ", n_tiles: 4, use_rc: false, lr_mult: 2.0 },
+        Variant { name: "4. RC-Muon (1-Tile, 8KB/step)       ", n_tiles: 1, use_rc: true,  lr_mult: 1.0 },
+        Variant { name: "5. RC-Muon (4-Tile, 32KB/step, 1xLR)", n_tiles: 4, use_rc: true,  lr_mult: 1.0 },
+    ];
+
+    for v in &variants {
+        let mut tr = FlagshipTrainer::new(FlagshipModel::new(cfg.clone(), 42), true, true);
+        if v.use_rc {
+            tr.enable_rc_muon(tile_rows);
+        }
+        let n_steps = total_tiles / v.n_tiles;
+        let step_bytes = v.n_tiles * tile_rows;
+        backend::sync();
+        let t0 = Instant::now();
+        let mut mid_bpb = 0.0f64;
+        for st in 0..n_steps {
+            let frac = (st as f64) / (n_steps.max(1) as f64);
+            tr.toll_warmup_frac = frac as f32;
+            let cur_lr = cosine_wsd_lr(frac, base_lr * v.lr_mult);
+            let off = st * step_bytes;
+            tr.zero_grad();
+            backend::fast_loss_reset();
+            let _ = tr.forward_backward_tiled_core(
+                &stream_x[off..off + step_bytes],
+                &stream_y[off..off + step_bytes],
+                v.n_tiles, batch, seq, 1.0, true, true,
+            );
+            let read_stat = st + 1 == n_steps || st + 1 == n_steps / 2;
+            let _ = tr.step_opt_ex(cur_lr, 0.05, 1.0, 1.0, read_stat);
+            if st + 1 == n_steps / 2 {
+                tr.sync_gpu_routers();
+                backend::sync();
+                let e_en = eval_domain_bpb(&tr.model, &en_val, 4, 1024);
+                let e_ja = eval_domain_bpb(&tr.model, &ja_val, 4, 1024);
+                let e_cd = eval_domain_bpb(&tr.model, &cd_val, 3, 1024);
+                mid_bpb = 0.40 * e_en + 0.35 * e_ja + 0.25 * e_cd;
+            }
+        }
+        tr.sync_gpu_routers();
+        backend::sync();
+        let dt = t0.elapsed().as_secs_f64();
+        let kb_s = (total_bytes as f64 / 1024.0) / dt.max(1e-6);
+        let bpb_en = eval_domain_bpb(&tr.model, &en_val, 6, 1024);
+        let bpb_ja = eval_domain_bpb(&tr.model, &ja_val, 6, 1024);
+        let bpb_cd = eval_domain_bpb(&tr.model, &cd_val, 4, 1024);
+        let bpb_all = 0.40 * bpb_en + 0.35 * bpb_ja + 0.25 * bpb_cd;
+        let rc_note = if v.use_rc {
+            let (rm, rsnr, rcos) = tr.last_rc_telem;
+            format!(" | RC=[x{:.2} snr={:.2} cos={:+.2}]", rm, rsnr, rcos)
+        } else {
+            String::new()
+        };
+        println!(
+            "  {} | steps={:>3} | {:>5.1} KB/s | @50%={:.4} -> Final Val={:.4} (EN={:.4} JA={:.4} Code={:.4}){}",
+            v.name, n_steps, kb_s, mid_bpb, bpb_all, bpb_en, bpb_ja, bpb_cd, rc_note
+        );
+        let _ = io::stdout().flush();
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 3: Equal Wall-Clock Dynamic Tiled-Core Arena (`wall_secs` each, TargetCoreTokens=2048)
+    // -------------------------------------------------------------------------
+    if wall_secs > 1.0 {
+        println!("\n  --- Gate 3: Equal Wall-Clock Dynamic Tiled-Core Showdown ({:.1}s each, TargetCoreTokens=2048) ---", wall_secs);
+        for &(label, use_rc) in &[
+            ("Baseline NorMuon (Dynamic Tiled Core)", false),
+            ("RC-Muon          (Dynamic Tiled Core)", true),
+        ] {
+            let mut tr = FlagshipTrainer::new(FlagshipModel::new(cfg.clone(), 42), true, true);
+            if use_rc {
+                tr.enable_rc_muon(tile_rows);
+            }
+            let max_tiles = 6usize;
+            let core_tokens = 2048usize;
+            let mut rng = Rng::new(77777);
+            let mut x_all = vec![0usize; max_tiles * tile_rows];
+            let mut y_all = vec![0usize; max_tiles * tile_rows];
+            let mut ema_cb = if cfg.is_multiscale() { 9.0f32 } else { 3.0f32 };
+            let mut locked_tiles = 0usize;
+            let mut bytes_seen = 0u64;
+            backend::sync();
+            let t0 = Instant::now();
+            loop {
+                let el = t0.elapsed().as_secs_f64();
+                if el >= wall_secs {
+                    break;
+                }
+                let frac = (el / wall_secs).clamp(0.0, 1.0);
+                tr.toll_warmup_frac = frac as f32;
+                let cur_lr = cosine_wsd_lr(frac, base_lr);
+                let est_core_per_tile = ((tile_rows as f32) / ema_cb.max(1.0)).max(1.0);
+                let raw_t = (((core_tokens as f32) / est_core_per_tile).round() as usize).clamp(1, max_tiles);
+                if locked_tiles == 0 {
+                    locked_tiles = raw_t;
+                } else {
+                    let cur_est = (locked_tiles as f32) * est_core_per_tile;
+                    if cur_est < (core_tokens as f32) * 0.80 || cur_est > (core_tokens as f32) * 1.25 {
+                        locked_tiles = raw_t;
+                    }
+                }
+                let n_tiles = locked_tiles;
+                let n_seqs = n_tiles * batch;
+                let step_rows = n_tiles * tile_rows;
+                for g_bi in 0..n_seqs {
+                    let base_tile = ((rng.next_u64() as usize) % (total_tiles * batch)) * seq;
+                    x_all[g_bi * seq..(g_bi + 1) * seq].copy_from_slice(&stream_x[base_tile..base_tile + seq]);
+                    y_all[g_bi * seq..(g_bi + 1) * seq].copy_from_slice(&stream_y[base_tile..base_tile + seq]);
+                }
+                tr.zero_grad();
+                backend::fast_loss_reset();
+                let _ = tr.forward_backward_tiled_core(
+                    &x_all[..step_rows], &y_all[..step_rows], n_tiles, batch, seq, 1.0, true, true,
+                );
+                bytes_seen += step_rows as u64;
+                let obs_cb = if cfg.is_multiscale() { tr.last_c2_bytes } else { tr.last_c1_bytes };
+                ema_cb = 0.85 * ema_cb + 0.15 * obs_cb.clamp(1.5, 48.0);
+                let _ = tr.step_opt_ex(cur_lr, 0.05, 1.0, 1.0, false);
+            }
+            let _ = backend::rc_muon_read_telemetry();
+            tr.sync_gpu_routers();
+            backend::sync();
+            let dt = t0.elapsed().as_secs_f64();
+            let kb_s = (bytes_seen as f64 / 1024.0) / dt.max(1e-6);
+            let bpb_en = eval_domain_bpb(&tr.model, &en_val, 6, 1024);
+            let bpb_ja = eval_domain_bpb(&tr.model, &ja_val, 6, 1024);
+            let bpb_cd = eval_domain_bpb(&tr.model, &cd_val, 4, 1024);
+            let bpb_all = 0.40 * bpb_en + 0.35 * bpb_ja + 0.25 * bpb_cd;
+            println!(
+                "  {} | steps={:>4} ({:>5.2} MB, {:>5.1} KB/s) | Val BPB={:.4} (EN={:.4} JA={:.4} Code={:.4})",
+                label, tr.step, bytes_seen as f64 / 1e6, kb_s, bpb_all, bpb_en, bpb_ja, bpb_cd
+            );
+            let _ = io::stdout().flush();
+        }
+    }
+    println!("==========================================================================================");
+}
+
 pub fn run_cli(args: &[String]) {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("verify");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
@@ -9238,8 +9619,9 @@ pub fn run_cli(args: &[String]) {
         "chat" | "generate" => run_chat_cli(rest),
         "bench-decode" | "bench" => run_bench_decode(rest),
         "shift-bench" | "shift" => run_shift_bench(rest),
+        "rc-muon-arena" | "rc-muon" => run_rc_muon_arena(rest),
         _ => {
-            println!("Usage: galois flagship <verify|pretrain|sft|chat|bench-decode|shift-bench> [options]");
+            println!("Usage: galois flagship <verify|pretrain|sft|chat|bench-decode|shift-bench|rc-muon-arena> [options]");
             println!("   or: galois chat --ckpt <path.galois> [--elastic-cap 256] [--spec-k 4] [--prompt \"...\"]");
         }
     }

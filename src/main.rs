@@ -35,7 +35,9 @@ mod mhc_dsca;
 mod model;
 mod omega_core;
 mod omni_hnet;
+mod rc_muon_bench;
 mod server;
+mod spin_rope;
 mod train;
 mod tri_recur;
 
@@ -1424,6 +1426,7 @@ fn run_meskv_cli(args: &[String]) {
         "plan-a" => mes_paper_bench::run_plan_a_cli(rest),
         "plan-b" => mes_paper_bench::run_plan_b_cli(rest),
         "plan-c" => mes_paper_bench::run_plan_c_cli(rest),
+        "rev2" => mes_paper_bench::run_v2_revision_cli(rest),
         "probe-merge" => {
             let ckpt = &rest[0];
             let val_path = &rest[1];
@@ -1571,6 +1574,8 @@ fn main() {
             "icenet" | "ice-net" => { icenet::run_cli(&args[2..]); return; }
             "flagship" | "ice-moe" => { galois_flagship::run_cli(&args[2..]); return; }
             "chat" => { galois_flagship::run_chat_cli(&args[2..]); return; }
+            "spin-rope" | "spinrope" => { spin_rope::run_cli(&args[2..]); return; }
+            "rc-muon-general" | "rc-general" => { rc_muon_bench::run_cli(&args[2..]); return; }
             _ => {}
         }
     }

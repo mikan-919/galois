@@ -84,6 +84,98 @@ pub fn rope_qk_backward_inplace_batched(dq: &mut Buf, dk: &mut Buf, batch: usize
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn rope_qk_yarn_inplace_batched(
+    q: &mut Buf, k: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    offset: usize, rope_base: f32, scale: f32, orig_max_pos: usize,
+) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_rope_qk_yarn_batched_f32(
+            q.as_mut_ptr(), k.as_mut_ptr(), batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            offset as i32, rope_base, scale, orig_max_pos as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let half = head_dim / 2;
+        for b in 0..batch {
+            for t in 0..seq_len {
+                for h in 0..n_heads {
+                    let base = ((b * seq_len + t) * n_heads + h) * head_dim;
+                    for p in 0..half {
+                        let mut inv_freq = rope_base.powf(-2.0 * (p as f32) / (head_dim as f32));
+                        let mut m_scale = 1.0f32;
+                        if scale > 1.0001 {
+                            let rot = (orig_max_pos as f32 * inv_freq) / (2.0 * std::f32::consts::PI);
+                            let gamma = ((rot - 1.0) / 31.0).clamp(0.0, 1.0);
+                            inv_freq = (1.0 - gamma) * (inv_freq / scale) + gamma * inv_freq;
+                            m_scale = 0.1 * scale.ln() + 1.0;
+                        }
+                        let ang = ((offset + t) as f32) * inv_freq;
+                        let (sn, cs) = ang.sin_cos();
+                        let (sn, cs) = (sn * m_scale, cs * m_scale);
+                        let q0 = q.data[base + 2 * p];
+                        let q1 = q.data[base + 2 * p + 1];
+                        q.data[base + 2 * p] = q0 * cs - q1 * sn;
+                        q.data[base + 2 * p + 1] = q0 * sn + q1 * cs;
+                        let k0 = k.data[base + 2 * p];
+                        let k1 = k.data[base + 2 * p + 1];
+                        k.data[base + 2 * p] = k0 * cs - k1 * sn;
+                        k.data[base + 2 * p + 1] = k0 * sn + k1 * cs;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_qk_yarn_backward_inplace_batched(
+    dq: &mut Buf, dk: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    offset: usize, rope_base: f32, scale: f32, orig_max_pos: usize,
+) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        ffi::galois_cuda_rope_qk_yarn_bwd_batched_f32(
+            dq.as_mut_ptr(), dk.as_mut_ptr(), batch as i32, seq_len as i32, n_heads as i32, head_dim as i32,
+            offset as i32, rope_base, scale, orig_max_pos as i32,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let half = head_dim / 2;
+        for b in 0..batch {
+            for t in 0..seq_len {
+                for h in 0..n_heads {
+                    let base = ((b * seq_len + t) * n_heads + h) * head_dim;
+                    for p in 0..half {
+                        let mut inv_freq = rope_base.powf(-2.0 * (p as f32) / (head_dim as f32));
+                        let mut m_scale = 1.0f32;
+                        if scale > 1.0001 {
+                            let rot = (orig_max_pos as f32 * inv_freq) / (2.0 * std::f32::consts::PI);
+                            let gamma = ((rot - 1.0) / 31.0).clamp(0.0, 1.0);
+                            inv_freq = (1.0 - gamma) * (inv_freq / scale) + gamma * inv_freq;
+                            m_scale = 0.1 * scale.ln() + 1.0;
+                        }
+                        let ang = ((offset + t) as f32) * inv_freq;
+                        let (sn, cs) = ang.sin_cos();
+                        let (sn, cs) = (sn * m_scale, cs * m_scale);
+                        let q0 = dq.data[base + 2 * p];
+                        let q1 = dq.data[base + 2 * p + 1];
+                        dq.data[base + 2 * p] = q0 * cs + q1 * sn;
+                        dq.data[base + 2 * p + 1] = -q0 * sn + q1 * cs;
+                        let k0 = dk.data[base + 2 * p];
+                        let k1 = dk.data[base + 2 * p + 1];
+                        dk.data[base + 2 * p] = k0 * cs + k1 * sn;
+                        dk.data[base + 2 * p + 1] = -k0 * sn + k1 * cs;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn rope_inplace_batched(x: &mut Buf, batch: usize, seq_len: usize, n_heads: usize, head_dim: usize, offset: usize, rope_base: f32) {
     #[cfg(feature = "cuda")]
     unsafe {
@@ -1308,6 +1400,90 @@ pub fn normuon_step_batched_clipped(
         p_ptrs, g_ptrs, m_ptrs, v_ptrs, rows, cols, lr, wd, step,
         norm_sq_dev_ptr, grad_scale, max_grad_norm, false, false,
     );
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn multi_adamw_clipped_bc(
+    descs: &[CudaAdamWDesc], norm_sq_dev_ptr: *const f32, beta1: f32, beta2: f32, eps: f32,
+    bc1: f32, bc2: f32, grad_scale: f32, max_grad_norm: f32, aux_weight: f32, aux_max_norm: f32,
+) {
+    if descs.is_empty() { return; }
+    unsafe {
+        ffi::galois_cuda_multi_adamw_f32(
+            descs.as_ptr(), descs.len() as i32, norm_sq_dev_ptr, beta1, beta2, eps,
+            bc1.max(1e-6), bc2.max(1e-6),
+            grad_scale, max_grad_norm, aux_weight, aux_max_norm,
+        );
+    }
+}
+
+#[inline]
+pub fn rc_muon_reset_telemetry() {
+    #[cfg(feature = "cuda")]
+    unsafe { ffi::galois_cuda_rc_muon_reset_telemetry(); }
+}
+
+#[inline]
+pub fn rc_muon_read_telemetry() -> (f32, f32, f32) {
+    #[cfg(feature = "cuda")]
+    unsafe {
+        let (mut m, mut c, mut a) = (1.0f32, 0.0f32, 0.0f32);
+        ffi::galois_cuda_rc_muon_read_telemetry(&mut m, &mut c, &mut a);
+        (m, c, a)
+    }
+    #[cfg(not(feature = "cuda"))]
+    { (1.0, 0.0, 0.0) }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn rc_muon_step_batched_clipped_ex(
+    p_ptrs: &[*mut f32], g_ptrs: &[*const f32], m_ptrs: &[*mut f32], v_ptrs: &[*mut f32],
+    rows: usize, cols: usize, lr: f32, wd_base_lr: f32, wd: f32, dtau: f32,
+    norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+    g_is_bf16: bool, m_is_bf16: bool,
+) {
+    if p_ptrs.is_empty() { return; }
+    unsafe {
+        ffi::galois_cuda_rc_muon_batched_clipped_ex(
+            p_ptrs.as_ptr(),
+            g_ptrs.as_ptr() as *const *const _,
+            m_ptrs.as_ptr() as *const *mut _,
+            v_ptrs.as_ptr(),
+            p_ptrs.len() as i32, rows as i32, cols as i32, lr, wd_base_lr, wd, dtau,
+            norm_sq_dev_ptr, grad_scale, max_grad_norm,
+            i32::from(g_is_bf16), i32::from(m_is_bf16),
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn rc_muon_step_multi_dtau_clipped_ex(
+    p_ptrs: &[*mut f32], g_ptrs: &[*const f32], m_ptrs: &[*mut f32], v_ptrs: &[*mut f32],
+    dtau_slice: &[f32],
+    rows: usize, cols: usize, lr: f32, wd_base_lr: f32, wd: f32, rc_mode: i32,
+    norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+    g_is_bf16: bool, m_is_bf16: bool,
+) {
+    if p_ptrs.is_empty() { return; }
+    debug_assert_eq!(p_ptrs.len(), dtau_slice.len());
+    unsafe {
+        ffi::galois_cuda_rc_muon_multi_dtau_clipped_ex(
+            p_ptrs.as_ptr(),
+            g_ptrs.as_ptr() as *const *const _,
+            m_ptrs.as_ptr() as *const *mut _,
+            v_ptrs.as_ptr(),
+            dtau_slice.as_ptr(),
+            p_ptrs.len() as i32, rows as i32, cols as i32, lr, wd_base_lr, wd, rc_mode,
+            norm_sq_dev_ptr, grad_scale, max_grad_norm,
+            i32::from(g_is_bf16), i32::from(m_is_bf16),
+        );
+    }
 }
 
 #[cfg(feature = "cuda")]

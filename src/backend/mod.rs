@@ -12,6 +12,7 @@ mod ops_flagship;
 mod ops_gdn;
 mod ops_gga;
 mod ops_mes;
+mod ops_spin;
 
 #[cfg(all(test, feature = "cuda"))]
 mod arena_tests;
@@ -29,3 +30,4 @@ pub use ops_flagship::*;
 pub use ops_gdn::*;
 pub use ops_gga::*;
 pub use ops_mes::*;
+pub use ops_spin::*;

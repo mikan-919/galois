@@ -77,6 +77,8 @@
         pub fn galois_cuda_rope_bwd_batched_f32(dx: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
         pub fn galois_cuda_rope_qk_batched_f32(q: *mut f32, k: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
         pub fn galois_cuda_rope_qk_bwd_batched_f32(dq: *mut f32, dk: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32);
+        pub fn galois_cuda_rope_qk_yarn_batched_f32(q: *mut f32, k: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32, scale: f32, orig_max_pos: i32);
+        pub fn galois_cuda_rope_qk_yarn_bwd_batched_f32(dq: *mut f32, dk: *mut f32, batch: i32, seq_len: i32, n_heads: i32, head_dim: i32, offset: i32, rope_base: f32, scale: f32, orig_max_pos: i32);
 
         pub fn galois_cuda_swiglu_f32(ab: *const f32, out: *mut f32, rows: i32, hidden: i32);
         pub fn galois_cuda_swiglu_bwd_f32(ab: *const f32, dout: *const f32, dab: *mut f32, rows: i32, hidden: i32);
@@ -874,6 +876,25 @@
             norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
             g_is_bf16: i32, m_is_bf16: i32,
         );
+        pub fn galois_cuda_rc_muon_reset_telemetry();
+        pub fn galois_cuda_rc_muon_read_telemetry(out_mult: *mut f32, out_csnr: *mut f32, out_cos: *mut f32);
+        pub fn galois_cuda_rc_muon_batched_clipped_ex(
+            p_ptrs: *const *mut f32, g_ptrs: *const *const c_void,
+            m_ptrs: *const *mut c_void, v_ptrs: *const *mut f32,
+            count: i32, rows: i32, cols: i32,
+            lr: f32, wd_base_lr: f32, wd: f32, dtau: f32,
+            norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+            g_is_bf16: i32, m_is_bf16: i32,
+        );
+        pub fn galois_cuda_rc_muon_multi_dtau_clipped_ex(
+            p_ptrs: *const *mut f32, g_ptrs: *const *const c_void,
+            m_ptrs: *const *mut c_void, v_ptrs: *const *mut f32,
+            dtau_host: *const f32,
+            count: i32, rows: i32, cols: i32,
+            lr: f32, wd_base_lr: f32, wd: f32, rc_mode: i32,
+            norm_sq_dev_ptr: *const f32, grad_scale: f32, max_grad_norm: f32,
+            g_is_bf16: i32, m_is_bf16: i32,
+        );
 
         // Flagship fast training pipeline (flagship_train_fast.cu)
         pub fn galois_cuda_invalidate_multi_w_cache();
@@ -1000,4 +1021,31 @@
         pub fn galois_cuda_flagship_mes_bank_steps_f32(qn: *const f32, kn: *const f32, vp: *const f32, br: *const f32, bk: *mut f32, bv: *mut f32, bk16: *mut f32, bv16: *mut f32, bm: *mut f32, bu: *mut f32, ud: *mut f32, bp: *mut i32, act: *mut i32, pk: *mut f32, pv: *mut f32, pb: *mut f32, olm: *mut f32, lse: *mut f32, ms: i32, ns: i32, hkv: i32, hdkv: i32, ckv: i32, cap: i32, tau: f32);
         pub fn galois_cuda_flagship_qaks_tpr_steps_f32(r1: *const f32, r2: *const f32, q1: *const f32, q2: *const f32, f: *const f32, gam: *const f32, bet: *const f32, gv: *const f32, pq1: *mut f32, ts: *mut f32, yo: *mut f32, ms: i32, ns: i32, htpr: i32);
         pub fn galois_cuda_flagship_prefill_pool_segs_f32(xe: *const f32, carry0: *const f32, seg_st_host: *const i32, seg_en_host: *const i32, pool_out: *mut f32, n_segs: i32, dl: i32, use_carry0: i32);
+
+        // Spin-Gauge RoPE: Spin(4) = SU(2)_L x SU(2)_R Fiber Transport + Proper-Time RoPE (spin_rope.cu)
+        pub fn galois_cuda_spin_qkv_fwd_f32(
+            q_in: *const f32, k_in: *const f32, v_in: *const f32,
+            omega_raw: *const f32, init_state: *const f32,
+            q_out: *mut f32, k_out: *mut f32, v_out: *mut f32,
+            tape_state: *mut f32, final_state: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, om_heads: i32, head_dim: i32,
+            rope_base: f32, use_base_clock: i32, na_scale: f32, transport_v: i32,
+        );
+        pub fn galois_cuda_spin_o_pullback_fwd_f32(
+            o_attn: *const f32, tape_state: *const f32, o_out: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
+        pub fn galois_cuda_spin_o_pullback_bwd_pre_f32(
+            do_out: *const f32, tape_state: *const f32, do_attn: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, head_dim: i32,
+        );
+        pub fn galois_cuda_spin_qkv_bwd_f32(
+            q_in: *const f32, k_in: *const f32, v_in: *const f32,
+            o_attn: *const f32, do_out: *const f32,
+            omega_raw: *const f32, init_state: *const f32, tape_state: *const f32,
+            dq_out: *const f32, dk_out: *const f32, dv_out: *const f32,
+            dq_in: *mut f32, dk_in: *mut f32, dv_in: *mut f32, domega_raw: *mut f32,
+            batch: i32, seq_len: i32, n_heads: i32, om_heads: i32, head_dim: i32,
+            rope_base: f32, use_base_clock: i32, na_scale: f32, transport_v: i32,
+        );
     }

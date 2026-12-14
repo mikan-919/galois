@@ -1,6 +1,74 @@
 use super::*;
 
 impl FfnGridTrainer {
+    #[inline]
+    fn apply_ks_fwd(
+        k_in: &Buf, q_in: &Buf, sl: &Buf, use_k_prev: bool,
+        batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    ) -> Buf {
+        let src = if use_k_prev { k_in } else { q_in };
+        backend::mes_key_shift_fwd(k_in, src, sl, batch, seq_len, n_heads, head_dim)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn apply_ks_bwd(
+        k_in: &Buf, q_in: &Buf, sl: &Buf, dk_out: &Buf,
+        dk_in_acc: &mut Buf, dq_in_acc: &mut Buf, use_k_prev: bool,
+        batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    ) -> Buf {
+        if use_k_prev {
+            let mut dk_prev = Buf::zeros(k_in.len());
+            let dsl = backend::mes_key_shift_bwd(
+                k_in, k_in, sl, dk_out, dk_in_acc, &mut dk_prev,
+                batch, seq_len, n_heads, head_dim,
+            );
+            *dk_in_acc = backend::axpy(dk_in_acc, &dk_prev, 1.0);
+            dsl
+        } else {
+            backend::mes_key_shift_bwd(
+                k_in, q_in, sl, dk_out, dk_in_acc, dq_in_acc,
+                batch, seq_len, n_heads, head_dim,
+            )
+        }
+    }
+
+    #[inline]
+    fn apply_pos_fwd(
+        mode: PosMode, q: &mut Buf, k: &mut Buf,
+        batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    ) {
+        match mode {
+            PosMode::StandardRoPE => {
+                backend::rope_qk_inplace_batched(q, k, batch, seq_len, n_heads, head_dim, 0, 10000.0);
+            }
+            PosMode::NoPE => {}
+            PosMode::YaRN { scale, orig_max_pos } => {
+                backend::rope_qk_yarn_inplace_batched(
+                    q, k, batch, seq_len, n_heads, head_dim, 0, 10000.0, scale, orig_max_pos,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_pos_bwd(
+        mode: PosMode, dq: &mut Buf, dk: &mut Buf,
+        batch: usize, seq_len: usize, n_heads: usize, head_dim: usize,
+    ) {
+        match mode {
+            PosMode::StandardRoPE => {
+                backend::rope_qk_backward_inplace_batched(dq, dk, batch, seq_len, n_heads, head_dim, 0, 10000.0);
+            }
+            PosMode::NoPE => {}
+            PosMode::YaRN { scale, orig_max_pos } => {
+                backend::rope_qk_yarn_backward_inplace_batched(
+                    dq, dk, batch, seq_len, n_heads, head_dim, 0, 10000.0, scale, orig_max_pos,
+                );
+            }
+        }
+    }
+
     pub(super) fn forward_block(
         b: &mut GridBlock, moe_bank: Option<&MoeBank>, engram_raw: Option<&Buf>,
         x: &Buf, batch: usize, seq_len: usize, v_first: Option<&Buf>, update_bias: bool,
@@ -86,7 +154,7 @@ impl FfnGridTrainer {
                     };
                     let (shift_logit_opt, k_mes) = if b.mes_use_key_shift {
                         let sl = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
-                        let km = backend::mes_key_shift_fwd(&k_rot, &q_rot, &sl, batch, seq_len, b.n_heads, b.head_dim);
+                        let km = Self::apply_ks_fwd(&k_rot, &q_rot, &sl, b.ks_use_k_prev, batch, seq_len, b.n_heads, b.head_dim);
                         (Some(sl), km)
                     } else {
                         let mut km = Buf::uninit(k_rot.len());
@@ -117,7 +185,7 @@ impl FfnGridTrainer {
                     };
                     let (shift_logit_opt, k_mes) = if b.mes_use_key_shift {
                         let sl = backend::linear(&h1, &b.shift_w, rows, d, b.n_heads);
-                        let km = backend::mes_key_shift_fwd(&k_rot, &q_rot, &sl, batch, seq_len, b.n_heads, b.head_dim);
+                        let km = Self::apply_ks_fwd(&k_rot, &q_rot, &sl, b.ks_use_k_prev, batch, seq_len, b.n_heads, b.head_dim);
                         (Some(sl), km)
                     } else {
                         let mut km = Buf::uninit(k_rot.len());
@@ -141,20 +209,53 @@ impl FfnGridTrainer {
         tprof_add(tp_mes, |s, ms| s.fwd_mes += ms);
         let tp_qkv2 = tprof_mark();
         let mut ks_tape: Option<(Buf, Buf, Buf)> = None;
+        let mut gdn_conv_tape: Option<(Buf, Buf, Buf, Buf, Buf, Buf)> = None;
+        let mut gdn_ks_tape: Option<(Buf, Buf, Buf, Option<Buf>)> = None;
         let gdn_pre = if b.attn_kind == AttnKind::Gdn && !b.swa_only {
             assert_eq!(b.head_dim, 64, "AttnKind::Gdn requires head_dim == 64");
             let unit_gamma = Buf::from_slice(&vec![0.125f32; b.head_dim]);
-            let q_normed = backend::rmsnorm(&q_raw, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
-            let k_normed = backend::rmsnorm(&k_raw, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
-            let k_gdn = if b.global_key_shift {
-                let sl = backend::linear(&h1, &b.ks_w, rows, d, b.n_heads);
-                let kg = backend::mes_key_shift_fwd(&k_normed, &q_normed, &sl, batch, seq_len, b.n_heads, b.head_dim);
+            let (q_normed, k_normed) = if b.gdn_short_conv {
+                let q_c_pre = backend::canon4_fwd_batched(&q_raw, &b.gdn_conv_q, batch, seq_len, d);
+                let mut q_c = Buf::uninit(q_c_pre.len());
+                q_c.copy_range_from(0, &q_c_pre, 0, q_c_pre.len());
+                backend::silu_inplace(&mut q_c);
+
+                let k_c_pre = backend::canon4_fwd_batched(&k_raw, &b.gdn_conv_k, batch, seq_len, d);
+                let mut k_c = Buf::uninit(k_c_pre.len());
+                k_c.copy_range_from(0, &k_c_pre, 0, k_c_pre.len());
+                backend::silu_inplace(&mut k_c);
+
+                let v_c_pre = backend::canon4_fwd_batched(&v_eff, &b.gdn_conv_v, batch, seq_len, d);
+                let mut v_c = Buf::uninit(v_c_pre.len());
+                v_c.copy_range_from(0, &v_c_pre, 0, v_c_pre.len());
+                backend::silu_inplace(&mut v_c);
+
+                let qn = backend::rmsnorm(&q_c, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
+                let kn = backend::rmsnorm(&k_c, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
+                gdn_conv_tape = Some((q_c_pre, q_c, k_c_pre, k_c, v_c_pre, v_c));
+                (qn, kn)
+            } else {
+                let qn = backend::rmsnorm(&q_raw, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
+                let kn = backend::rmsnorm(&k_raw, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
+                (qn, kn)
+            };
+            let use_gdn_ks = b.gdn_branch_ks.unwrap_or(b.global_key_shift && !b.gdn_fair_swa_ks);
+            let k_gdn = if use_gdn_ks {
+                let ks_w_ref = if b.gdn_branch_ks.is_some() { &b.gdn_ks_w } else { &b.ks_w };
+                let sl = backend::linear(&h1, ks_w_ref, rows, d, b.n_heads);
+                let kg_raw = Self::apply_ks_fwd(&k_normed, &q_normed, &sl, b.ks_use_k_prev, batch, seq_len, b.n_heads, b.head_dim);
                 let mut q_pre = Buf::uninit(q_normed.len());
                 q_pre.copy_range_from(0, &q_normed, 0, q_normed.len());
                 let mut k_pre = Buf::uninit(k_normed.len());
                 k_pre.copy_range_from(0, &k_normed, 0, k_normed.len());
-                ks_tape = Some((q_pre, k_pre, sl));
-                kg
+                if b.gdn_branch_ks.is_some() {
+                    let kg = backend::rmsnorm(&kg_raw, &unit_gamma, rows * b.n_heads, b.head_dim, 1e-6);
+                    gdn_ks_tape = Some((q_pre, k_pre, sl, Some(kg_raw)));
+                    kg
+                } else {
+                    gdn_ks_tape = Some((q_pre, k_pre, sl, None));
+                    kg_raw
+                }
             } else {
                 k_normed
             };
@@ -162,26 +263,33 @@ impl FfnGridTrainer {
             let alpha = backend::sigmoid_bias(&a_lin, &b.gdn_b_a, rows, b.n_heads);
             let b_lin = backend::linear(&h1, &b.beta_w, rows, d, b.n_heads);
             let beta = backend::sigmoid_bias(&b_lin, &b.gdn_b_b, rows, b.n_heads);
-            let (o_del_raw, s_ckpt) = backend::delta_fwp_fwd(&q_normed, &k_gdn, &v_eff, &alpha, &beta, batch, seq_len, b.n_heads);
+            let v_gdn = if let Some((_, _, _, _, _, ref vc)) = gdn_conv_tape { vc } else { &v_eff };
+            let (o_del_raw, s_ckpt) = backend::delta_fwp_fwd(&q_normed, &k_gdn, v_gdn, &alpha, &beta, batch, seq_len, b.n_heads);
             let o_del = backend::rmsnorm(&o_del_raw, &b.gdn_norm, rows, d, 1e-6);
             Some((q_normed, k_gdn, alpha, beta, s_ckpt, o_del_raw, o_del))
         } else {
             None
         };
-        if b.global_key_shift && (b.attn_kind == AttnKind::FullCausal || b.swa_only || (b.attn_kind == AttnKind::MesKv && b.mes_indep_swa_ks)) {
+        let swa_needs_ks = b.global_key_shift && (
+            b.attn_kind == AttnKind::FullCausal
+            || b.swa_only
+            || (b.attn_kind == AttnKind::MesKv && b.mes_indep_swa_ks)
+            || (b.attn_kind == AttnKind::Gdn && b.gdn_fair_swa_ks && !b.pure_global)
+        );
+        if swa_needs_ks {
             let mut q_pre = Buf::uninit(q_rot.len());
             q_pre.copy_range_from(0, &q_rot, 0, q_rot.len());
             let mut k_pre = Buf::uninit(k_rot.len());
             k_pre.copy_range_from(0, &k_rot, 0, k_rot.len());
             let sl = backend::linear(&h1, &b.ks_w, rows, d, b.n_heads);
-            k_rot = backend::mes_key_shift_fwd(&k_pre, &q_pre, &sl, batch, seq_len, b.n_heads, b.head_dim);
+            k_rot = Self::apply_ks_fwd(&k_pre, &q_pre, &sl, b.ks_use_k_prev, batch, seq_len, b.n_heads, b.head_dim);
             ks_tape = Some((q_pre, k_pre, sl));
         } else if b.global_key_shift && b.attn_kind == AttnKind::MesKv && !b.swa_only {
             if let Some((_, Some(_), _, _, Some(ref k_mes), _, _, _, _)) = mes_kv_pre {
                 k_rot.copy_range_from(0, k_mes, 0, k_rot.len());
             }
         }
-        backend::rope_qk_inplace_batched(&mut q_rot, &mut k_rot, batch, seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+        Self::apply_pos_fwd(b.pos_mode, &mut q_rot, &mut k_rot, batch, seq_len, b.n_heads, b.head_dim);
         tprof_add(tp_qkv2, |s, ms| s.fwd_qkv += ms);
 
         let tp_sdpa = tprof_mark();
@@ -445,7 +553,7 @@ impl FfnGridTrainer {
             batch, seq_len, x: xc, h1, q_raw, k_raw, v_raw, v_eff, q_rot, k_rot,
             q_nope: q_nope_opt.as_ref().map(backend::pack_bf16),
             k_nope: None,
-            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, gdn_tape, ks_tape, attn_out, x1, h2,
+            o_swa, lse_swa, kb, vb, kv_bank_s, kv_bank_pos, kv_assign, pi_lift, o_lm, lse_lm, gloc, gglb, mes_beta_logit, mes_shift_logit, mes_q_nope, mes_k_nope, mes_k_mes, mes_tape, mes_shared_tape, gdn_tape, gdn_conv_tape, gdn_ks_tape, ks_tape, attn_out, x1, h2,
             dense_u, dense_u_bf16, dense_reuse_map, looped, moe, pkm, cliff_uv, engram_out,
         };
         (x2, tape, v_raw_ret)
@@ -644,8 +752,7 @@ impl FfnGridTrainer {
                         &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
                     );
-                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    Self::apply_pos_bwd(b.pos_mode, &mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                     (dq_swa, dk_swa, dv_swa, Some(dh1_loc))
                 } else {
                     let gglb = tape.gglb.as_ref().unwrap();
@@ -655,17 +762,33 @@ impl FfnGridTrainer {
                     let mut dh1_g = backend::linear_backward(&dgglb, &tape.h1, &b.gate_glb_w, &mut g.gate_glb_w, rows, d, b.n_heads);
 
                     let do_del_raw = backend::rmsnorm_backward(o_del_raw, &b.gdn_norm, &do_del, &mut g.gdn_norm, rows, d, 1e-6);
-                    let (mut dq_del, dk_del, dv_del, dalpha, dbeta) = backend::delta_fwp_bwd(
-                        qn, kn, &tape.v_eff, alpha, beta, &do_del_raw, s_ckpt,
+                    let v_for_gdn = if let Some((_, _, _, _, _, ref vc)) = tape.gdn_conv_tape {
+                        vc
+                    } else {
+                        &tape.v_eff
+                    };
+                    let (mut dq_del, dk_del, dv_del_in, dalpha, dbeta) = backend::delta_fwp_bwd(
+                        qn, kn, v_for_gdn, alpha, beta, &do_del_raw, s_ckpt,
                         tape.batch, tape.seq_len, b.n_heads,
                     );
-                    let dk_del_pre = if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
+                    let unit_gamma = Buf::from_slice(&vec![0.125f32; b.head_dim]);
+                    let mut dummy_g = Buf::zeros(b.head_dim);
+                    let dk_del_pre = if let Some((q_pre, k_pre, sl, kg_unnorm_opt)) = tape.gdn_ks_tape.as_ref() {
+                        let dk_after_ks = if let Some(kg_raw) = kg_unnorm_opt.as_ref() {
+                            backend::rmsnorm_backward(kg_raw, &unit_gamma, &dk_del, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6)
+                        } else {
+                            dk_del
+                        };
                         let mut dk_orig = Buf::zeros(k_pre.len());
-                        let dshift_logit = backend::mes_key_shift_bwd(
-                            k_pre, q_pre, sl, &dk_del, &mut dk_orig, &mut dq_del,
+                        let dshift_logit = Self::apply_ks_bwd(
+                            k_pre, q_pre, sl, &dk_after_ks, &mut dk_orig, &mut dq_del, b.ks_use_k_prev,
                             tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                         );
-                        let dh1_ks = backend::linear_backward(&dshift_logit, &tape.h1, &b.ks_w, &mut g.ks_w, rows, d, b.n_heads);
+                        let dh1_ks = if b.gdn_branch_ks.is_some() {
+                            backend::linear_backward(&dshift_logit, &tape.h1, &b.gdn_ks_w, &mut g.gdn_ks_w, rows, d, b.n_heads)
+                        } else {
+                            backend::linear_backward(&dshift_logit, &tape.h1, &b.ks_w, &mut g.ks_w, rows, d, b.n_heads)
+                        };
                         dh1_g = backend::axpy(&dh1_g, &dh1_ks, 1.0);
                         dk_orig
                     } else {
@@ -678,10 +801,22 @@ impl FfnGridTrainer {
                     dh1_g = backend::axpy(&dh1_g, &dh1_a, 1.0);
                     dh1_g = backend::axpy(&dh1_g, &dh1_b, 1.0);
 
-                    let unit_gamma = Buf::from_slice(&vec![0.125f32; b.head_dim]);
-                    let mut dummy_g = Buf::zeros(b.head_dim);
-                    gdn_dq_raw_extra = Some(backend::rmsnorm_backward(&tape.q_raw, &unit_gamma, &dq_del, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6));
-                    gdn_dk_raw_extra = Some(backend::rmsnorm_backward(&tape.k_raw, &unit_gamma, &dk_del_pre, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6));
+                    let dv_del = if let Some((ref q_c_pre, ref q_c, ref k_c_pre, ref k_c, ref v_c_pre, _)) = tape.gdn_conv_tape {
+                        let dq_c = backend::rmsnorm_backward(q_c, &unit_gamma, &dq_del, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6);
+                        let dq_c_pre = backend::silu_backward(q_c_pre, &dq_c);
+                        gdn_dq_raw_extra = Some(backend::canon4_bwd_batched(&tape.q_raw, &b.gdn_conv_q, &dq_c_pre, &mut g.gdn_conv_q, tape.batch, tape.seq_len, d));
+
+                        let dk_c = backend::rmsnorm_backward(k_c, &unit_gamma, &dk_del_pre, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6);
+                        let dk_c_pre = backend::silu_backward(k_c_pre, &dk_c);
+                        gdn_dk_raw_extra = Some(backend::canon4_bwd_batched(&tape.k_raw, &b.gdn_conv_k, &dk_c_pre, &mut g.gdn_conv_k, tape.batch, tape.seq_len, d));
+
+                        let dv_c_pre = backend::silu_backward(v_c_pre, &dv_del_in);
+                        backend::canon4_bwd_batched(&tape.v_eff, &b.gdn_conv_v, &dv_c_pre, &mut g.gdn_conv_v, tape.batch, tape.seq_len, d)
+                    } else {
+                        gdn_dq_raw_extra = Some(backend::rmsnorm_backward(&tape.q_raw, &unit_gamma, &dq_del, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6));
+                        gdn_dk_raw_extra = Some(backend::rmsnorm_backward(&tape.k_raw, &unit_gamma, &dk_del_pre, &mut dummy_g, rows * b.n_heads, b.head_dim, 1e-6));
+                        dv_del_in
+                    };
 
                     if b.pure_global {
                         (Buf::zeros(tape.q_rot.len()), Buf::zeros(tape.k_rot.len()), dv_del, Some(dh1_g))
@@ -694,8 +829,7 @@ impl FfnGridTrainer {
                             &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
                             tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
                         );
-                        backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                        backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                        Self::apply_pos_bwd(b.pos_mode, &mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                         let dv_tot = backend::axpy(&dv_swa, &dv_del, 1.0);
                         (dq_swa, dk_swa, dv_tot, Some(dh1_g))
                     }
@@ -710,8 +844,7 @@ impl FfnGridTrainer {
                         &tape.q_rot, &tape.k_rot, &tape.v_eff, &tape.o_swa, &do_swa, &tape.lse_swa,
                         tape.batch, tape.seq_len, b.n_heads, b.head_dim, Some(b.swa_window),
                     );
-                    backend::rope_backward_inplace_batched(&mut dq_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
-                    backend::rope_backward_inplace_batched(&mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                    Self::apply_pos_bwd(b.pos_mode, &mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                     (dq_swa, dk_swa, dv_swa, Some(dh1_loc))
                 } else {
                 let gglb = tape.gglb.as_ref().unwrap();
@@ -754,12 +887,12 @@ impl FfnGridTrainer {
                 let unb_chunk_sz = b.swa_window.clamp(32, 256);
                 let dq_lm = if b.attn_kind == AttnKind::MesKv {
                     if !b.pure_global {
-                        backend::rope_qk_backward_inplace_batched(&mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+                        Self::apply_pos_bwd(b.pos_mode, &mut dq_swa, &mut dk_swa, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
                         if b.global_key_shift && b.mes_indep_swa_ks {
                             if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
                                 let mut dk_swa_orig = Buf::zeros(k_pre.len());
-                                let dsl = backend::mes_key_shift_bwd(
-                                    k_pre, q_pre, sl, &dk_swa, &mut dk_swa_orig, &mut dq_swa,
+                                let dsl = Self::apply_ks_bwd(
+                                    k_pre, q_pre, sl, &dk_swa, &mut dk_swa_orig, &mut dq_swa, b.ks_use_k_prev,
                                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                                 );
                                 let dh1_ks = backend::linear_backward(&dsl, &tape.h1, &b.ks_w, &mut g.ks_w, rows, d, b.n_heads);
@@ -795,8 +928,8 @@ impl FfnGridTrainer {
                                 } else {
                                     (dk_mes, dk_swa)
                                 };
-                                let dshift_logit = backend::mes_key_shift_bwd(
-                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes,
+                                let dshift_logit = Self::apply_ks_bwd(
+                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes, b.ks_use_k_prev,
                                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                                 );
                                 dk_swa = dk_base;
@@ -830,8 +963,8 @@ impl FfnGridTrainer {
                                 } else {
                                     (dk_mes, dk_swa)
                                 };
-                                let dshift_logit = backend::mes_key_shift_bwd(
-                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes,
+                                let dshift_logit = Self::apply_ks_bwd(
+                                    kn, qn, s_logit, &dk_for_ks, &mut dk_base, &mut dq_mes, b.ks_use_k_prev,
                                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                                 );
                                 dk_swa = dk_base;
@@ -916,13 +1049,16 @@ impl FfnGridTrainer {
         }
         let tp_bqkv = tprof_mark();
         if !b.swa_only && b.attn_kind != AttnKind::KvMergeDsca && b.attn_kind != AttnKind::KvMergeUnb && b.attn_kind != AttnKind::MesKv && b.attn_kind != AttnKind::Gdn {
-            backend::rope_qk_backward_inplace_batched(&mut dq_rot, &mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim, 0, 10000.0);
+            Self::apply_pos_bwd(b.pos_mode, &mut dq_rot, &mut dk_rot, tape.batch, tape.seq_len, b.n_heads, b.head_dim);
         }
         if let Some((q_pre, k_pre, sl)) = tape.ks_tape.as_ref() {
-            if b.attn_kind == AttnKind::FullCausal || b.swa_only {
+            if b.attn_kind == AttnKind::FullCausal
+                || b.swa_only
+                || (b.attn_kind == AttnKind::Gdn && b.gdn_fair_swa_ks && !b.pure_global)
+            {
                 let mut dk_orig = Buf::zeros(k_pre.len());
-                let dshift_logit = backend::mes_key_shift_bwd(
-                    k_pre, q_pre, sl, &dk_rot, &mut dk_orig, &mut dq_rot,
+                let dshift_logit = Self::apply_ks_bwd(
+                    k_pre, q_pre, sl, &dk_rot, &mut dk_orig, &mut dq_rot, b.ks_use_k_prev,
                     tape.batch, tape.seq_len, b.n_heads, b.head_dim,
                 );
                 let dh1_ks = backend::linear_backward(&dshift_logit, &tape.h1, &b.ks_w, &mut g.ks_w, rows, d, b.n_heads);

@@ -347,6 +347,21 @@ impl MoeBankOpt {
 // Per-Layer Block, Grads, Opt, Tape
 // =============================================================================
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PosMode {
+    StandardRoPE,
+    NoPE,
+    YaRN { scale: f32, orig_max_pos: usize },
+}
+
+fn init_gdn_conv4_identity(dim: usize, rng: &mut Rng) -> Buf {
+    let mut w = rng.normal_buf(4 * dim, 0.02).to_vec();
+    for c in 0..dim {
+        w[c] = 1.0;
+    }
+    Buf::from_slice(&w)
+}
+
 struct GridBlock {
     dim: usize,
     n_heads: usize,
@@ -363,6 +378,11 @@ struct GridBlock {
     mes_use_lse_merge: bool,
     mes_fixed_beta: Option<f32>,
     global_key_shift: bool,
+    ks_use_k_prev: bool,
+    pos_mode: PosMode,
+    gdn_short_conv: bool,
+    gdn_fair_swa_ks: bool,
+    gdn_branch_ks: Option<bool>,
     spec: FfnSpec,
 
     // Attention
@@ -381,6 +401,10 @@ struct GridBlock {
     gdn_b_a: Buf,
     gdn_b_b: Buf,
     gdn_norm: Buf,
+    gdn_conv_q: Buf,
+    gdn_conv_k: Buf,
+    gdn_conv_v: Buf,
+    gdn_ks_w: Buf,
     ks_w: Buf,
     out_proj_w: Buf,
 
@@ -482,6 +506,11 @@ impl GridBlock {
             dim, n_heads, head_dim, swa_window, blk_sz, attn_kind, swa_only: false,
             pure_global: false, mes_bank_cap: 256, mes_tau: 0.70, mes_use_key_shift: true, mes_indep_swa_ks: false, mes_use_lse_merge: false, mes_fixed_beta: None,
             global_key_shift: false,
+            ks_use_k_prev: false,
+            pos_mode: PosMode::StandardRoPE,
+            gdn_short_conv: false,
+            gdn_fair_swa_ks: false,
+            gdn_branch_ks: None,
             spec,
             norm1: Buf::from_slice(&vec![1.0; dim]),
             qkv_w: rng.normal_buf(3 * dim * dim, 0.02),
@@ -489,7 +518,9 @@ impl GridBlock {
             k_norm: Buf::from_slice(&vec![1.0; head_dim]),
             v_res_alpha: Buf::from_slice(&vec![0.1; dim]),
             lift_w, lift_pos, lift_gamma, gate_loc_w, gate_glb_w, beta_w, shift_w,
-            gdn_b_a, gdn_b_b, gdn_norm, ks_w: Buf::zeros(1),
+            gdn_b_a, gdn_b_b, gdn_norm,
+            gdn_conv_q: Buf::zeros(1), gdn_conv_k: Buf::zeros(1), gdn_conv_v: Buf::zeros(1),
+            gdn_ks_w: Buf::zeros(1), ks_w: Buf::zeros(1),
             out_proj_w: rng.normal_buf(dim * dim, 0.02),
             norm2: Buf::from_slice(&vec![1.0; dim]),
             w1, w2, film_g0, film_b0, gate0, film_g1, film_b1, gate1,
@@ -509,6 +540,12 @@ impl GridBlock {
         }
         if self.attn_kind == AttnKind::Gdn {
             p += self.gdn_b_a.len() + self.gdn_b_b.len() + self.gdn_norm.len();
+            if self.gdn_short_conv && self.gdn_conv_q.len() > 1 {
+                p += self.gdn_conv_q.len() + self.gdn_conv_k.len() + self.gdn_conv_v.len();
+            }
+            if self.gdn_ks_w.len() > 1 {
+                p += self.gdn_ks_w.len();
+            }
         }
         if self.global_key_shift && self.ks_w.len() > 1 {
             p += self.ks_w.len();
@@ -539,7 +576,9 @@ impl GridBlock {
 struct GridGrads {
     norm1: Buf, qkv_w: Buf, q_norm: Buf, k_norm: Buf, v_res_alpha: Buf,
     lift_w: Buf, lift_pos: Buf, lift_gamma: Buf, gate_loc_w: Buf, gate_glb_w: Buf, beta_w: Buf, shift_w: Buf,
-    gdn_b_a: Buf, gdn_b_b: Buf, gdn_norm: Buf, ks_w: Buf, out_proj_w: Buf,
+    gdn_b_a: Buf, gdn_b_b: Buf, gdn_norm: Buf,
+    gdn_conv_q: Buf, gdn_conv_k: Buf, gdn_conv_v: Buf, gdn_ks_w: Buf,
+    ks_w: Buf, out_proj_w: Buf,
     norm2: Buf, w1: Buf, w2: Buf,
     film_g0: Buf, film_b0: Buf, gate0: Buf, film_g1: Buf, film_b1: Buf, gate1: Buf,
     router_w: Buf, moe_scale: Buf,
@@ -558,7 +597,10 @@ impl GridGrads {
             gate_loc_w: Buf::zeros(b.gate_loc_w.len()), gate_glb_w: Buf::zeros(b.gate_glb_w.len()),
             beta_w: Buf::zeros(b.beta_w.len()), shift_w: Buf::zeros(b.shift_w.len()),
             gdn_b_a: Buf::zeros(b.gdn_b_a.len()), gdn_b_b: Buf::zeros(b.gdn_b_b.len()),
-            gdn_norm: Buf::zeros(b.gdn_norm.len()), ks_w: Buf::zeros(b.ks_w.len()),
+            gdn_norm: Buf::zeros(b.gdn_norm.len()),
+            gdn_conv_q: Buf::zeros(b.gdn_conv_q.len()), gdn_conv_k: Buf::zeros(b.gdn_conv_k.len()),
+            gdn_conv_v: Buf::zeros(b.gdn_conv_v.len()), gdn_ks_w: Buf::zeros(b.gdn_ks_w.len()),
+            ks_w: Buf::zeros(b.ks_w.len()),
             out_proj_w: Buf::zeros(b.out_proj_w.len()),
             norm2: Buf::zeros(b.norm2.len()), w1: Buf::zeros(b.w1.len()), w2: Buf::zeros(b.w2.len()),
             film_g0: Buf::zeros(b.film_g0.len()), film_b0: Buf::zeros(b.film_b0.len()), gate0: Buf::zeros(b.gate0.len()),
@@ -573,7 +615,9 @@ impl GridGrads {
         self.norm1.zero_fill(); self.qkv_w.zero_fill(); self.q_norm.zero_fill(); self.k_norm.zero_fill();
         self.v_res_alpha.zero_fill(); self.lift_w.zero_fill(); self.lift_pos.zero_fill(); self.lift_gamma.zero_fill();
         self.gate_loc_w.zero_fill(); self.gate_glb_w.zero_fill(); self.beta_w.zero_fill(); self.shift_w.zero_fill();
-        self.gdn_b_a.zero_fill(); self.gdn_b_b.zero_fill(); self.gdn_norm.zero_fill(); self.ks_w.zero_fill(); self.out_proj_w.zero_fill();
+        self.gdn_b_a.zero_fill(); self.gdn_b_b.zero_fill(); self.gdn_norm.zero_fill();
+        self.gdn_conv_q.zero_fill(); self.gdn_conv_k.zero_fill(); self.gdn_conv_v.zero_fill(); self.gdn_ks_w.zero_fill();
+        self.ks_w.zero_fill(); self.out_proj_w.zero_fill();
         self.norm2.zero_fill(); self.w1.zero_fill(); self.w2.zero_fill();
         self.film_g0.zero_fill(); self.film_b0.zero_fill(); self.gate0.zero_fill();
         self.film_g1.zero_fill(); self.film_b1.zero_fill(); self.gate1.zero_fill();
@@ -586,7 +630,9 @@ impl GridGrads {
 struct GridOpt {
     norm1: Opt1D, qkv_w: Opt2D, q_norm: Opt1D, k_norm: Opt1D, v_res_alpha: Opt1D,
     lift_w: Opt1D, lift_pos: Opt1D, lift_gamma: Opt1D, gate_loc_w: Opt1D, gate_glb_w: Opt1D, beta_w: Opt1D, shift_w: Opt1D,
-    gdn_b_a: Opt1D, gdn_b_b: Opt1D, gdn_norm: Opt1D, ks_w: Opt1D, out_proj_w: Opt2D,
+    gdn_b_a: Opt1D, gdn_b_b: Opt1D, gdn_norm: Opt1D,
+    gdn_conv_q: Opt1D, gdn_conv_k: Opt1D, gdn_conv_v: Opt1D, gdn_ks_w: Opt1D,
+    ks_w: Opt1D, out_proj_w: Opt2D,
     norm2: Opt1D, w1: Opt2D, w2: Opt2D,
     film_g0: Opt1D, film_b0: Opt1D, gate0: Opt1D, film_g1: Opt1D, film_b1: Opt1D, gate1: Opt1D,
     router_w: Opt1D, moe_scale: Opt1D,
@@ -616,7 +662,10 @@ impl GridOpt {
             gate_loc_w: Opt1D::new(b.gate_loc_w.len()), gate_glb_w: Opt1D::new(b.gate_glb_w.len()),
             beta_w: Opt1D::new(b.beta_w.len()), shift_w: Opt1D::new(b.shift_w.len()),
             gdn_b_a: Opt1D::new(b.gdn_b_a.len()), gdn_b_b: Opt1D::new(b.gdn_b_b.len()),
-            gdn_norm: Opt1D::new(b.gdn_norm.len()), ks_w: Opt1D::new(b.ks_w.len()),
+            gdn_norm: Opt1D::new(b.gdn_norm.len()),
+            gdn_conv_q: Opt1D::new(b.gdn_conv_q.len()), gdn_conv_k: Opt1D::new(b.gdn_conv_k.len()),
+            gdn_conv_v: Opt1D::new(b.gdn_conv_v.len()), gdn_ks_w: Opt1D::new(b.gdn_ks_w.len()),
+            ks_w: Opt1D::new(b.ks_w.len()),
             out_proj_w: Opt2D::new(d, d, use_normuon),
             norm2: Opt1D::new(b.norm2.len()),
             w1: Opt2D::new(w1_r, w1_c, use_w), w2: Opt2D::new(w2_r, w2_c, use_w),
@@ -648,6 +697,14 @@ impl GridOpt {
             self.gdn_b_a.step(&mut b.gdn_b_a, &g.gdn_b_a, lr, 0.0, s, eff);
             self.gdn_b_b.step(&mut b.gdn_b_b, &g.gdn_b_b, lr, 0.0, s, eff);
             self.gdn_norm.step(&mut b.gdn_norm, &g.gdn_norm, lr, 0.0, s, eff);
+            if b.gdn_short_conv && b.gdn_conv_q.len() > 1 {
+                self.gdn_conv_q.step(&mut b.gdn_conv_q, &g.gdn_conv_q, lr, 0.0, s, eff);
+                self.gdn_conv_k.step(&mut b.gdn_conv_k, &g.gdn_conv_k, lr, 0.0, s, eff);
+                self.gdn_conv_v.step(&mut b.gdn_conv_v, &g.gdn_conv_v, lr, 0.0, s, eff);
+            }
+            if b.gdn_ks_w.len() > 1 {
+                self.gdn_ks_w.step(&mut b.gdn_ks_w, &g.gdn_ks_w, lr, wd, s, eff);
+            }
         }
         if b.global_key_shift && b.ks_w.len() > 1 {
             self.ks_w.step(&mut b.ks_w, &g.ks_w, lr, wd, s, eff);
@@ -749,7 +806,9 @@ struct GridTape {
     mes_k_mes: Option<Buf>,
     mes_tape: Option<backend::MesKvTape>,
     mes_shared_tape: Option<backend::MesKvSharedTape>,
-    gdn_tape: Option<(Buf, Buf, Buf, Buf, Buf, Buf)>, // (q_normed, k_normed, alpha, beta, s_ckpt, o_del_raw)
+    gdn_tape: Option<(Buf, Buf, Buf, Buf, Buf, Buf)>, // (q_normed, k_gdn, alpha, beta, s_ckpt, o_del_raw)
+    gdn_conv_tape: Option<(Buf, Buf, Buf, Buf, Buf, Buf)>, // (q_c_pre, q_c, k_c_pre, k_c, v_c_pre, v_c)
+    gdn_ks_tape: Option<(Buf, Buf, Buf, Option<Buf>)>, // (q_pre_ks, k_pre_ks, shift_logit, kg_unnorm_opt)
     ks_tape: Option<(Buf, Buf, Buf)>, // (q_pre_ks, k_pre_ks, shift_logit)
     attn_out: Buf,
     x1: Buf,
@@ -1051,6 +1110,126 @@ impl FfnGridTrainer {
                 o.ks_w = Opt1D::new(b.ks_w.len());
             }
         }
+    }
+
+    pub fn set_key_shift_k_prev(&mut self, use_k_prev: bool) {
+        for b in self.blocks.iter_mut() {
+            b.ks_use_k_prev = use_k_prev;
+        }
+    }
+
+    pub fn set_pos_mode(&mut self, mode: PosMode) {
+        for b in self.blocks.iter_mut() {
+            b.pos_mode = mode;
+        }
+    }
+
+    pub fn set_gdn_short_conv(&mut self, enabled: bool, seed: u64) {
+        let mut rng = Rng::new(seed);
+        for ((b, g), o) in self.blocks.iter_mut().zip(self.g_blocks.iter_mut()).zip(self.opt_blocks.iter_mut()) {
+            b.gdn_short_conv = enabled;
+            if enabled && b.attn_kind == AttnKind::Gdn && !b.swa_only && b.gdn_conv_q.len() <= 1 {
+                b.gdn_conv_q = init_gdn_conv4_identity(b.dim, &mut rng);
+                b.gdn_conv_k = init_gdn_conv4_identity(b.dim, &mut rng);
+                b.gdn_conv_v = init_gdn_conv4_identity(b.dim, &mut rng);
+                g.gdn_conv_q = Buf::zeros(b.gdn_conv_q.len());
+                g.gdn_conv_k = Buf::zeros(b.gdn_conv_k.len());
+                g.gdn_conv_v = Buf::zeros(b.gdn_conv_v.len());
+                o.gdn_conv_q = Opt1D::new(b.gdn_conv_q.len());
+                o.gdn_conv_k = Opt1D::new(b.gdn_conv_k.len());
+                o.gdn_conv_v = Opt1D::new(b.gdn_conv_v.len());
+            }
+        }
+    }
+
+    pub fn set_gdn_ks_decoupled(&mut self, swa_ks: bool, branch_ks: bool, seed: u64) {
+        let mut rng = Rng::new(seed);
+        for ((b, g), o) in self.blocks.iter_mut().zip(self.g_blocks.iter_mut()).zip(self.opt_blocks.iter_mut()) {
+            b.global_key_shift = swa_ks;
+            b.gdn_fair_swa_ks = swa_ks;
+            b.gdn_branch_ks = Some(branch_ks);
+            if swa_ks && b.ks_w.len() <= 1 {
+                b.ks_w = rng.normal_buf(b.n_heads * b.dim, 0.02);
+                g.ks_w = Buf::zeros(b.ks_w.len());
+                o.ks_w = Opt1D::new(b.ks_w.len());
+            }
+            if branch_ks && b.attn_kind == AttnKind::Gdn && !b.swa_only && b.gdn_ks_w.len() <= 1 {
+                b.gdn_ks_w = rng.normal_buf(b.n_heads * b.dim, 0.02);
+                g.gdn_ks_w = Buf::zeros(b.gdn_ks_w.len());
+                o.gdn_ks_w = Opt1D::new(b.gdn_ks_w.len());
+            }
+        }
+    }
+
+    /// Finite-difference numerical gradient check across active parameters of layer `layer_idx`.
+    /// Returns `(param_name, max_abs_diff, max_rel_err)`.
+    pub fn finite_diff_check_layer(
+        &mut self,
+        layer_idx: usize,
+        b_x: &[usize],
+        b_y: &[usize],
+        batch: usize,
+        seq_len: usize,
+        eps: f32,
+    ) -> Vec<(&'static str, f32, f32)> {
+        self.zero_grad();
+        let _ = self.forward_backward_batched_accum(b_x, b_y, batch, seq_len, 1.0);
+        backend::sync();
+
+        let fields: &[(&'static str, fn(&GridBlock) -> &Buf, fn(&mut GridBlock) -> &mut Buf, fn(&GridGrads) -> &Buf)] = &[
+            ("qkv_w", |b| &b.qkv_w, |b| &mut b.qkv_w, |g| &g.qkv_w),
+            ("ks_w", |b| &b.ks_w, |b| &mut b.ks_w, |g| &g.ks_w),
+            ("shift_w", |b| &b.shift_w, |b| &mut b.shift_w, |g| &g.shift_w),
+            ("gdn_conv_q", |b| &b.gdn_conv_q, |b| &mut b.gdn_conv_q, |g| &g.gdn_conv_q),
+            ("gdn_conv_k", |b| &b.gdn_conv_k, |b| &mut b.gdn_conv_k, |g| &g.gdn_conv_k),
+            ("gdn_conv_v", |b| &b.gdn_conv_v, |b| &mut b.gdn_conv_v, |g| &g.gdn_conv_v),
+            ("gdn_ks_w", |b| &b.gdn_ks_w, |b| &mut b.gdn_ks_w, |g| &g.gdn_ks_w),
+        ];
+
+        let mut out = Vec::new();
+        for &(fname, get_w, get_w_mut, get_g) in fields {
+            let w_len = get_w(&self.blocks[layer_idx]).len();
+            if w_len <= 1 {
+                continue;
+            }
+            let ana_vec = get_g(&self.g_blocks[layer_idx]).to_vec();
+            let mut w_vec = get_w(&self.blocks[layer_idx]).to_vec();
+            let step_stride = (w_len / 6).max(1);
+            let probe_indices: Vec<usize> = (0..w_len).step_by(step_stride).take(6).collect();
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for idx in probe_indices {
+                let orig = w_vec[idx];
+                w_vec[idx] = orig + eps;
+                *get_w_mut(&mut self.blocks[layer_idx]) = Buf::from_slice(&w_vec);
+                let mut lp = 0.0f32;
+                for bi in 0..batch {
+                    lp += self.eval_loss(&b_x[bi * seq_len..(bi + 1) * seq_len], &b_y[bi * seq_len..(bi + 1) * seq_len]);
+                }
+                lp /= batch as f32;
+
+                w_vec[idx] = orig - eps;
+                *get_w_mut(&mut self.blocks[layer_idx]) = Buf::from_slice(&w_vec);
+                let mut lm = 0.0f32;
+                for bi in 0..batch {
+                    lm += self.eval_loss(&b_x[bi * seq_len..(bi + 1) * seq_len], &b_y[bi * seq_len..(bi + 1) * seq_len]);
+                }
+                lm /= batch as f32;
+
+                w_vec[idx] = orig;
+                *get_w_mut(&mut self.blocks[layer_idx]) = Buf::from_slice(&w_vec);
+
+                let num = (lp - lm) / (2.0 * eps);
+                let ana = ana_vec[idx];
+                let diff = (num - ana).abs();
+                let denom = num.abs().max(ana.abs()).max(1e-4);
+                let rel = diff / denom;
+                if diff > max_abs { max_abs = diff; }
+                if rel > max_rel { max_rel = rel; }
+            }
+            out.push((fname, max_abs, max_rel));
+        }
+        out
     }
 
     pub fn num_params(&self) -> usize {
