@@ -1,141 +1,391 @@
 \documentclass[10pt]{article}
-\usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern}
-\usepackage{amsmath,amssymb,amsthm}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{array}
 \usepackage{booktabs}
+\usepackage{tabularx}
 \usepackage{graphicx}
-\usepackage{geometry}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.76in]{geometry}
 \usepackage{microtype}
 \usepackage{xcolor}
 \usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 
 \hypersetup{
   pdftitle={MES-KV: Constant-Memory Explicit Softmax KV Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks},
   pdfauthor={mikan-919},
   pdfsubject={Constant-Memory Explicit Softmax KV Retrieval},
-  pdfkeywords={Large Language Models, KV Cache Compression, Long-Context Attention, State Space Models, Associative Recall, CUDA}
+  pdfkeywords={Large Language Models, KV Cache Compression, Long-Context Attention, Gated DeltaNet, ShortConv, Induction Heads, Associative Recall, YaRN, NoPE, ALiBi, CUDA}
 }
 
-\geometry{margin=0.82in}
+\setlength{\parskip}{4.2pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{0pt}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{3.5pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2.5pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2.5pt}%
+    }%
+  }\vspace{3.5pt}%
+}
 
 \title{\Large\textbf{MES-KV: Constant-Memory Explicit Softmax KV Retrieval\\via Query-Aligned Key-Shift and Eviction Slot Banks}}
-\author{mikan-919\\{\small \url{https://github.com/mikan-919/galois}}}
+\author{mikan-919\\{\small Project Galois (\texttt{galois-rs}) \quad \url{https://github.com/mikan-919/galois}}}
 \date{December 2026}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-Linear recurrent models such as Gated DeltaNet achieve $O(1)$ state memory but struggle on exact multi-query associative recall (MQAR) and fail to exploit single-layer induction primitives. Conversely, Softmax attention excels at exact retrieval but incurs $O(L)$ KV memory and degrades under RoPE length extrapolation. We present \textbf{MES-KV}, a hybrid sliding-window + fixed-capacity NoPE eviction slot bank augmented with \textbf{Shared Query-Aligned Key-Shift} ($k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2}s_t)k_t + \sin(\frac{\pi}{2}s_t)q_{t-1}$). Through a $2\times 4$ factorial confounder study on a 2.15B-byte English corpus and MQAR, we show that Key-Shift yields dramatic gains on Softmax attention ($-0.0831$ FullCausal and $-0.0910$ MES-KV at 6L; $-0.1433$ at 38M; $3.9\% \to 100.0\%$ MQAR-64) while yielding zero gain on Gated DeltaNet ($+0.0012$ LM val; $1.3\%$ MQAR-64). At 38M parameters ($\text{seq}=1024$), Hybrid-MES-KV (+KS) with normalized utility decay ($u \leftarrow 0.92u + \Delta u / \text{chunk\_sz}$) outperforms FullCausal (+KS) at fixed $C=256$ across $1\times$, $4\times$, and $8\times$ sequence lengths ($1.2128$ vs.\ $1.2174$ at $1\text{K}$, $1.2369$ vs.\ $1.2739$ at $4\text{K}$, and $1.2566$ vs.\ $1.6521$ at $8\text{K}$; $4/12$ $3{:}1$ hybrid: $1.2150 / 1.2376 / 1.2591$) while beating Hybrid-GDN (+KS) by $>0.16$ nats. A $3{:}1$ ($4/12$) hybrid trains at $93.7\%$ of FullCausal speed ($31{,}622$ vs.\ $33{,}763$ tok/s), overtakes FullCausal prefill at $\sim 9\text{K}$ ($2.62\times$ faster at $32\text{K}$: $582.2$ vs.\ $1{,}527.1\text{ ms}$), reduces 128K KV memory by $99.8\%$ ($5.00\text{ MB}$ vs.\ $3{,}072\text{ MB}$), supports zero-shot test-time capacity scaling ($C=256 \to 1024$, reaching $1.2496$ at $8\text{K}$ with $0\%$ drops), and extrapolates $16\times$ zero-shot ($512 \to 8192$) at $100.0\%$ MQAR-32 accuracy where FullCausal (+KS) collapses to $1.0\%$.
+\noindent Sub-quadratic linear recurrent architectures such as Gated DeltaNet achieve $O(1)$ inference state memory, yet suffer from fixed-rank Householder erasure cross-talk on long-gap multi-query associative recall (MQAR) and trail Softmax attention in language modeling even when equipped with standard causal depthwise short convolutions (\texttt{ShortConv4+SiLU}). Conversely, Softmax attention excels at sharp associative retrieval---and extrapolates in length via NoPE, ALiBi, or YaRN frequency scaling---but incurs $O(L)$ key-value cache growth ($3{,}072\text{ MB}$ at $128\text{K}$ tokens) and $O(L^2)$ prefill latency. We introduce \textbf{MES-KV} (\emph{Memory-Eviction Softmax KV}), a strictly $O(1)$-memory hybrid architecture pairing local RoPE sliding-window attention ($W=128$) with a chunk-recurrent, fixed-capacity NoPE eviction slot bank ($C=256$) and \textbf{Shared Query-Aligned Key-Shift (QAKS)}, $k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2}s_t)k_t + \sin(\frac{\pi}{2}s_t)q_{t-1}$. Through theoretical gradient analysis and a controlled $3\times 5$ factorial study in \texttt{galois-rs} ($256\text{ KiB}$ evaluation corpus), we demonstrate three core findings: (1)~unlike Olsson-style key smearing ($k_{t-1}$), which initializes in a zero-gradient saddle point ($\mathbb{E}[q_i^\top k_{j-1}]=0$), yields negligible gain on RoPE attention ($-0.0006\text{ nats}$), and collapses on slot-bank MQAR-64/32 ($3.9\% / 7.6\%$), mixing $q_{t-1}$ exploits positive-definite query self-similarity ($q_i^\top q_{j-1} = \|q_i\|_2^2 > 0$ at step~$0$) while preserving $Q/K$ subspace orthogonality against false cosine merges, lifting MES-KV MQAR-64/32 to $99.0\% / 100.0\%$ with a widening language-modeling lead across training ($-0.027 \to -0.074\text{ nats}$ on FullCausal; $-0.085\text{ nats}$ on MES-KV); (2)~equipping Gated DeltaNet with standard \texttt{ShortConv(k=4)+SiLU}, unit-$L_2$ post-shift re-normalization, fair parallel SWA-QAKS, and a learning-rate sweep substantially strengthens the GDN baseline ($-0.7398\text{ nats}$ pure; $1.3585$ hybrid), yet adding Key-Shift onto the \texttt{GDN+Conv4} recurrence degrades language modeling ($+0.1927$ pure; $+0.0022$ hybrid) and hybrid \texttt{GDN+Conv4} still collapses on window-exceeding MQAR ($1.3\%$ vs.\ MES-KV $100.0\%$) while trailing Hybrid-MES-KV by $0.073\text{ nats}$; and (3)~at $38\text{M}$ parameters, Hybrid-MES-KV matches $O(L)$ FullCausal (+QAKS) within statistical parity at $1\times$ ($1.2128\text{--}1.2150$ vs.\ $1.2174$) while reducing $128\text{K}$ KV memory by $99.7\%\text{--}99.8\%$ ($5.00\text{--}8.00\text{ MB}$ vs.\ $3{,}072\text{ MB}$), training at $93.7\%$ of FullCausal speed ($31{,}622\text{ tok/s}$ in $3{:}1$ sparse layout), accelerating $32\text{K}$ prefill by $2.62\times$ ($582.2$ vs.\ $1{,}527.1\text{ ms}$), beating local \texttt{SWA-Only} by $-0.046\text{ nats}$ at $8\times$ real-corpus extrapolation via chunk-normalized utility decay and zero-shot bank expansion ($C=256 \to 1024$, $0.0\%$ drops), and matching $O(L)$-memory \texttt{FullCausal (NoPE)} and \texttt{FullCausal (RoPE+YaRN)} at $100.0\%$ $16\times$ zero-shot MQAR recall ($512 \to 8192$).
 \end{abstract}
 
-\section{Method}
-Each global MES-KV head maintains a fixed-capacity slot bank $(B^K, B^V) \in \mathbb{R}^{C \times d_h}$ ($C=256$) without rotary position embeddings (NoPE), paired with a local sliding-window attention branch ($W=128$). For token $t$:
+\section{Introduction: Explicit Softmax Slot Banks and Single-Layer Induction}
+\label{sec:intro}
+
+Compressing the $O(L)$ key-value cache of autoregressive Transformers into a strictly bounded $O(1)$ state exposes a fundamental tension between \emph{sharpness of associative addressing} and \emph{single-layer relational binding}. Matrix-valued linear recurrences such as Mamba-2 and Gated DeltaNet (GDN)~\cite{yang2024gated} compress history into a fixed-size fast-weight state $S_t \in \mathbb{R}^{d_v \times d_k}$ updated via rank-1 Householder erasures $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$. In modern DeltaNet implementations, causal depthwise short convolutions (\texttt{ShortConv}, width $k=4$ with $\mathrm{SiLU}$) after linear $(Q, K, V)$ projections provide a local n-gram shortcut that is critical for language-modeling quality. Even with \texttt{ShortConv4}, however, linear readout $o_t = S_t q_t$ lacks exponential Softmax separation: once hundreds of distractor tokens or dozens of bindings accumulate in $S_t$, linear superposition cross-talk degrades both open-vocabulary language modeling and long-gap associative recall~\cite{arora2023zoology}.
+
+Explicit fixed-capacity Softmax KV banks---maintaining $C$ discrete $(K, V)$ slots without rotary position embeddings (NoPE) and merging or evicting entries online~\cite{goldstein2026kvm}---retain exponential Softmax addressing in strictly $O(1)$ memory. Yet stripping positional phases creates an immediate bootstrapping failure on 2-token associative bindings $(x_{t-1}=\text{key},\, x_t=\text{value})$ once the pair exits the local sliding window $W$: at token $t$, a standard content key $k_t = W_K h_t$ represents only the \emph{value} token, so a future query $q_T = W_Q h_T$ searching for $\text{key}$ ($h_T \approx h_{t-1}$) has zero alignment with slot $t$ in a single attention hop unless the write key at $t$ mixes in representation from $t-1$.
+
+Two distinct families of causal 1-step key shifting exist in prior literature, but their interaction with similarity-merging Softmax slot banks has not previously been analyzed:
+\begin{itemize}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
+    \item \textbf{Key-to-Key Smearing ($k_{t-1}$):} Olsson et al.~\cite{olsson2022induction} introduced learned key smearing across adjacent positions to enable 1-layer attention-only induction heads, and KV Shifting Attention~\cite{kvshift2024} generalized learned temporal shifting of keys and values for standard $O(L)$ Transformers.
+    \item \textbf{Query-to-Key Shifting ($q_{t-1}$):} Altena~\cite{altena2026deltastream} introduced unit-sphere Query-Aligned Key Shift (QAKS) within \emph{DeltaStream}~v1.1's linear recurrence tier, rotating $k_t$ toward the preceding \emph{query} $q_{t-1}$ rather than $k_{t-1}$.
+\end{itemize}
+
+In this paper, we prove theoretically and verify empirically that shifting toward $q_{t-1}$ rather than $k_{t-1}$ is \emph{decisive} for fixed-capacity Softmax eviction banks---lifting 4-layer MES-KV recall from $3.9\%$ ($k_{t-1}$) to $99.0\%\text{--}100.0\%$ ($q_{t-1}$)---whereas adding either shift onto \texttt{ShortConv4}-equipped Gated DeltaNet \emph{degrades} language modeling due to rank-1 Householder erasure along $\hat{q}_{t-1}$.
+
+\textbf{Contributions.} We present \textbf{MES-KV}, implemented in zero-dependency Rust and custom CUDA in \texttt{galois-rs} (Figure~\ref{fig:arch}):
 \begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-    \item \textbf{Query-Aligned Key-Shift:} $s_t = \sigma(W_s h_t)$, $k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2} s_t) k_t + \sin(\frac{\pi}{2} s_t) q_{t-1}$ (strictly causal).
-    \item \textbf{Chunked Causal Retrieval:} Chunk $c > 0$ attends via BF16 Tensor-Core Softmax exclusively to bank slots written by chunks $0 \dots c-1$, with head-wise recency bias $-\text{slope}_h \log(1 + t - \text{pos}_m)$.
-    \item \textbf{Similarity Merging \& Utility Eviction:} Each token computes $\beta_t = \sigma(W_\beta h_t)$ and maximum cosine similarity $\text{sim}_{\max}$ to active slots. If $\text{sim}_{\max} \ge \tau$ ($\tau=0.85$), the slot is updated smoothly; otherwise a free slot is allocated or the lowest-utility slot is evicted when $0.10 + 0.40\beta_t \ge u_{\min}$.
+    \item \textbf{Theory \& $3\times 5$ Factorial Isolation of $q_{t-1}$ QAKS vs.\ $k_{t-1}$ Smearing and \texttt{ShortConv4} GDN:} We prove (Proposition~\ref{prop:qaks}) that $k_{t-1}$ smearing starts at a zero-expected-gradient saddle point ($\mathbb{E}[\langle q_T, k_{t-1}\rangle]=0$) and forces $W_K \to W_Q$ subspace collapse that triggers false-positive cosine slot merges, whereas $q_{t-1}$ QAKS yields deterministic step-0 alignment ($\langle q_T, q_{t-1}\rangle = d_h > 0$) while preserving $Q/K$ orthogonality. We further prove (Proposition~\ref{prop:gdn}) and confirm against an LR-swept \texttt{ShortConv4+SiLU} GDN baseline why QAKS hurts linear Delta recurrences on dense text ($+0.1927$ pure; $+0.0022$ hybrid) while giving Hybrid-MES-KV a $-0.0726\text{ nat}$ lead.
+    \item \textbf{Chunk-Normalized Utility Eviction, Zero-Shot Bank Expansion \& Length Extrapolation:} Normalizing accumulated slot attention mass by chunk length ($u_m \leftarrow 0.92 u_m + \Delta u_m / L_c$) eliminates utility saturation ($58.9\% \to 11.1\%$ drops at $8\text{K}$), unlocks zero-shot test-time capacity scaling ($C=256 \to 1024$, $0.0\%$ drops), matches $O(L)$-memory \texttt{FullCausal (NoPE / RoPE+YaRN)} at $100.0\%$ $16\times$ MQAR extrapolation in $O(1)$ memory, and reveals an \emph{inverted compression pyramid} across depth.
+    \item \textbf{XOR-Swizzled \texttt{SMEM64} \& Sync-Free Rewind CUDA Kernels:} On-chip BF16x2 XOR-swizzled key banks and slot-partitioned sync-free backward rewind kernels achieve $31{,}622\text{ tok/s}$ training at $38\text{M}$ ($93.7\%$ of FullCausal) and $2.62\times$ faster $32\text{K}$ prefill in $5.00\text{ MB}$ of $128\text{K}$ KV state ($-99.8\%$).
 \end{enumerate}
 
-\section{Main Experiments}
-All experiments are implemented in \texttt{galois-rs} (zero-dependency Rust + custom CUDA kernels) and run on a single NVIDIA RTX 5060 Ti. Language modeling is evaluated on a 2.15B-byte English corpus with byte-level tokenization; synthetic retrieval uses MQAR-64 and MQAR-32. Tables~1--4 summarize our 38M flagship comparison, long-context prefill latency, Key-Shift factorial confounder check, and real-corpus zero-shot length extrapolation.
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.78cm, inner sep=4.5pt, line width=0.65pt},
+    corebox/.style={box, draw=primary!80!black, fill=primary!7},
+    rtbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    kvbox/.style={box, draw=kvcol!80!black, fill=kvcol!8},
+    swabox/.style={box, draw=tprcol!80!black, fill=tprcol!8},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt}
+]
+  \node[corebox, minimum width=2.3cm] (in) at (0, 0) {Pre-RMSNorm $h_t$\\$Q,K,V$ + QK-Norm};
+
+  \node[rtbox, minimum width=3.9cm] (qaks) at (3.75, 0) {\textbf{Shared QAKS ($q_{t-1}$ Mix)}\\$s_t = \sigma(W_s h_t + b_h)$\\$k^{\mathrm{mes}}_t = \cos(\frac{\pi}{2}s_t)k_t + \sin(\frac{\pi}{2}s_t)q_{t-1}$};
+
+  \node[swabox, minimum width=5.3cm] (swa) at (9.15, 0.88) {\textbf{Local Branch: RoPE SWA ($W=128$)}\\$\mathrm{RoPE}(q_t, k^{\mathrm{mes}}_t)$ $\to$ Online Flash-SDPA\\Head Gate $\sigma(W_{\mathrm{loc}} h_t) \odot o^{\mathrm{swa}}_t$};
+
+  \node[kvbox, minimum width=5.3cm] (mes) at (9.15, -0.88) {\textbf{Global Branch: NoPE MES-KV ($C=256{\to}1024$)}\\Chunk Causal Read (Recency Bias) + \texttt{SMEM64} Update\\Merge ($\text{sim}_{\max}\ge 0.85$) / Norm-Utility Evict ($0.92 u + \Delta u/L_c$)};
+
+  \node[corebox, minimum width=2.25cm] (out) at (13.7, 0) {Gated Sum\\$o^{\mathrm{swa}}_t + o^{\mathrm{mes}}_t$\\Out Proj $W_O$};
+
+  \draw[arr] (in) -- (qaks);
+  \draw[arr] (qaks.east) -- ++(0.3,0) |- (swa.west);
+  \draw[arr] (qaks.east) -- ++(0.3,0) |- (mes.west);
+  \draw[arr] (swa.east) -- ++(0.25,0) |- (out.west);
+  \draw[arr] (mes.east) -- ++(0.25,0) |- (out.west);
+\end{tikzpicture}}
+\vspace{-4pt}
+\caption{Architecture of a hybrid \textbf{MES-KV} layer. A single causal Query-Aligned Key-Shift ($k^{\mathrm{mes}}_t$) is shared across the local RoPE sliding-window branch and the position-free (NoPE) fixed-capacity eviction slot bank. In $3{:}1$ sparse hybrids ($4/12$ layers), non-bank layers run only the top RoPE SWA (+QAKS) path, reducing $128\text{K}$ state+KV memory to $5.00\text{ MB}$.}
+\label{fig:arch}
+\end{figure}
+
+\section{Method and Theoretical Analysis}
+\label{sec:method}
+
+Let $h_t = \mathrm{RMSNorm}(x_t) \in \mathbb{R}^d$ denote the pre-normalized residual state at token $t \in \{0, \dots, L-1\}$, projected per head $h \in \{1, \dots, H\}$ ($d_h = d/H = 64$) to RMSNormed queries $q_t = \mathrm{RMSNorm}(W_Q h_t)$, keys $k_t = \mathrm{RMSNorm}(W_K h_t)$ ($\|q_t\|_2 \approx \|k_t\|_2 \approx \sqrt{d_h}$), and value-residual-augmented values $v_t$.
+
+\subsection{Query-Aligned Key-Shift vs.\ Key Smearing and \texorpdfstring{\texttt{ShortConv4}}{ShortConv4} DeltaNet}
+
+For $t \ge 1$, MES-KV computes a per-head shift gate $s_t = \sigma(w_{s,h}^\top h_t + b_h)$ with bi-modal head bias ($b_h = -4.0$ on the first $H/2$ heads to preserve unshifted atomic keys $s_t \approx 0.018$, and $b_h = -0.5$ on the remaining $H/2$ heads to encourage relational induction $s_t \approx 0.38$) and forms the norm-preserving spherical interpolation:
+\begin{equation}
+\label{eq:qaks}
+k^{\mathrm{mes}}_t(\theta_t) = \cos(\theta_t)\, k_t + \sin(\theta_t)\, q_{t-1}, \qquad \theta_t = \tfrac{\pi}{2} s_t \in \left(0, \tfrac{\pi}{2}\right), \qquad k^{\mathrm{mes}}_0 = k_0.
+\end{equation}
+Key-smearing baselines~\cite{olsson2022induction,kvshift2024} replace $q_{t-1}$ with $k_{t-1}$ under the exact same parameterization and bias initialization: $k^{\mathrm{smear}}_t(\theta_t) = \cos(\theta_t) k_t + \sin(\theta_t) k_{t-1}$.
+
+\begin{proposition}[Step-0 Saddle-Point Breaking \& Merge-Orthogonality of $q_{t-1}$ QAKS]
+\label{prop:qaks}
+Consider an associative binding $(x_{t-1}=\kappa,\, x_t=\nu)$ stored in slot $m^*$ of a NoPE Softmax slot bank of capacity $C$ and merge threshold $\tau \in (0, 1)$, queried at $T > t + W$ by cue $x_T = \kappa$ ($h_T = h_{t-1}$) under independent zero-mean isotropic initialization of $W_Q, W_K \in \mathbb{R}^{d_h \times d}$. Then:
+\begin{enumerate}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
+    \item \textbf{Zero-Gradient Saddle vs.\ Positive-Definite Self-Alignment:} Under $k_{t-1}$ smearing, the expected induction logit vanishes at initialization: $\mathbb{E}_{W_Q, W_K}[\langle q_T, k_{t-1} \rangle] = \mathbb{E}[h_{t-1}^\top W_Q^\top W_K h_{t-1}] = 0$, leaving bank attention near-uniform ($p_{T,m^*} \approx 1/C$) and the expected gate derivative $\mathbb{E}[\partial \mathcal{L}_T / \partial \theta_t] = 0$. Under $q_{t-1}$ QAKS, $q_T = q_{t-1}$ identically, giving deterministic positive alignment $\langle q_T, q_{t-1} \rangle = \|q_{t-1}\|_2^2 = d_h$ (boosting logit $a_{T,m^*}$ by $\sqrt{d_h} \sin\theta_t = 8\sin\theta_t$ for $d_h=64$) and strictly negative gradient $\partial \mathcal{L}_T / \partial \theta_t < 0$ from step~$0$ without requiring $W_Q^\top W_K \approx I$.
+    \item \textbf{Protection Against Premature Cosine Slot Merging:} For $k_{t-1}$ smearing to reach $\langle q_T, k_{t-1} \rangle \to d_h$, gradient descent must align $W_K \to W_Q$. Collapsing $Q/K$ subspace asymmetry causes distinct bindings whose current value token approximates a previous cue token ($h_{t'} \approx h_{t-1}$) to exhibit high cross-term cosine similarity $\langle k_{t'}, k_{t-1}\rangle \approx d_h$, crossing $\tau=0.85$ and corrupting stored values via false EMA merges. Under $q_{t-1}$ QAKS, $W_Q$ and $W_K$ remain mutually orthogonal ($\mathbb{E}[\langle k_{t'}, q_{t-1}\rangle]=0$), so $\langle \hat{k}^{\mathrm{mes}}_t, \hat{k}^{\mathrm{mes}}_{t'}\rangle \ge \tau$ holds only when \emph{both} cue and value representations match.
+\end{enumerate}
+\end{proposition}
+
+\begin{proposition}[Householder Erasure Cross-Talk in Key-Shifted \texttt{ShortConv4} Gated DeltaNet]
+\label{prop:gdn}
+In a Gated DeltaNet layer equipped with causal depthwise \texttt{ShortConv(k=4)+SiLU} on $(Q, K, V)$ and unit-$L_2$-normalized state update $S_t = \alpha_t S_{t-1}(I - \beta_t \tilde{k}_t \tilde{k}_t^\top) + \beta_t v_t \tilde{k}_t^\top$ ($\|\tilde{k}_t\|_2 = 1$), rotating $\tilde{k}_t$ toward $\hat{q}_{t-1}$ aligns the rank-1 Householder erasure operator $\beta_t \tilde{k}_t \tilde{k}_t^\top$ directly with the preceding token's query readout direction $\hat{q}_{t-1}$. While this rank-1 binding can solve sparse synthetic 2-token recall over moderate gaps, in dense natural-language streams \texttt{ShortConv4} already extracts local $4$-gram shifts whereas Householder erasure along $\hat{q}_{t-1}$ destructively overwrites overlapping contextual associations in $S_{t-1}$, worsening language-modeling cross-entropy. Discrete Softmax slots $(B^K_m, B^V_m)$ perform zero cross-slot Householder erasure.
+\end{proposition}
+
+\subsection{Chunked Causal Retrieval, Normalized Utility Eviction \& \texorpdfstring{\texttt{SMEM64}}{SMEM64} Kernels}
+
+\textbf{Chunked Causal Retrieval.} Sequences are partitioned into chunks of length $L_c = W$ ($64$ at $6\text{L}$, $128$ at $38\text{M}$). Because the local RoPE SWA branch covers intra-chunk and boundary tokens $[t-W+1, t]$, global MES-KV retrieval for $t \in \text{chunk } c$ attends via BF16 Tensor-Core Softmax strictly to active slots $m \in \{0, \dots, C_{\mathrm{act}}-1\}$ committed by chunks $0 \dots c-1$, augmented with a parameter-free multi-scale recency bias ($\text{slope}_h = 2^{-h}$):
+\begin{equation}
+\label{eq:read}
+a_{t,m} = \frac{\langle q_t, B^K_m \rangle}{\sqrt{d_h}} - \text{slope}_h \ln(1 + t - \text{pos}_m), \qquad p_{t,m} = \frac{e^{a_{t,m}}}{\sum_{n} e^{a_{t,n}}}, \qquad o^{\mathrm{mes}}_t = \sum_{m} p_{t,m} B^V_m.
+\end{equation}
+
+\textbf{Chunk-Normalized Utility \& Thresholded Merge-or-Evict.} Across chunk $c$, active slot $m$ accumulates attention mass $\Delta u_m = \sum_{t \in \text{chunk } c} p_{t,m}$. Unnormalized updates ($u_m \leftarrow 0.92 u_m + \Delta u_m$) scale linearly with $L_c$, driving $u_m$ above the incoming write ceiling $0.10 + 0.40\beta_t \le 0.50$ and freezing early slots ($0.4\%$ evictions, $58.9\%$ drops at $8\text{K}$). Normalizing by chunk length,
+\begin{equation}
+\label{eq:util}
+u_m \leftarrow 0.92\, u_m + \frac{\Delta u_m}{L_c},
+\end{equation}
+bounds average steady-state utility to $\approx 12.5/C$ independently of $L_c$. At chunk boundary $c$, tokens update $(B^K, B^V)$ sequentially using write gate $\beta_t = \sigma(w_{\beta,h}^\top h_t)$ and maximum cosine similarity $s^* = \max_m \langle \hat{k}^{\mathrm{mes}}_t, \hat{B}^K_m \rangle$:
+\begin{itemize}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
+    \item \emph{Similarity Merge ($s^* \ge \tau$, $\tau = 0.85$):} Smoothly update slot $m^*$ via $B^K_{m^*} \leftarrow (1 - \eta_t) B^K_{m^*} + \eta_t k^{\mathrm{mes}}_t$ and $B^V_{m^*} \leftarrow (1 - \eta_t) B^V_{m^*} + \eta_t v_t$ ($\eta_t = 0.25 \beta_t$), refreshing $\text{pos}_{m^*}$ and incrementing $u_{m^*}$.
+    \item \emph{Insert or Utility Eviction ($s^* < \tau$):} Allocate a free slot if $C_{\mathrm{act}} < C$; else find $m_{\min} = \arg\min_m u_m$ and overwrite slot $m_{\min}$ when $0.10 + 0.40\beta_t \ge u_{m_{\min}}$ (otherwise drop token $t$). Because zero learned parameters depend on $C$, checkpoints trained at $C_{\mathrm{train}}=256$ scale \emph{zero-shot} to $C_{\mathrm{eval}} \in \{512, 1024\}$ at inference.
+\end{itemize}
+
+\textbf{XOR-Swizzled \texttt{SMEM64} \& Sync-Free Rewind CUDA Kernels.} In \texttt{kernels/mes\_kv.cu}, normalized slot keys $\hat{B}^K \in \mathbb{R}^{256 \times 64}$ reside on-chip in shared memory as XOR-swizzled \texttt{\_\_nv\_bfloat162} pairs (\texttt{k\_mes\_update\_\allowbreak chunk\_smem64}), eliminating 32-way bank conflicts during all-slots cosine search while deferring global Value writes across 8 warps. Exact $O(1)$-state backpropagation stores only chunk-boundary snapshots plus compact per-token undo records, rewinding each chunk via slot-partitioned sync-free waves (\texttt{k\_mes\_rewind\_\allowbreak chunk\_bwd\_waves64}) that cut 10-layer $38\text{M}$ step time from $185.0\text{ ms}$ to $148.9\text{ ms}$ ($+24.5\%$).
+
+\section{Experiments}
+\label{sec:exp}
+
+All architectures are trained and benchmarked in \texttt{galois-rs} on a single \textbf{NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, CUDA 13.5)} with $0\%$ background GPU contention verified prior to timed runs, sharing identical $\mathrm{ReLU}^2$ FFNs, QK-RMSNorm, value residuals, and \texttt{NorMuon} 2D matrix optimization (\texttt{AdamW} with zero weight decay on 1D norms, gates, and depthwise causal convolutions). Real-corpus language modeling uses a non-repeating $2.15\text{B}$-byte English corpus (\texttt{train.bin} / \texttt{val.bin}) reported in nats/byte.
+
+\subsection{\texorpdfstring{$3 \times 5$}{3x5} Factorial Confounder Check: \texorpdfstring{$q_{t-1}$}{q\_(t-1)} QAKS vs.\ \texorpdfstring{$k_{t-1}$}{k\_(t-1)} Smearing \& \texorpdfstring{\texttt{ShortConv4}}{ShortConv4} GDN}
+
+To rigorously isolate $q_{t-1}$ QAKS against external confounders, we evaluate all three shift conditions (\texttt{no KS}, Olsson-style \texttt{+Smeared} $k_{t-1}$~\cite{olsson2022induction,kvshift2024}, and \texttt{+QAKS} $q_{t-1}$) across five backbone families, upgrading Gated DeltaNet~\cite{yang2024gated} with width-4 causal depthwise \texttt{ShortConv(k=4)+SiLU} after $(Q, K, V)$ projections (lag-0 identity initialization), post-shift unit-$L_2$ key re-normalization (so Householder projectors remain exact rank-1 reflections), Key-Shift parity on the parallel SWA branch in \texttt{Hybrid-GDN}, and a 4-point learning-rate sweep ($\text{lr} \in \{1, 2, 3, 4\} \times 10^{-3}$). Table~\ref{tab:lm_factorial} reports $6\text{L}$ language-modeling trajectories ($\text{steps } 200 \to 500 \to 1500$, $6.14\text{M}$ training bytes) evaluated over a \textbf{$256\text{ KiB}$ ($262{,}144$-byte, $512 \times 512$)} held-out validation set. Table~\ref{tab:mqar_factorial} reports $4\text{L}$ associative recall and zero-shot $16\times$ length extrapolation ($L = 512 \to 8192$) on dense \textbf{MQAR-64} and long-distractor-gap \textbf{MQAR-32} (where all key-value pairs reside outside the local window $W=64$), alongside $O(L)$-memory length-extrapolating full-attention baselines: \textbf{\texttt{FullCausal-NoPE (+QAKS)}}~\cite{kazemnejad2023nope} and \textbf{\texttt{FullCausal-RoPE + zero-shot YaRN (+QAKS)}}~\cite{peng2024yarn}.
 
 \begin{table}[!htbp]
 \centering
-\caption{Flagship 38M LM Showdown ($d=512, H=8, 12\text{L}, \text{seq}=1024, W=128, B=4, 1000\text{ steps}$; baseline unnormalized utility, see Table~4 for normalized utility).}
+\caption{$3\times 5$ Language-Modeling Factorial Confounder Check ($6\text{L}, d=256, H=4, \text{seq}=512, W=64, B=8, 1500\text{ steps} = 6.14\text{M}$ bytes; evaluated over \textbf{$256\text{ KiB} = 262{,}144$ bytes} in nats/byte).}
+\label{tab:lm_factorial}
+\vspace{2pt}
+\begin{tabularx}{\linewidth}{Yrrrrrr}
+\toprule
+Architecture \& Shift Variant & Params & tok/s & Val@200 & Val@500 & \textbf{Val@1500} $\downarrow$ & $\Delta_{\text{KS}}$ (@1500) \\
+\midrule
+FullCausal-RoPE (no KS)                     & 4.79M & 266,853 & 1.8107 & 1.6054 & 1.3740 & --- \\
+FullCausal-RoPE (+Smeared $k_{t-1}$)        & 4.80M & 238,448 & 1.8023 & 1.6068 & 1.3734 & $-0.0006$ \\
+FullCausal-RoPE (+QAKS $q_{t-1}$)           & 4.80M & 244,466 & 1.7836 & 1.5402 & \textbf{1.2998} & $\mathbf{-0.0742}$ \\
+\midrule
+SWA-Only, $W{=}64$ (no KS)                  & 4.81M & 254,853 & 1.7665 & 1.5971 & 1.3687 & --- \\
+SWA-Only, $W{=}64$ (+Smeared $k_{t-1}$)     & 4.82M & 235,831 & 1.7584 & 1.5941 & 1.3685 & $-0.0002$ \\
+SWA-Only, $W{=}64$ (+QAKS $q_{t-1}$)        & 4.82M & 232,999 & 1.7592 & 1.5851 & \textbf{1.3489} & $-0.0198$ \\
+\midrule
+Pure-GDN (no ShortConv4, no KS)             & 4.82M & 116,829 & 2.5990 & 2.4998 & 2.2177 & --- \\
+Pure-GDN (+ShortConv4, no KS)               & 4.83M &  97,199 & 2.0849 & 1.7776 & \textbf{1.4779} & --- ($-0.7398$ vs.\ no-Conv) \\
+Pure-GDN (+ShortConv4, +Smeared $k_{t-1}$)  & 4.84M &  92,832 & 2.2453 & 1.8103 & 1.5443 & $+0.0664$ (degrades) \\
+Pure-GDN (+ShortConv4, +QAKS $q_{t-1}$)     & 4.84M &  93,290 & 2.1101 & 1.9402 & 1.6706 & $+0.1927$ (degrades) \\
+\midrule
+Hybrid-GDN (2+4, +ShortConv4, no KS)        & 4.83M & 118,982 & 1.8717 & 1.6281 & 1.3768 & --- \\
+Hybrid-GDN (+ShortConv4, +SWA-QAKS, $\text{lr}{=}3\text{e-}3$) & 4.83M & 113,344 & 1.8425 & 1.6134 & 1.3587 & $-0.0181$ (SWA branch) \\
+Hybrid-GDN (+ShortConv4, +SWA-QAKS, best LR)$^\dagger$ & 4.83M & 106,543 & 1.8298 & 1.6087 & \textbf{1.3585} & $-0.0183$ (beats SWA no-KS) \\
+Hybrid-GDN (+ShortConv4, +SWA\&GDN-QAKS)    & 4.84M & 109,165 & 1.8546 & 1.6238 & 1.3609 & $+0.0022^*$ (GDN-KS hurts) \\
+\midrule
+Hybrid-MES-KV (4/6, no KS)                  & 4.81M & 172,038 & 1.7827 & 1.5988 & 1.3705 & --- \\
+Hybrid-MES-KV (4/6, +Smeared $k_{t-1}$)     & 4.82M & 105,265 & 1.7656 & 1.5925 & 1.2953 & $-0.0752$ \\
+\textbf{Hybrid-MES-KV (4/6, +QAKS $q_{t-1}$)} & \textbf{4.82M} &  81,136 & \textbf{1.6777} & \textbf{1.5070} & \textbf{1.2859} & $\mathbf{-0.0846}$ (\textbf{$-0.0726$ vs.\ GDN}) \\
+\bottomrule
+\end{tabularx}
+\vspace{2pt}
+{\scriptsize $^\dagger$4-point LR sweep on \texttt{Hybrid-GDN (+ShortConv4, +SWA-QAKS)}: $\text{lr}=10^{-3} \to 1.3807$, $2\times 10^{-3} \to 1.3649$, $3\times 10^{-3} \to 1.3587$, $4\times 10^{-3} \to \mathbf{1.3585}$. $^*$Marginal delta of adding GDN-branch QAKS onto \texttt{Hybrid-GDN (+ShortConv4, +SWA-QAKS)} at matched $\text{lr}=3\times 10^{-3}$ ($1.3587 \to 1.3609$).}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Zero-Shot $16\times$ Associative Recall Extrapolation ($4\text{L}, d=256, H=4, W=64$, trained at $L=512$ for $800\text{ steps}$, $B=16$, evaluated up to $L=8192$) against \texttt{ShortConv4} GDN and $O(L)$-memory \texttt{NoPE} / \texttt{RoPE+YaRN} full attention.}
+\label{tab:mqar_factorial}
 \vspace{2pt}
 \resizebox{\linewidth}{!}{%
-\begin{tabular}{lrrrrrr}
+\begin{tabular}{lrrrrrrrrrrl}
+\toprule
+& \multicolumn{5}{c}{\textbf{MQAR-64} (64 pairs, dense bank load)} & \multicolumn{5}{c}{\textbf{MQAR-32} (32 pairs, $380$-tok distractor gap)} & \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-11}
+Model ($4\text{L}$, train $L{=}512$) & s200 & @512 & @2K & @4K & \textbf{@8K ($16\times$)} & s200 & @512 & @2K & @4K & \textbf{@8K ($16\times$)} & State Mem \\
+\midrule
+FullCausal-RoPE (no KS)              &   2.6\% &   4.4\% &   1.0\% &   3.1\% &   4.2\% &   3.1\% &   9.1\% &   4.2\% &   2.1\% &   4.2\% & $O(L)$ KV \\
+FullCausal-RoPE (+Smeared $k_{t-1}$) & 100.0\% & 100.0\% &   3.1\% &   1.0\% &   0.0\% & 100.0\% & 100.0\% &   2.1\% &   3.1\% &   4.2\% & $O(L)$ KV \\
+FullCausal-RoPE (+QAKS $q_{t-1}$)    & 100.0\% & 100.0\% &  21.9\% &   2.1\% &   2.1\% & 100.0\% & 100.0\% &  16.1\% &   1.0\% &   0.0\% & $O(L)$ KV \\
+\hspace{0.4em}$\to$ zero-shot \textbf{RoPE+YaRN} (+QAKS) & 100.0\% & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & 100.0\% & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & $O(L)$ KV \\
+FullCausal-\textbf{NoPE} (+QAKS $q_{t-1}$) & 100.0\% & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & 100.0\% & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & $O(L)$ KV \\
+\midrule
+Pure-GDN (+Conv4, no KS)             &   0.5\% &   2.3\% &   1.6\% &   3.1\% &   2.1\% &   1.0\% &   3.6\% &   3.6\% &   3.1\% &   0.0\% & $O(1)$ Fast-Wt \\
+Pure-GDN (+Conv4, +QAKS $q_{t-1}$)   &   2.1\% &  99.5\% &  99.0\% &  99.0\% &  95.8\% &   1.0\% &   1.3\% &   0.5\% &   4.2\% &   4.2\% & $O(1)$ Fast-Wt \\
+Hybrid-GDN (+Conv4, no KS)           &   0.5\% &   1.3\% &   1.6\% &   1.0\% &   2.1\% &   1.0\% &   3.1\% &   1.6\% &   2.1\% &   0.0\% & $O(1)$ Fast-Wt \\
+Hybrid-GDN (+Conv4, +SWA-QAKS)       &   0.5\% &   1.3\% &   1.6\% &   1.0\% &   2.1\% &   1.0\% &   1.3\% &   3.1\% &   5.2\% &   6.2\% & $O(1)$ Fast-Wt \\
+Hybrid-GDN (+Conv4, +SWA\&GDN-QAKS)  &   1.0\% &   1.3\% &   1.6\% &   1.0\% &   2.1\% &   1.0\% &   1.3\% &   2.1\% &   0.0\% &   0.0\% & $O(1)$ Fast-Wt \\
+\midrule
+MES-KV (3/4, no KS)                  &   1.6\% &   3.6\% &   3.6\% &   2.1\% &   2.1\% &   3.6\% &   8.6\% &   5.2\% &  13.5\% &   6.2\% & $O(1)$ Slot Bank \\
+MES-KV (3/4, +Smeared $k_{t-1}$)     &   1.0\% &   3.9\% &   2.6\% &   5.2\% &  10.4\% &   3.1\% &   7.6\% &   5.7\% &  12.5\% &   4.2\% & $O(1)$ Slot Bank \\
+\textbf{MES-KV (3/4, +QAKS $q_{t-1}$, $C{=}256$)} & \textbf{99.0\%} & \textbf{99.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & 89.6\% & \textbf{97.9\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & $\mathbf{O(1)}$ \textbf{Slot Bank} \\
+\hspace{0.4em}$\to$ zero-shot $\mathbf{C=1024}$ (+QAKS) & \textbf{99.0\%} & \textbf{99.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{97.9\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{100.0\%} & $\mathbf{O(1)}$ \textbf{Slot Bank} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Tables~\ref{tab:lm_factorial} and~\ref{tab:mqar_factorial} resolve four key architectural questions:
+\begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+    \item \textbf{Why $q_{t-1}$ QAKS Beats $k_{t-1}$ Smearing (Proposition~\ref{prop:qaks}):} On RoPE \texttt{FullCausal} and \texttt{SWA-Only}, $k_{t-1}$ smearing remains trapped near its zero-gradient saddle point ($-0.0006$ and $-0.0002\text{ nats}$), whereas $q_{t-1}$ QAKS achieves $-0.0742$ and $-0.0198\text{ nats}$. Crucially, on \texttt{MES-KV}, $k_{t-1}$ smearing \emph{collapses completely on both MQAR-64 ($3.9\%$) and MQAR-32 ($7.6\%$)} due to false cosine merges and weak step-0 bank gradients, whereas $q_{t-1}$ QAKS groks both tasks by step~$200$ ($99.0\% / 97.9\%$) and reaches $100.0\%$ at $16\times$ length ($8\text{K}$).
+    \item \textbf{Persistence Across Training Horizon ($\text{step } 200 \to 500 \to 1500$):} Rather than being an early-step transient that disappears once multi-layer induction heads form, QAKS's gain on \texttt{FullCausal} \emph{grows monotonically} from $-0.0271\text{ nats}$ at step~$200$ to $-0.0652$ at step~$500$ and $\mathbf{-0.0742}$ at step~$1500$ ($6.14\text{M}$ bytes), while \texttt{Hybrid-MES-KV (+QAKS)} maintains a $-0.0846\text{ nat}$ margin over \texttt{no-KS} and outperforms even $O(L)$ \texttt{FullCausal (+QAKS)} ($1.2859$ vs.\ $1.2998$) due to explicit local/global branch specialization.
+    \item \textbf{Fair \texttt{ShortConv4} Gated DeltaNet Baseline (Proposition~\ref{prop:gdn}):} Adding causal \texttt{ShortConv(k=4)+SiLU} improves \texttt{Pure-GDN} by $\mathbf{-0.7398\text{ nats}}$ ($2.2177 \to 1.4779$), and restoring parallel SWA-QAKS + LR tuning lifts \texttt{Hybrid-GDN (+Conv4)} to $\mathbf{1.3585}$ (properly outperforming \texttt{SWA-Only no-KS} $1.3687$). Nevertheless, adding Key-Shift onto the \texttt{GDN+Conv4} recurrence \emph{degrades} language modeling ($1.4779 \to 1.5443$ with $k_{t-1}$; $1.4779 \to 1.6706$ with $q_{t-1}$; $1.3587 \to 1.3609$ in \texttt{Hybrid-GDN}). While unit-$L_2$ \texttt{Pure-GDN (+Conv4, +QAKS)} solves short-gap MQAR-64 ($99.5\%$), its fixed-rank state collapses to $1.3\%$ across MQAR-32's $380$-token distractor gap and in \texttt{Hybrid-GDN} ($1.3\%$). \texttt{Hybrid-MES-KV (+QAKS)} outperforms optimal-LR \texttt{Hybrid-GDN (+Conv4)} by $\mathbf{-0.0726\text{ nats}}$ ($1.2859$ vs.\ $1.3585$).
+    \item \textbf{Comparison Against Length-Extrapolating $O(L)$ Full Attention (\texttt{NoPE} \& \texttt{RoPE+YaRN}):} Unmodified \texttt{FullCausal-RoPE (+QAKS)} collapses at $4\times\text{--}16\times$ ($21.9\% \to 2.1\% \to 2.1\%$) purely from out-of-distribution rotary phases; removing RoPE (\texttt{FullCausal-NoPE +QAKS}) or applying zero-shot \texttt{YaRN} scaling restores $100.0\%$ recall at $8\text{K}$---at the cost of $O(L)$ KV memory and $O(L^2)$ attention FLOPs. \texttt{MES-KV (+QAKS)} matches their $100.0\%$ $16\times$ recall in strictly $O(1)$ slot memory ($100.0\%$ at $C=256$ on MQAR-32 and up to $4\text{K}$ on MQAR-64; $100.0\%$ at $8\text{K}$ via zero-shot $C=1024$).
+\end{itemize}
+
+\takeaway{Takeaway 1}{Key-Shift is neither interchangeable with $k_{t-1}$ smearing nor redundant with causal \texttt{ShortConv4}: $q_{t-1}$ QAKS uniquely unlocks $O(1)$ Softmax eviction banks ($3.9\% \to 100.0\%$ MQAR over $k_{t-1}$) and beats LR-tuned \texttt{Hybrid-GDN (+ShortConv4)} by $-0.0726\text{ nats}$, while matching $O(L)$ \texttt{NoPE} and \texttt{RoPE+YaRN} at $100.0\%$ $16\times$ associative extrapolation.}
+
+\subsection{38M Flagship Language Modeling, Extrapolation \& Long-Context Prefill Latency}
+
+Tables~\ref{tab:flagship38m}--\ref{tab:systems} scale evaluation to $38\text{M}$ parameters ($d=512, H=8, 12\text{L}, \text{seq}=1024, W=128, B=4, 1000\text{ steps} = 4.10\text{M}$ bytes, $\text{seed}=42$, $16{,}384$ validation bytes per length) across language-modeling throughput, real-corpus $1\times \to 8\times$ extrapolation, and $1\text{K} \to 32\text{K}$ GPU prefill latency.
+
+\begin{table}[!htbp]
+\centering
+\caption{Flagship 38M Language Modeling Showdown ($d=512, H=8, 12\text{L}, \text{seq}=1024, W=128, B=4, 1000\text{ steps}, \text{lr}=2\times 10^{-3}, \text{seed}=42, 16\text{ KiB}$ eval; unnormalized-utility baseline, see Table~\ref{tab:extrap38m} for normalized utility).}
+\label{tab:flagship38m}
+\vspace{2pt}
+\begin{tabularx}{\linewidth}{Yrrrrrr}
 \toprule
 Model & Params & tok/s & 1k Val $\downarrow$ & WC@45s $\downarrow$ & WC@90s $\downarrow$ & KV@128K \\
 \midrule
-FullCausal (no KS) & 37.90M & 34,879 & 1.3585 & 1.5782 & 1.4058 & 3,072 MB \\
-FullCausal (+ KS)  & 37.95M & 33,763 & \textbf{1.2152} & \textbf{1.4074} & \textbf{1.2575} & 3,072 MB \\
-SWA-Only (+ KS)    & 38.15M & 36,549 & 1.2916 & 1.4721 & 1.3259 & 2.00 MB \\
-Hybrid-GDN (+ KS)  & 38.15M & 23,375 & 1.3872 & 1.8570 & 1.5545 & 4.25 MB \\
-\textbf{Hybrid-MES-KV (10/12, +KS)} & 38.15M & 27,430 & \textbf{1.2192} & 1.4634 & 1.3240 & \textbf{8.00 MB} \\
-\textbf{Hybrid-MES-KV (4/12, +KS)}  & 38.15M & \textbf{31,622} & \textbf{1.2231} & \textbf{1.4150} & \textbf{1.2879} & \textbf{5.00 MB} \\
+FullCausal-38M (RoPE, no KS)             & 37.90M & 34,879 & 1.3585 & 1.5782 & 1.4058 & 3,072.0 MB \\
+FullCausal-38M (RoPE, +QAKS)             & 37.95M & 33,763 & \textbf{1.2152} & \textbf{1.4074} & \textbf{1.2575} & 3,072.0 MB \\
+SWA-Only-38M (+QAKS, $W=128$)            & 38.15M & 36,549 & 1.2916 & 1.4721 & 1.3259 & 2.0 MB \\
+Hybrid-GDN-38M (no ShortConv4)$^\ddagger$& 38.15M & 23,375 & 1.3872 & 1.8570 & 1.5545 & 4.3 MB \\
+\textbf{Hybrid-MES-KV-38M (10/12, +QAKS)}     & 38.15M & 27,430 & \textbf{1.2192} & 1.4634 & 1.3240 & \textbf{8.0 MB (-99.7\%)} \\
+\textbf{Hybrid-MES-KV-38M (4/12, 3:1, +QAKS)} & 38.15M & \textbf{31,622} & \textbf{1.2231} & \textbf{1.4150} & \textbf{1.2879} & \textbf{5.0 MB (-99.8\%)} \\
 \bottomrule
-\end{tabular}}
+\end{tabularx}
+\vspace{2pt}
+{\scriptsize $^\ddagger$Legacy $38\text{M}$ GDN baseline without \texttt{ShortConv4} or parallel SWA-QAKS (included for continuity with v1); for the fair \texttt{ShortConv4+SiLU}, SWA-QAKS, and LR-swept GDN comparison where \texttt{Hybrid-GDN} beats \texttt{SWA-Only} ($1.3585$ vs.\ $1.3687$) and trails \texttt{Hybrid-MES-KV} ($1.2859$) by $0.0726\text{ nats}$, see Table~\ref{tab:lm_factorial}.}
 \end{table}
 
 \begin{table}[!htbp]
 \centering
-\caption{Long-Context Prefill Latency (ms, $B=1$, RTX 5060 Ti, 38M, $d=512, H=8, 12\text{L}, W=128$).}
+\caption{Real-Corpus 38M Zero-Shot Length Extrapolation, Chunk-Normalized Utility Eviction \& Zero-Shot Test-Time Bank Scaling (trained at $L=1024, C_{\mathrm{train}}=256$, all +QAKS; $16{,}384$ eval bytes per length).}
+\label{tab:extrap38m}
 \vspace{2pt}
-\resizebox{\linewidth}{!}{%
-\begin{tabular}{rrrrrr}
+\begin{tabularx}{\linewidth}{Yrrrrrr}
 \toprule
-Seq Len & FullCausal & GDN (10/12) & MES-KV (10/12) & \textbf{MES-KV (4/12, 3:1)} & Speedup (4/12 vs Full) \\
+Model & KV@128K & $1\times$ ($1024$) $\downarrow$ & $4\times$ ($4096$) $\downarrow$ & $8\times$ ($8192$) $\downarrow$ & $8\times$ Evict & $8\times$ Drop \\
 \midrule
-1,024  & 9.7    & 18.1  & 26.7    & 16.0  & $0.61\times$ \\
-4,096  & 36.4   & 69.5  & 119.7   & 66.4  & $0.55\times$ \\
-8,192  & 133.3  & 141.1 & 254.1   & 143.7 & $0.93\times$ \\
-16,384 & 431.3  & 311.4 & 516.3   & \textbf{289.5} & $\mathbf{1.49\times}$ \\
-32,768 & 1,527.1 & 569.2 & \textbf{1,046.1} & \textbf{582.2} & $\mathbf{2.62\times}$ \\
+FullCausal-38M (unmodified RoPE, +QAKS)             & 3,072.0 MB & 1.2174 & 1.2739 & 1.6521 & --- & --- \\
+SWA-Only-38M (+QAKS, local $W=128$ bound)           & 2.0 MB     & 1.2912 & 1.3047 & 1.2952 & --- & --- \\
+\midrule
+Hybrid-MES-KV (10/12, $C=256$, unnorm.\ util)       & 8.0 MB     & 1.2188 & 1.2840 & 1.2786 & 0.4\% & 58.9\% \\
+\textbf{Hybrid-MES-KV (10/12, $C=256$, norm.\ util)}& \textbf{8.0 MB} & \textbf{1.2128} & \textbf{1.2369} & 1.2566 & 45.5\% & 11.1\% \\
+\hspace{0.4em}$\to$ zero-shot $\mathbf{C=1024}$ & 26.8 MB    & \textbf{1.2126} & 1.2394 & \textbf{1.2496} & 26.8\% & \textbf{0.0\%} \\
+\midrule
+\textbf{Hybrid-MES-KV (4/12, 3:1, $C=256$, norm.)}  & \textbf{5.0 MB} & \textbf{1.2150} & \textbf{1.2376} & 1.2591 & 41.8\% & 15.0\% \\
+\hspace{0.4em}$\to$ zero-shot $\mathbf{C=1024}$ & 14.3 MB    & \textbf{1.2142} & 1.2397 & \textbf{1.2529} & 28.6\% & \textbf{0.0\%} \\
 \bottomrule
-\end{tabular}}
+\end{tabularx}
 \end{table}
 
 \begin{table}[!htbp]
 \centering
-\caption{Key-Shift $2\times 4$ Confounder Check ($d=256, 6\text{L}, \text{seq}=512$) and MQAR-64 Zero-Shot Extrapolation ($^\dagger$with static utility floor; see Sec.~5 for normalized-utility trade-off).}
+\caption{38M Long-Context Prefill Latency ($B=1$, RTX 5060 Ti, $d=512, H=8, 12\text{L}, W=128$).}
+\label{tab:systems}
 \vspace{2pt}
-\resizebox{\linewidth}{!}{%
-\begin{tabular}{lrrrrr}
+\begin{tabularx}{\linewidth}{rrrrrY}
 \toprule
-Architecture & LM (no KS) & LM (+ KS) & $\Delta_{\text{KS}}$ & MQAR@512 & MQAR@4096 ($8\times$) \\
+Seq Len & FullCausal & GDN (10/12) & MES-KV (10/12) & \textbf{MES-KV (4/12, 3:1)} & Speedup vs.\ FullCausal \& KV Saving \\
 \midrule
-FullCausal & 1.3849 & 1.3018 & $-0.0831$ & 100.0\% & 1.0\% \\
-SWA-Only   & 1.3783 & 1.3540 & $-0.0243$ & --- & --- \\
-Hybrid-GDN & 1.3872 & 1.3884 & $+0.0012$ & 1.3\% & 1.0\% \\
-\textbf{Hybrid-MES-KV (4/6)} & \textbf{1.3767} & \textbf{1.2857} & \textbf{$-0.0910$} & \textbf{100.0\%} & \textbf{100.0\%}$^\dagger$ \\
-\textbf{Hybrid-MES-KV (2/6, 3:1)} & --- & \textbf{1.2854} & --- & --- & --- \\
+1,024  & 9.7 ms    & 18.1 ms  & 26.7 ms    & 16.0 ms  & $0.61\times$ ($63.8\text{k tok/s}$, $-79.2\%$ KV) \\
+4,096  & 36.4 ms   & 69.5 ms  & 119.7 ms   & 66.4 ms  & $0.55\times$ ($61.7\text{k tok/s}$, $-94.8\%$ KV) \\
+8,192  & 133.3 ms  & 141.1 ms & 254.1 ms   & 143.7 ms & $0.93\times$ ($57.0\text{k tok/s}$, $-97.4\%$ KV) \\
+16,384 & 431.3 ms  & 311.4 ms & 516.3 ms   & \textbf{289.5 ms} & $\mathbf{1.49\times}$ faster ($-98.7\%$ KV) \\
+32,768 & 1,527.1 ms & 569.2 ms & \textbf{1,046.1 ms} & \textbf{582.2 ms} & $\mathbf{2.62\times}$ faster ($-99.3\%$ KV; $-99.8\%$ @ 128K) \\
 \bottomrule
-\end{tabular}}
+\end{tabularx}
 \end{table}
 
-\begin{table}[!htbp]
-\centering
-\caption{Real-Corpus 38M Zero-Shot Length Extrapolation, Normalized Utility Eviction \& Test-Time Bank Scaling (trained at $L=1024, C_{\mathrm{train}}=256$, all +KS; $16{,}384$ eval tokens per length).}
-\vspace{2pt}
-\resizebox{\linewidth}{!}{%
-\begin{tabular}{lrrrrr}
-\toprule
-Model & $1\times$ ($1024$) $\downarrow$ & $4\times$ ($4096$) $\downarrow$ & $8\times$ ($8192$) $\downarrow$ & $8\times$ Evict & $8\times$ Drop \\
-\midrule
-FullCausal-38M (+KS)                               & 1.2174 & 1.2739 & 1.6521 & --- & --- \\
-SWA-Only-38M (+KS, $W=128$)                        & 1.2912 & 1.3047 & 1.2952 & --- & --- \\
-\midrule
-Hybrid-MES-KV (10/12, $C=256$, unnorm.\ util)      & 1.2188 & 1.2840 & 1.2786 & 0.4\% & 58.9\% \\
-\textbf{Hybrid-MES-KV (10/12, $C=256$, norm.\ util)} & \textbf{1.2128} & \textbf{1.2369} & 1.2566 & 45.5\% & 11.1\% \\
-\quad $\hookrightarrow$ zero-shot $C=1024$          & \textbf{1.2126} & 1.2394 & \textbf{1.2496} & 26.8\% & 0.0\% \\
-\midrule
-\textbf{Hybrid-MES-KV (4/12, 3:1, $C=256$, norm.)}  & 1.2150 & 1.2376 & 1.2591 & 41.8\% & 15.0\% \\
-\quad $\hookrightarrow$ zero-shot $C=1024$          & 1.2142 & 1.2397 & 1.2529 & 28.6\% & 0.0\% \\
-\bottomrule
-\end{tabular}}
-\end{table}
+\textbf{Statistical Parity at $1\times$ \& Real-Corpus Long-Range Retrieval Beyond $W=128$.} At $1\times$ ($L=1024$, Table~\ref{tab:extrap38m}), normalized-utility \texttt{Hybrid-MES-KV} ($1.2128$ at $10/12$; $1.2150$ at $4/12$) matches $O(L)$ \texttt{FullCausal (+QAKS)} ($1.2174$) within single-seed evaluation noise ($|\Delta| \le 0.0046\text{ nats}$), while outperforming local-only \texttt{SWA-Only} ($W=128$, $1.2912$) by $\mathbf{-0.0784\text{ nats}}$---confirming active long-range retrieval from the $C=256$ slot bank. At $8\times$ ($L=8192$), where unmodified RoPE predictably degrades to $1.6521$, the meaningful $O(1)$-memory baseline is length-invariant \texttt{SWA-Only} ($1.2952$): chunk-normalized utility eviction improves $8\text{K}$ MES-KV loss from $1.2786$ to $1.2566$ ($-0.0386\text{ nats}$ below \texttt{SWA-Only}), and zero-shot expansion to $C=1024$ reaches $\mathbf{1.2496}$ ($\mathbf{-0.0456\text{ nats}}$ below \texttt{SWA-Only}) with $0.0\%$ slot drops. On prefill latency (Table~\ref{tab:systems}), $3{:}1$ \texttt{MES-KV (4/12)} crosses below quadratic FlashAttention at $L \approx 9\text{K}$ and reaches $582.2\text{ ms}$ at $32\text{K}$ ($\mathbf{2.62\times}$ speedup).
 
-\section{Ablations, Layer-Wise Compression \& Systems}
+\subsection{Ablations, Inverted Compression Pyramid \& MLA Orthogonality}
+
 \begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-    \item \textbf{Component Ablations:} Removing Key-Shift collapses MQAR-64 ($99.2\% \to 3.9\%$) and degrades LM ($+0.0706$). Raising $\tau$ from $0.70$ to $0.85$ improves both LM ($1.3489 \to 1.3368$) and MQAR-64 ($99.2\% \to 100.0\%$). Sharing Key-Shift across SWA and MES-KV with independent head-gated addition ($1.2857$ at 6L) outperforms exact LSE-coupled merge ($1.2870$) and independent SWA Key-Shift ($1.2871$).
-    \item \textbf{Utility Normalization \& Bank Freezing:} Unnormalized chunk-summed attention utility ($\sum_{q} p_{q,m}$) plus a static utility floor caused slot utilities to saturate above the incoming ceiling ($0.50$), freezing the bank ($0.4\%$ evictions, $58.9\%$ drops at $8\text{K}$). Normalizing by chunk size ($u \leftarrow 0.92u + \Delta u / \text{chunk\_sz}$) restores active eviction ($45.5\%$), cuts drops to $11.1\%$, and improves $4\times$ val loss by $-0.0471$ ($1.2840 \to 1.2369$) while beating FullCausal (+KS) at $1\times$ even at fixed $C=256$ ($1.2128$ vs.\ $1.2174$).
-    \item \textbf{Inverted Compression Pyramid:} Measuring per-layer merge rates at $C_{\mathrm{eval}}=1024$ reveals an \emph{inverted} pyramid: shallow layers merge heavily (L02: $56.5\%$ merge at $1\text{K}$ / $74.2\%$ at $8\text{K}$ in $10/12$; $62.6\%$ / $80.1\%$ in $4/12$) due to repetitive byte/n-gram structure, whereas deep layers form more orthogonal contextual keys and require more unique slots (L10--L11: $39.2\%$--$39.8\%$ at $1\text{K}$ / $52.4\%$--$53.4\%$ at $8\text{K}$ in $10/12$; $35.8\%$ / $45.7\%$ in $4/12$).
-    \item \textbf{Swizzled SMEM64 \& Sync-Free Rewind:} XOR-swizzled unit-normalized BF16x2 SMEM keys with 8-warp deferred Value updates and sync-free slot-partitioned backward rewind cut 38M 10/12 training latency from $185\text{ ms}$ to $148.9\text{ ms}$ ($+24.5\%$) and move the prefill crossover vs.\ FullCausal to $\sim 9\text{K}$ ($4/12$) and $\sim 19\text{K}$ ($10/12$).
-    \item \textbf{Orthogonality with MLA:} Multi-Head Latent Attention (MLA) compresses along the channel dimension ($D \to d_c$, still $O(L \cdot d_c)$ memory), whereas MES-KV compresses along sequence length ($L \to C$, $O(1)$ memory). Storing MLA latents inside MES-KV slots increases slot capacity $C$ proportionally within the same memory budget.
+    \item \textbf{Threshold \& Branch-Coupling Ablations:} Raising cosine merge threshold $\tau$ from $0.70$ to $0.85$ sharpens slot specificity on both LM ($1.3489 \to 1.3368$) and MQAR-64 ($99.2\% \to 100.0\%$). Sharing a single QAKS gate across SWA and MES-KV with head-gated addition ($1.2857$) matches or slightly outperforms LSE-coupled union Softmax ($1.2870$) and dual independent Key-Shift gates ($1.2871$) with zero extra projection parameters.
+    \item \textbf{Inverted Compression Pyramid:} Per-layer cosine merge rates at $C_{\mathrm{eval}}=1024$ follow an \emph{inverted} pyramid across depth: shallow global layers merge heavily (L02: $56.5\%$ at $1\text{K}$ / $74.2\%$ at $8\text{K}$ in $10/12$; $62.6\%$ / $80.1\%$ in $4/12$) as recurring lexical n-grams coalesce, whereas deep layers generate more orthogonal semantic keys requiring distinct slots (L10--L11: $39.2\%\text{--}39.8\%$ at $1\text{K}$ / $52.4\%\text{--}53.4\%$ at $8\text{K}$ in $10/12$; $35.8\%$ / $45.7\%$ in $4/12$).
+    \item \textbf{Orthogonality with Multi-Head Latent Attention (MLA):} MLA compresses the head-channel axis ($D \to d_c$, still $O(L \cdot d_c)$ memory), whereas MES-KV compresses the sequence axis ($L \to C$, strictly $O(1)$ memory). Storing latent MLA vectors inside MES-KV slots multiplies effective slot capacity $C$ under a fixed byte budget.
 \end{itemize}
 
 \section{Related Work}
-Closest to MES-KV is \textbf{Key-Value Means (KVM)} (Goldstein et al., 2026, \href{https://arxiv.org/abs/2605.09877}{arXiv:2605.09877}), which likewise pairs block sliding-window attention with a chunk-recurrent compressed KV bank updated via normalized-key cosine similarity and learned merge gates. MES-KV differs in four respects: (1) online thresholded merge-vs-insert ($\tau=0.85$) coupled with utility-based dynamic eviction/drop rather than scheduled overflow expansion with fixed attention sinks; (2) EMA slot interpolation with exact $O(1)$-state snapshot-rewind backpropagation rather than running-sum accumulation with JIT LayerNorm/radius restoration; (3) zero-parameter Shared Query-Aligned Key-Shift with $3{:}1$ sparse hybridization; and (4) zero-shot test-time capacity scaling ($C=256 \to 1024$) of a fixed-$C$-trained model. Other related lines either train post-hoc eviction gates atop frozen backbones (e.g., IndexMem++, Gu et al., 2026, \href{https://arxiv.org/abs/2611.07605}{arXiv:2611.07605}) or perform training-free inference-time KV merging (\href{https://arxiv.org/abs/2407.08454}{KVMerger}, \href{https://arxiv.org/html/2412.08521v1}{EMS}, \href{https://arxiv.org/html/2607.16213v1}{SelKV}).
+\label{sec:related}
+
+\textbf{Single-Layer Induction \& Key/Query Shifting.} Olsson et al.~\cite{olsson2022induction} introduced smeared keys ($k_{t-1}$ mixing) so 1-layer attention-only models could form induction circuits, and KV Shifting Attention~\cite{kvshift2024} generalized learned temporal key/value shifting in $O(L)$ Transformers. Altena~\cite{altena2026deltastream} introduced unit-sphere Query-Aligned Key Shift (QAKS, mixing $q_{t-1}$) in \emph{DeltaStream}~v1.1. Proposition~\ref{prop:qaks} and Tables~\ref{tab:lm_factorial}--\ref{tab:mqar_factorial} establish why $q_{t-1}$ alignment succeeds where $k_{t-1}$ smearing collapses ($100.0\%$ vs.\ $3.9\%$) inside similarity-merging Softmax slot banks.
+
+\textbf{Recurrent KV Compression, Linear Attention \& Length Extrapolation.} Closest to MES-KV is \textbf{Key-Value Means (KVM)}~\cite{goldstein2026kvm}, which pairs block SWA with a chunk-recurrent compressed KV bank. MES-KV differs in four respects: (1)~online thresholded merge-vs-insert ($\tau=0.85$) with chunk-normalized utility eviction rather than scheduled overflow expansion with fixed sinks; (2)~EMA slot interpolation with exact $O(1)$-state snapshot-rewind CUDA backpropagation rather than running-sum accumulation with JIT LayerNorm restoration; (3)~zero-parameter Shared QAKS with $3{:}1$ sparse hybridization; and (4)~zero-shot test-time capacity scaling ($C=256 \to 1024$). Other lines train post-hoc eviction gates on frozen backbones (\texttt{IndexMem++}~\cite{gu2026indexmem}), apply training-free inference merging (\href{https://arxiv.org/abs/2407.08454}{KVMerger}, \href{https://arxiv.org/html/2412.08521v1}{EMS}, \href{https://arxiv.org/html/2607.16213v1}{SelKV}), use linear delta recurrences with causal short convolutions~\cite{yang2024gated}, or extrapolate $O(L)$-memory full attention via ALiBi~\cite{press2022alibi}, NoPE~\cite{kazemnejad2023nope}, or YaRN~\cite{peng2024yarn}.
 
 \section{Limitations}
+\label{sec:limitations}
+
 \begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-    \item \textbf{Eviction vs.\ Long-Horizon Needle Trade-off:} Removing the static utility floor with $0.92$ decay dramatically improves real-corpus LM ($4\times$ val $-0.0471$) and preserves $100.0\%$ MQAR-32 $16\times$ extrapolation ($512 \to 8192$), but reduces dense-needle MQAR-64 at $8\times$ ($L=4096$) from $100.0\%$ to $25.0\%$ ($100.0\%$ at $512$, $94.8\%$ at $2048$) because incoming noise tokens with a $0.10$ base utility can evict unqueried needles after 64 chunks.
-    \item Multi-overwrite state tracking (16 keys $\times$ 6 overwrites) remains low across all tested 4L models (MES-KV $9.4\%$--$14.1\%$, GDN $6.0\%$, FullCausal $2.3\%$).
-    \item Multi-hop recall requires $\ge 2$ global MES-KV layers ($1/4$ layer collapses to $1.6\%$ on MQAR-64).
-    \item Experiments are currently restricted to byte-level models up to 38M parameters.
+    \item \textbf{Utility Decay vs.\ Unqueried Needle Survival at Fixed $C$:} Under fixed $C=256$ with $0.92$ chunk decay, incoming filler tokens ($0.10$ base priority) gradually evict unqueried needles over very long spans (dense MQAR-64 holds $100.0\%$ through $4\text{K}$ ($8\times$) before dipping to $89.6\%$ at $8\text{K}$ ($16\times$) in Table~\ref{tab:mqar_factorial}, and earlier $1200$-step over-trained runs dropped to $25.0\%$ at $8\times$; zero-shot test-time expansion to $C=1024$ restores $100.0\%$).
+    \item \textbf{38M Statistical Scope \& $O(L)$ Real-Corpus Extrapolation Upper Bounds:} While our $6\text{L}$ factorial (Table~\ref{tab:lm_factorial}) evaluates $256\text{ KiB}$ across $6.14\text{M}$ training bytes and Table~\ref{tab:mqar_factorial} compares directly against $O(L)$ \texttt{NoPE} and \texttt{RoPE+YaRN}, Tables~\ref{tab:flagship38m}--\ref{tab:extrap38m} report single-seed ($\text{seed}=42$), $1000$-step ($4.10\text{M}$-byte) $38\text{M}$ runs over $16\text{ KiB}$ validation slices without $O(L)$ real-corpus \texttt{NoPE}/\texttt{ALiBi}/\texttt{YaRN} perplexity rows; accordingly, $1\times$ differences of $\le 0.005\text{ nats}$ between \texttt{MES-KV} and \texttt{FullCausal (+QAKS)} represent parity rather than superiority. Multi-seed ($256\text{ KiB}$) and multi-epoch $38\text{M}$ \texttt{NoPE}/\texttt{YaRN}/\texttt{ShortConv4-GDN} harnesses are provided in \texttt{galois meskv rev2 \{exp-b, exp-long\}}.
+    \item \textbf{Algebraic State Tracking \& Minimum Depth:} Multi-overwrite state tracking (16 keys $\times$ 6 overwrites, or non-abelian $S_3$ permutations~\cite{merrill2024illusion}) remains low on pure EMA slot banks ($9.4\%\text{--}14.1\%$), and multi-hop recall requires $\ge 2$ global MES-KV layers ($1/4$ global layer drops to $1.6\%$ on MQAR-64), motivating heterogeneous routing with Householder tensor-product trackers and gauge-covariant $\mathrm{Spin}(4)$ frames in subsequent Project Galois modules.
 \end{enumerate}
+
+\begin{thebibliography}{99}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\small
+\bibitem{olsson2022induction}
+Catherine Olsson, Nelson Elhage, Neel Nanda, et al.
+\newblock In-context Learning and Induction Heads.
+\newblock \emph{Transformer Circuits Thread / \href{https://arxiv.org/abs/2209.11895}{arXiv:2209.11895}}, 2022.
+
+\bibitem{kvshift2024}
+KV Shifting Attention Enhances Language Modeling.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2411.19574}{arXiv:2411.19574}, 2024.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream v1.1}: A Three-Tier {$O(1)$}-State Sequence Architecture with Read--Think--Consolidate Iterative Depth.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25110505}{doi:10.5281/zenodo.25110505}, 2026.
+
+\bibitem{yang2024gated}
+Songlin Yang, Jan Kautz, and Ali Hatamizadeh.
+\newblock Gated Delta Networks: Improving {Mamba2} with Delta Rule.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2412.06464}{arXiv:2412.06464}, 2024.
+
+\bibitem{goldstein2026kvm}
+Daniel Goldstein et al.
+\newblock Key-Value Means ({KVM}): Chunk-Recurrent Compressed {KV} Memory for Long-Context Transformers.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2605.09877}{arXiv:2605.09877}, 2026.
+
+\bibitem{gu2026indexmem}
+Yuxuan Gu et al.
+\newblock {IndexMem++}: Post-Hoc Learned Eviction Gates for Constant-Memory Long-Context Inference.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2611.07605}{arXiv:2611.07605}, 2026.
+
+\bibitem{arora2023zoology}
+Simran Arora, Sabri Eyuboglu, Aman Timalsina, Isys Johnson, Michael Poli, James Zou, Atri Rudra, and Christopher R\'e.
+\newblock Zoology: Measuring and Improving Recall in Efficient Language Models.
+\newblock \emph{\href{https://arxiv.org/abs/2312.04927}{arXiv:2312.04927}}, 2023.
+
+\bibitem{press2022alibi}
+Ofir Press, Noah~A. Smith, and Mike Lewis.
+\newblock Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation.
+\newblock In \emph{Proceedings of ICLR} (\href{https://arxiv.org/abs/2108.12409}{arXiv:2108.12409}), 2022.
+
+\bibitem{kazemnejad2023nope}
+Amirhossein Kazemnejad, Inkit Padhi, Karthikeyan Natesan Ramamurthy, Payel Das, and Siva Reddy.
+\newblock The Impact of Positional Encoding on Length Generalization in Transformers.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{peng2024yarn}
+Bowen Peng, Jeffrey Quesnelle, Honglu Fan, and Enrico Shippole.
+\newblock {YaRN}: Efficient Context Window Extension of Large Language Models.
+\newblock In \emph{Proceedings of ICLR} (\href{https://arxiv.org/abs/2309.00071}{arXiv:2309.00071}), 2024.
+
+\bibitem{merrill2024illusion}
+William Merrill, Jackson Petty, and Ashish Sabharwal.
+\newblock The Illusion of State in State-Space Models.
+\newblock In \emph{Proceedings of ICML}, 2024.
+\end{thebibliography}
 
 \end{document}

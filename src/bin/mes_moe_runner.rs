@@ -1,17 +1,17 @@
 #![allow(unused)]
-#[path = "../arch_arena.rs"]
+#[path = "../00/arch_arena.rs"]
 mod arch_arena;
-#[path = "../backend/mod.rs"]
+#[path = "../00/backend/mod.rs"]
 mod backend;
-#[path = "../cache.rs"]
+#[path = "../00/cache.rs"]
 mod cache;
-#[path = "../data.rs"]
+#[path = "../00/data.rs"]
 mod data;
-#[path = "../deltastream_v11.rs"]
+#[path = "../00/deltastream_v11/mod.rs"]
 mod deltastream_v11;
-#[path = "../mes_moe.rs"]
+#[path = "../00/mes_moe/mod.rs"]
 mod mes_moe;
-#[path = "../model.rs"]
+#[path = "../00/model.rs"]
 mod model;
 
 fn main() {

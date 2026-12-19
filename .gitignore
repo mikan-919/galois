@@ -4,9 +4,23 @@
 *.galois.tmp
 *.csv
 *.log
-checkpoints_8h/
-checkpoints_flagship/
+*.aux
+*.out
+checkpoints*/
 data
 grid_logs
-logs_8h/
 target
+
+# Local-only unpublished R&D (`next/` generation policy: never commit until promoted)
+/src/next/
+/kernels/next/
+/src/bin/gbabelea.rs
+/src/bin/hourglass_runner.rs
+/src/bin/iso_cfl_runner.rs
+/src/bin/galois_02_runner.rs
+/src/bin/gopa_runner.rs
+/src/bin/bi_uice_runner.rs
+/src/bin/zbt_runner.rs
+/src/bin/galois_03_runner.rs
+/src/bin/arl_runner.rs
+/src/bin/galois_03a_runner.rs

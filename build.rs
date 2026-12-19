@@ -4,29 +4,68 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-const CUDA_SOURCES: &[&str] = &[
-    "kernels/common.cu",
-    "kernels/core_ops.cu",
-    "kernels/flash_attn.cu",
-    "kernels/gdn_dsca.cu",
-    "kernels/experimental_ops.cu",
-    "kernels/kv_merge.cu",
-    "kernels/mes_kv.cu",
-    "kernels/infer_kernels.cu",
-    "kernels/gga.cu",
-    "kernels/arch_arena.cu",
-    "kernels/hnet_v10.cu",
-    "kernels/deltastream_v11.cu",
-    "kernels/flagship_stream.cu",
-    "kernels/flagship_train_fast.cu",
-    "kernels/spin_rope.cu",
+const PUBLIC_CUDA_SOURCES: &[&str] = &[
+    // Galois-00 Foundation & Papers I–III
+    "kernels/00/common.cu",
+    "kernels/00/core_ops.cu",
+    "kernels/00/flash_attn.cu",
+    "kernels/00/gdn_dsca.cu",
+    "kernels/00/experimental_ops.cu",
+    "kernels/00/kv_merge.cu",
+    "kernels/00/mes_kv.cu",
+    "kernels/00/tpr_qaks.cu",
+    "kernels/00/deltastream_v11.cu",
+    "kernels/00/galois_00_stream.cu",
+    "kernels/00/galois_00_train.cu",
+    "kernels/00/infer_kernels.cu",
+    "kernels/00/spin_rope.cu",
+    "kernels/00/spin_baselines.cu",
+    // Galois-01 Waterfall Swarm & Primitives
+    "kernels/01/waterfall_primitives.cu",
+    "kernels/01/waterfall_swarm.cu",
+    // Galois-02 Public Primitives & RC-Muon (Paper IV)
+    "kernels/02/rc_muon_fast.cu",
+];
+
+// Local-only `next/` CUDA sources (excluded from public Git commits; compiled when present locally).
+const NEXT_CUDA_SOURCES: &[&str] = &[
+    "kernels/next/galois_02.cu",
+    "kernels/next/gopa.cu",
+    "kernels/next/bi_uice.cu",
+    "kernels/next/zbt.cu",
+    "kernels/next/arl.cu",
 ];
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     fs::metadata(p).ok()?.modified().ok()
 }
 
-fn needs_rebuild(src: &Path, obj: &Path, header_mtime: Option<SystemTime>, arch_changed: bool) -> bool {
+fn collect_headers(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_headers(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("cuh") {
+            out.push(p);
+        }
+    }
+}
+
+fn sanitize_obj_name(src: &str) -> String {
+    let rel = src.strip_prefix("kernels/").unwrap_or(src);
+    let without_ext = rel.strip_suffix(".cu").unwrap_or(rel);
+    format!("{}.o", without_ext.replace(['/', '\\'], "_"))
+}
+
+fn needs_rebuild(
+    src: &Path,
+    obj: &Path,
+    max_header_mtime: Option<SystemTime>,
+    arch_changed: bool,
+) -> bool {
     if arch_changed {
         return true;
     }
@@ -38,7 +77,7 @@ fn needs_rebuild(src: &Path, obj: &Path, header_mtime: Option<SystemTime>, arch_
             return true;
         }
     }
-    if let Some(hdr_t) = header_mtime {
+    if let Some(hdr_t) = max_header_mtime {
         if hdr_t > obj_t {
             return true;
         }
@@ -47,8 +86,34 @@ fn needs_rebuild(src: &Path, obj: &Path, header_mtime: Option<SystemTime>, arch_
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=kernels/common.cuh");
-    for src in CUDA_SOURCES {
+    println!("cargo:rustc-check-cfg=cfg(galois_has_next)");
+    println!("cargo:rerun-if-changed=src/next/mod.rs");
+    println!("cargo:rerun-if-env-changed=GALOIS_SKIP_NEXT");
+    let skip_next = env::var("GALOIS_SKIP_NEXT")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let has_next = !skip_next && Path::new("src/next/mod.rs").exists();
+    if has_next {
+        println!("cargo:rustc-cfg=galois_has_next");
+    }
+
+    let mut active_cuda_sources: Vec<&'static str> = PUBLIC_CUDA_SOURCES.to_vec();
+    if has_next {
+        for &src in NEXT_CUDA_SOURCES {
+            println!("cargo:rerun-if-changed={}", src);
+            if Path::new(src).exists() {
+                active_cuda_sources.push(src);
+            }
+        }
+    }
+
+    let mut headers = Vec::new();
+    collect_headers(Path::new("kernels"), &mut headers);
+    headers.sort();
+    for hdr in &headers {
+        println!("cargo:rerun-if-changed={}", hdr.display());
+    }
+    for &src in PUBLIC_CUDA_SOURCES {
         println!("cargo:rerun-if-changed={}", src);
     }
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -71,26 +136,30 @@ fn main() {
         let _ = fs::write(&arch_stamp, &cuda_arch);
     }
 
+    let srcs_stamp = out_dir.join(".cuda_sources");
+    let cur_srcs_list = active_cuda_sources.join("\n");
+    let prev_srcs_list = fs::read_to_string(&srcs_stamp).unwrap_or_default();
+    let srcs_changed = prev_srcs_list != cur_srcs_list;
+    if srcs_changed {
+        let _ = fs::write(&srcs_stamp, &cur_srcs_list);
+    }
+
     let nvcc = env::var("CUDA_PATH")
         .map(|p| format!("{}/bin/nvcc", p))
         .unwrap_or_else(|_| "nvcc".to_string());
 
-    let header_mtime = mtime(Path::new("kernels/common.cuh"));
+    let max_header_mtime = headers.iter().filter_map(|p| mtime(p)).max();
 
-    let obj_paths: Vec<PathBuf> = CUDA_SOURCES
+    let obj_paths: Vec<PathBuf> = active_cuda_sources
         .iter()
-        .map(|src| {
-            let stem = Path::new(src).file_stem().unwrap().to_str().unwrap();
-            out_dir.join(format!("{}.o", stem))
-        })
+        .map(|src| out_dir.join(sanitize_obj_name(src)))
         .collect();
 
-    // Compile dirty translation units in parallel using std::thread::scope
-    let mut any_rebuilt = false;
-    let to_compile: Vec<(&str, &PathBuf)> = CUDA_SOURCES
+    let mut any_rebuilt = srcs_changed;
+    let to_compile: Vec<(&str, &PathBuf)> = active_cuda_sources
         .iter()
         .zip(obj_paths.iter())
-        .filter(|(src, obj)| needs_rebuild(Path::new(src), obj, header_mtime, arch_changed))
+        .filter(|(src, obj)| needs_rebuild(Path::new(src), obj, max_header_mtime, arch_changed))
         .map(|(src, obj)| (*src, obj))
         .collect();
 
@@ -129,8 +198,7 @@ fn main() {
     }
 
     if any_rebuilt || !lib_path.exists() {
-        // Remove stale archive first so removed .cu translation units don't linger inside libgalois_cuda.a
-        let _ = std::fs::remove_file(&lib_path);
+        let _ = fs::remove_file(&lib_path);
         let mut ar_cmd = Command::new("ar");
         ar_cmd.arg("rcs").arg(&lib_path);
         for obj in &obj_paths {
@@ -143,12 +211,15 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=galois_cuda");
 
-    // Standard CUDA & NixOS/WSL2 library search paths
     if let Ok(cuda_path) = env::var("CUDA_PATH") {
         println!("cargo:rustc-link-search=native={}/lib64", cuda_path);
         println!("cargo:rustc-link-search=native={}/lib", cuda_path);
     }
-    for dir in ["/usr/local/cuda/lib64", "/usr/lib/wsl/lib", "/run/opengl-driver/lib"] {
+    for dir in [
+        "/usr/local/cuda/lib64",
+        "/usr/lib/wsl/lib",
+        "/run/opengl-driver/lib",
+    ] {
         if PathBuf::from(dir).exists() {
             println!("cargo:rustc-link-search=native={}", dir);
         }

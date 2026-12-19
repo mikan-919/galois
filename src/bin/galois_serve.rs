@@ -1,4 +1,4 @@
-#[path = "../server.rs"]
+#[path = "../00/server/mod.rs"]
 mod server;
 
 fn main() {

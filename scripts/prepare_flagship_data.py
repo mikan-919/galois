@@ -91,7 +91,7 @@ def extract_oasst_pairs(path: str):
     return pairs
 
 
-def is_clean_curated_turn(p: str, r: str, max_total_bytes: int = 920) -> bool:
+def is_clean_curated_turn(p: str, r: str, max_total_bytes: int = 920, max_prompt_bytes: int = 420) -> bool:
     if len(p) < 6 or len(r) < 16:
         return False
     # Reject machine-translation boilerplate or broken artifacts
@@ -101,8 +101,8 @@ def is_clean_curated_turn(p: str, r: str, max_total_bytes: int = 920) -> bool:
             return False
     pb = p.encode("utf-8", errors="ignore")
     rb = r.encode("utf-8", errors="ignore")
-    # Ensure full `<|user|>\n{p}\n<|assistant|>\n{r}<EOS>` fits cleanly inside seq=1024 without truncation
-    if len(pb) + len(rb) > max_total_bytes or len(pb) > 420 or len(rb) < 24:
+    # Ensure full `<|user|>\n{p}\n<|assistant|>` fits cleanly inside K=8 x 64B = 512B Premise Shards without prompt truncation
+    if len(pb) + len(rb) > max_total_bytes or len(pb) > max_prompt_bytes or len(rb) < 24:
         return False
     return True
 
@@ -128,6 +128,8 @@ def write_sft_bin(path: str, pairs) -> tuple[int, int]:
 
 def main():
     curate_only = "--curate-only" in sys.argv
+    full_sft_only = "--full-sft-only" in sys.argv
+    skip_pretrain = curate_only or full_sft_only
     os.makedirs(RAW_DIR, exist_ok=True)
     rng = random.Random(20261213)
 
@@ -175,8 +177,11 @@ def main():
     curated_ja = []
     curated_code = []
     curated_en = []
+    full_ja = []
+    full_code = []
+    full_en = []
 
-    if os.path.exists(apollo_p) and not curate_only:
+    if os.path.exists(apollo_p) and (not curate_only):
         with open(apollo_p, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
@@ -184,26 +189,37 @@ def main():
                     continue
                 try:
                     o = json.loads(line)
-                    txt = (o.get("text") or o.get("content") or o.get("response") or "").strip()
-                    if len(txt) >= 60:
+                    txt = (o.get("response_ja") or o.get("text") or o.get("content") or o.get("response") or "").strip()
+                    if len(txt) >= 60 and not skip_pretrain:
                         ja_docs.append(txt)
-                    if "prompt" in o and "response" in o:
+                    p_ja = str(o.get("prompt_ja") or "").strip()
+                    r_ja = str(o.get("response_ja") or "").strip()
+                    if p_ja and r_ja:
+                        sft_pairs.append((p_ja, r_ja))
+                        if is_clean_curated_turn(p_ja, r_ja, max_total_bytes=1600, max_prompt_bytes=470):
+                            full_ja.append((p_ja, r_ja))
+                    elif "prompt" in o and "response" in o:
                         p, r = str(o["prompt"]).strip(), str(o["response"]).strip()
                         if p and r:
                             sft_pairs.append((p, r))
                 except Exception:
                     continue
 
-    if os.path.exists(cnn_p) and not curate_only:
+    if os.path.exists(cnn_p) and (not curate_only):
         try:
             items = json.load(open(cnn_p, "r", encoding="utf-8"))
             for o in items:
-                art = (o.get("article_ja") or o.get("article") or o.get("text") or "").strip()
-                hl = (o.get("highlights_ja") or o.get("highlights") or o.get("summary") or "").strip()
-                if len(art) >= 80:
+                art = (o.get("input") or o.get("article_ja") or o.get("article") or o.get("text") or "").strip()
+                hl = (o.get("output") or o.get("highlights_ja") or o.get("highlights") or o.get("summary") or "").strip()
+                ins = (o.get("instruction") or "次の記事を簡潔に要約してください。").strip()
+                if len(art) >= 80 and not skip_pretrain:
                     ja_docs.append(art)
-                if len(art) >= 120 and len(hl) >= 30 and len(art) <= 2400:
-                    sft_pairs.append((f"次の記事を簡潔に要約してください。\n\n{art}", hl))
+                if len(art) >= 80 and len(hl) >= 24 and len(art) <= 2400:
+                    pr = f"{ins}\n\n{art}"
+                    sft_pairs.append((pr, hl))
+                    # Only include non-truncated summarization prompts that fit inside K=8 x 64B = 512B Council shards
+                    if is_clean_curated_turn(pr, hl, max_total_bytes=1600, max_prompt_bytes=470):
+                        full_ja.append((pr, hl))
         except Exception as e:
             print("  [warn] cnn_ja parse:", e)
 
@@ -214,16 +230,18 @@ def main():
                 ins = (o.get("instruction") or "").strip()
                 inp = (o.get("input") or o.get("context") or "").strip()
                 out = (o.get("output") or o.get("response") or "").strip()
-                if len(inp) >= 80 and not curate_only:
+                if len(inp) >= 80 and not skip_pretrain:
                     ja_docs.append(inp)
                 if ins and out:
                     p = f"{ins}\n\n{inp}" if inp else ins
                     if len(p) <= 2800 and len(out) <= 2800:
                         sft_pairs.append((p, out))
-                        if not curate_only:
+                        if not skip_pretrain:
                             ja_docs.append(f"質問: {ins}\n回答: {out}")
                     if is_clean_curated_turn(p, out):
                         curated_ja.append((p, out))
+                    if is_clean_curated_turn(p, out, max_total_bytes=1600, max_prompt_bytes=470):
+                        full_ja.append((p, out))
         except Exception as e:
             print("  [warn] dolly_ja parse:", e)
 
@@ -238,10 +256,12 @@ def main():
                     p = f"{ins}\n{inp}".strip() if inp else ins
                     if len(p) <= 3000 and len(out) <= 3000:
                         sft_pairs.append((p, out))
-                        if not curate_only:
+                        if not skip_pretrain:
                             ja_docs.append(f"{p}\n{out}")
                     if is_clean_curated_turn(p, out):
                         curated_code.append((p, out))
+                    if is_clean_curated_turn(p, out, max_total_bytes=1600, max_prompt_bytes=470):
+                        full_code.append((p, out))
         except Exception as e:
             print("  [warn] amenokaku parse:", e)
 
@@ -251,13 +271,18 @@ def main():
         for p, r in ps:
             if len(p) <= 2800 and len(r) <= 3000:
                 sft_pairs.append((p, r))
-                if op == oasst_ja_p and not curate_only:
+                if op == oasst_ja_p and not skip_pretrain:
                     ja_docs.append(f"{p}\n{r}")
             if is_clean_curated_turn(p, r):
                 if op == oasst_ja_p:
                     curated_ja.append((p, r))
                 else:
                     curated_en.append((p, r))
+            if is_clean_curated_turn(p, r, max_total_bytes=1600, max_prompt_bytes=470):
+                if op == oasst_ja_p:
+                    full_ja.append((p, r))
+                else:
+                    full_en.append((p, r))
 
     if os.path.exists(calp_p):
         try:
@@ -274,10 +299,12 @@ def main():
                         # Prioritize Rust / C / C++ / systems / clean algorithmic snippets
                         if any(k in (p + " " + out) for k in ("Rust", "fn ", "struct ", "impl ", "CUDA", "C++", "void ", "int ", "def ", "return ")):
                             curated_code.append((p, out))
+                    if is_clean_curated_turn(p, out, max_total_bytes=1600, max_prompt_bytes=470):
+                        full_code.append((p, out))
         except Exception as e:
             print("  [warn] code_alpaca parse:", e)
 
-    if not curate_only:
+    if not skip_pretrain:
         rng.shuffle(ja_docs)
         n_val_ja = max(1, len(ja_docs) // 40)
         ja_val_txt = "\n\n".join(ja_docs[:n_val_ja])
@@ -288,40 +315,12 @@ def main():
             f.write(ja_tr_txt.encode("utf-8"))
         print(f"  [JA Corpus] train={len(ja_tr_txt.encode('utf-8'))/1e6:.2f} MB | val={len(ja_val_txt.encode('utf-8'))/1e6:.2f} MB ({len(ja_docs)} docs)")
 
-        # 3. Assemble Open-Source Rust (.cargo/registry/src) + Galois CUDA/Rust Code Corpus
-        code_files = []
-        cargo_src = os.path.expanduser("~/.cargo/registry/src")
-        if os.path.isdir(cargo_src):
-            for root, _, files in os.walk(cargo_src):
-                for fn in files:
-                    if fn.endswith(".rs"):
-                        code_files.append(os.path.join(root, fn))
-        for fn in sorted(glob.glob("src/**/*.rs", recursive=True) + glob.glob("kernels/*.cu") + glob.glob("kernels/*.cuh")):
-            if os.path.basename(fn) not in ("bpe.rs", "hnet_arena.rs"):
-                code_files.append(fn)
-
-        rng.shuffle(code_files)
-        code_docs = []
-        tot_code_b = 0
-        for fp in code_files:
-            if tot_code_b >= 110 * 1024 * 1024:
-                break
-            try:
-                txt = open(fp, "r", encoding="utf-8").read()
-                if 200 <= len(txt) <= 120_000:
-                    code_docs.append(txt)
-                    tot_code_b += len(txt)
-            except Exception:
-                continue
-
-        n_val_cd = max(2, len(code_docs) // 35)
-        cd_val_txt = "\n\n".join(code_docs[:n_val_cd])
-        cd_tr_txt = "\n\n".join(code_docs[n_val_cd:])
-        with open(os.path.join(OUT_DIR, "code_val.utf8"), "wb") as f:
-            f.write(cd_val_txt.encode("utf-8"))
-        with open(os.path.join(OUT_DIR, "code_train.utf8"), "wb") as f:
-            f.write(cd_tr_txt.encode("utf-8"))
-        print(f"  [Code Corpus] train={len(cd_tr_txt.encode('utf-8'))/1e6:.2f} MB | val={len(cd_val_txt.encode('utf-8'))/1e6:.2f} MB ({len(code_docs)} files)")
+        # 3. Assemble Deduplicated (1 latest version per crate), Crate-Family-Disjoint Code Corpus
+        import subprocess
+        subprocess.run(
+            [sys.executable, os.path.join(os.path.dirname(__file__), "build_dedup_code_corpus.py"), OUT_DIR],
+            check=True,
+        )
 
     # 4. Optional human-authored identity Q&A pairs (`data/flagship/custom_identity.jsonl`, empty by default;
     #    zero AI-generated synthetic pairs included so Stage-2 SFT remains 100% pure open-dataset data).
@@ -339,13 +338,36 @@ def main():
                 if p and r:
                     identity_pairs.append((p, r))
 
-    if not curate_only:
+    if not skip_pretrain:
         for _ in range(25):
             sft_pairs.extend(identity_pairs)
         rng.shuffle(sft_pairs)
         sft_out = os.path.join(OUT_DIR, "chat_sft_train.bin")
         w_full, b_full = write_sft_bin(sft_out, sft_pairs)
-        print(f"  [Chat SFT Full Binary] {sft_out}: {w_full} turns ({b_full/1e6:.2f} MB)")
+        print(f"  [Chat SFT Raw Binary] {sft_out}: {w_full} turns ({b_full/1e6:.2f} MB)")
+
+    # 4b. Build Full Clean Council-Aligned Stage-2 SFT Binary (`chat_sft_full.bin`, ~100k+ unique turns!)
+    if not curate_only:
+        rng_f = random.Random(20261215)
+        rng_f.shuffle(full_ja)
+        rng_f.shuffle(full_code)
+        rng_f.shuffle(full_en)
+        # Keep JA + Code dominant (>= 78%) while preserving strong bilingual EN alignment
+        cap_en = min(len(full_en), max(12000, (len(full_ja) + len(full_code)) // 3))
+        seen = set()
+        dedup_full = []
+        for p, r in (full_ja + full_code + full_en[:cap_en] + (identity_pairs * 20)):
+            key = (p[:160], r[:160])
+            if key not in seen:
+                seen.add(key)
+                dedup_full.append((p, r))
+        rng_f.shuffle(dedup_full)
+        full_clean_out = os.path.join(OUT_DIR, "chat_sft_full.bin")
+        wf_cnt, bf_cnt = write_sft_bin(full_clean_out, dedup_full)
+        print(
+            f"  [Chat SFT Full Clean Binary] {full_clean_out}: {wf_cnt} turns ({bf_cnt/1e6:.2f} MB) "
+            f"[raw pools: JA={len(full_ja)}, Code={len(full_code)}, EN_used={cap_en}/{len(full_en)}]"
+        )
 
     # 5. Build Curated Lightweight Stage-2 SFT Binary (~12,000 turns: 50% JA, 25% Code, 25% EN + Identity)
     rng_c = random.Random(20261214)

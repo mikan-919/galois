@@ -21,13 +21,23 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_REPO_ID = "mikan-919/galois-0.1-255m"
+DEFAULT_REPO_ID = "mikan-919/galois-00"
 DEFAULT_CKPT_DIR = "checkpoints_flagship/255m"
-DEFAULT_GDRIVE_DEST = "gdrive:Galois/galois-0.1-255m"
+DEFAULT_GDRIVE_DEST = "gdrive:Galois/galois-00"
 NIX_RCLONE_FALLBACK = "/nix/store/wphsbgbfcf18ri4gci1dyj41cbpvqxkv-rclone-1.75.2/bin/rclone"
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 STREAM_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB
+
+if not os.environ.get("SSL_CERT_FILE"):
+    for _ca in (
+        os.environ.get("NIX_SSL_CERT_FILE"),
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/ca-bundle.crt",
+    ):
+        if _ca and os.path.isfile(_ca):
+            os.environ["SSL_CERT_FILE"] = _ca
+            break
 
 
 def resolve_hf_token(explicit_token: str | None) -> str | None:
@@ -276,6 +286,7 @@ def upload_with_stdlib(
     private: bool,
     revision: str,
     commit_prefix: str,
+    commit_summary: str | None = None,
 ) -> None:
     namespace, repo_name = repo_id.split("/", 1) if "/" in repo_id else (None, repo_id)
     _, whoami, _ = _http_json("GET", f"{HF_ENDPOINT}/api/whoami-v2", token=token)
@@ -303,8 +314,9 @@ def upload_with_stdlib(
     preupload_url = f"{HF_ENDPOINT}/api/models/{repo_id}/preupload/{quoted_rev}"
     commit_url = f"{HF_ENDPOINT}/api/models/{repo_id}/commit/{quoted_rev}"
 
+    summary_msg = commit_summary or f"{commit_prefix}: release Galois 0.1 (255M)"
     ndjson_lines = [
-        json.dumps({"key": "header", "value": {"summary": f"{commit_prefix}: release Galois 0.1 (255M)"}})
+        json.dumps({"key": "header", "value": {"summary": summary_msg}})
     ]
 
     for local_path, path_in_repo in files:
