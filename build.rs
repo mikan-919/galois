@@ -23,8 +23,9 @@ const PUBLIC_CUDA_SOURCES: &[&str] = &[
     // Galois-01 Waterfall Swarm & Primitives
     "kernels/01/waterfall_primitives.cu",
     "kernels/01/waterfall_swarm.cu",
-    // Galois-02 Public Primitives & RC-Muon (Paper IV)
+    // Galois-02 Public Primitives, RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
     "kernels/02/rc_muon_fast.cu",
+    "kernels/02/lfm_kernels.cu",
 ];
 
 // Local-only `next/` CUDA sources (excluded from public Git commits; compiled when present locally).

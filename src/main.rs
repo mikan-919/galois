@@ -12,6 +12,7 @@ pub mod v00;
 pub mod v01;
 #[path = "02/mod.rs"]
 pub mod v02;
+pub mod lfm;
 
 pub mod backend {
     pub use crate::v00::backend::*;
@@ -124,9 +125,13 @@ fn main() {
                 v01::dpo::run_cli(&args[2..]);
                 return;
             }
-            // Galois-02 Public Modules: RC-Muon (Paper IV)
+            // Galois-02 Public Modules: RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
             "rc-muon-general" | "rc-general" | "rc-muon" => {
                 v02::rc_muon::run_cli(&args[2..]);
+                return;
+            }
+            "lfm" | "lfm3" => {
+                lfm::run_cli(&args[2..]);
                 return;
             }
             // Local-Only `next/` R&D Systems & Unsubmitted Suites
