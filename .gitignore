@@ -24,3 +24,16 @@ target
 /src/bin/arl_runner.rs
 /src/bin/galois_03a_runner.rs
 /src/bin/mes_retrofit_runner.rs
+
+# Block any next/ directory, model weights, raw datasets, and Python cache
+**/next/
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.onnx
+*.parquet
+*.jsonl
+__pycache__/
+*.pyc
