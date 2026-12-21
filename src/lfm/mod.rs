@@ -53,6 +53,8 @@ COMMON OPTIONS:
   --max-tokens <N>          Maximum completion tokens (default: 512)
   --temp <FLOAT>            Sampling temperature (default: 0.0 for run/bench, 0.1 for chat/serve)
   --no-think                Disable `<think>...</think>` reasoning trace
+  --bank-cap <N>            Elastic test-time MES-KV bank capacity override (default: config.json / 256)
+  --tau <FLOAT>             Elastic test-time MES-KV cosine merge threshold override (default: 0.85)
 
 SERVE OPTIONS:
   --host <ADDR>             Bind host (default: 127.0.0.1)
@@ -68,6 +70,9 @@ BENCH OPTIONS:
   --gsm8k-n <N>             Number of GSM8K problems to evaluate (default: 50)
   --ifeval-n <N>            Number of IFEval prompts to evaluate (default: 60)
   --niah-lengths <CSV>      Context lengths for NIAH & VRAM scaling (default: 1024,2048,4096,8192,16384)
+  --niah-only               Skip PPL, GSM8K, IFEval, and Tool-Calling to run fast NIAH capacity sweeps
+  --bank-cap <N>            Elastic test-time MES-KV bank capacity override (default: config.json / 256)
+  --tau <FLOAT>             Elastic test-time MES-KV cosine merge threshold override (default: 0.85)
   --out-json <PATH>         Write structured JSON benchmark report to disk"
     );
 }
@@ -94,11 +99,21 @@ pub fn run_cli(args: &[String]) {
 
 fn cmd_info(args: &[String]) {
     let mut model_path = "/tmp/lfm3_meskv_hf".to_string();
+    let mut bank_cap_opt: Option<usize> = None;
+    let mut tau_opt: Option<f32> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "-m" if i + 1 < args.len() => {
                 model_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--bank-cap" | "--mes-cap" if i + 1 < args.len() => {
+                bank_cap_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--tau" | "--mes-tau" if i + 1 < args.len() => {
+                tau_opt = args[i + 1].parse().ok();
                 i += 2;
             }
             "--help" | "-h" => {
@@ -128,13 +143,19 @@ fn cmd_info(args: &[String]) {
         }
     };
     let has_mes = st.has_tensor("model.layers.2.self_attn.mes_beta_proj.weight");
-    let cfg = match Lfm3ModelConfig::from_model_dir(&dir, has_mes) {
+    let mut cfg = match Lfm3ModelConfig::from_model_dir(&dir, has_mes) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[galois lfm info] Failed to parse config.json: {}", e);
             std::process::exit(1);
         }
     };
+    if let Some(c) = bank_cap_opt {
+        cfg.mes_bank_cap = c.clamp(16, 65_536);
+    }
+    if let Some(t) = tau_opt {
+        cfg.mes_tau = t.clamp(0.05, 2.0);
+    }
     let budget = cfg.const_state_budget();
     let mib = |b: usize| (b as f64) / (1024.0 * 1024.0);
 
@@ -209,6 +230,8 @@ fn cmd_run(args: &[String]) {
     let mut max_tokens = 512usize;
     let mut temp = 0.0f32;
     let mut enable_thinking = true;
+    let mut bank_cap_opt: Option<usize> = None;
+    let mut tau_opt: Option<f32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -233,6 +256,14 @@ fn cmd_run(args: &[String]) {
                 temp = args[i + 1].parse().unwrap_or(0.0);
                 i += 2;
             }
+            "--bank-cap" | "--mes-cap" if i + 1 < args.len() => {
+                bank_cap_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--tau" | "--mes-tau" if i + 1 < args.len() => {
+                tau_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
             "--no-think" => {
                 enable_thinking = false;
                 i += 1;
@@ -246,7 +277,13 @@ fn cmd_run(args: &[String]) {
     }
 
     let t_load = Instant::now();
-    let engine = match Lfm3Engine::load(Path::new(&model_path), 2, 16384) {
+    let engine = match Lfm3Engine::load_with_mes_opts(
+        Path::new(&model_path),
+        2,
+        16384,
+        bank_cap_opt,
+        tau_opt,
+    ) {
         Ok(e) => e,
         Err(err) => {
             eprintln!(
@@ -337,6 +374,8 @@ fn cmd_chat(args: &[String]) {
     let mut max_tokens = 512usize;
     let mut temp = 0.1f32;
     let mut enable_thinking = true;
+    let mut bank_cap_opt: Option<usize> = None;
+    let mut tau_opt: Option<f32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -357,6 +396,14 @@ fn cmd_chat(args: &[String]) {
                 temp = args[i + 1].parse().unwrap_or(0.1);
                 i += 2;
             }
+            "--bank-cap" | "--mes-cap" if i + 1 < args.len() => {
+                bank_cap_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--tau" | "--mes-tau" if i + 1 < args.len() => {
+                tau_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
             "--no-think" => {
                 enable_thinking = false;
                 i += 1;
@@ -369,7 +416,13 @@ fn cmd_chat(args: &[String]) {
         }
     }
 
-    let engine = match Lfm3Engine::load(Path::new(&model_path), 2, 32768) {
+    let engine = match Lfm3Engine::load_with_mes_opts(
+        Path::new(&model_path),
+        2,
+        32768,
+        bank_cap_opt,
+        tau_opt,
+    ) {
         Ok(e) => e,
         Err(err) => {
             eprintln!(
@@ -508,6 +561,8 @@ fn cmd_serve(args: &[String]) {
     let mut port = 8080u16;
     let mut max_sessions = 8usize;
     let mut teacher_max_ctx = 16384usize;
+    let mut bank_cap_opt: Option<usize> = None;
+    let mut tau_opt: Option<f32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -532,6 +587,14 @@ fn cmd_serve(args: &[String]) {
                 teacher_max_ctx = args[i + 1].parse().unwrap_or(16384);
                 i += 2;
             }
+            "--bank-cap" | "--mes-cap" if i + 1 < args.len() => {
+                bank_cap_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--tau" | "--mes-tau" if i + 1 < args.len() => {
+                tau_opt = args[i + 1].parse().ok();
+                i += 2;
+            }
             "--help" | "-h" => {
                 print_lfm_help();
                 return;
@@ -541,7 +604,13 @@ fn cmd_serve(args: &[String]) {
     }
 
     let t0 = Instant::now();
-    let engine = match Lfm3Engine::load(Path::new(&model_path), max_sessions, teacher_max_ctx) {
+    let engine = match Lfm3Engine::load_with_mes_opts(
+        Path::new(&model_path),
+        max_sessions,
+        teacher_max_ctx,
+        bank_cap_opt,
+        tau_opt,
+    ) {
         Ok(e) => e,
         Err(err) => {
             eprintln!(
@@ -613,6 +682,7 @@ fn read_u32_tokens(path: &Path, max_tokens: usize) -> io::Result<Vec<u32>> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_single_model_5axis(
     model_path: &Path,
     val_tokens_opt: Option<&[u32]>,
@@ -620,8 +690,12 @@ fn evaluate_single_model_5axis(
     ifeval_rows: &[bench_suite::IfevalRow],
     niah_lengths: &[usize],
     max_teacher_ctx: usize,
+    bank_cap_opt: Option<usize>,
+    tau_opt: Option<f32>,
+    run_tool_bench: bool,
 ) -> io::Result<ModelBenchSummary> {
-    let engine = Lfm3Engine::load(model_path, 2, max_teacher_ctx)?;
+    let engine =
+        Lfm3Engine::load_with_mes_opts(model_path, 2, max_teacher_ctx, bank_cap_opt, tau_opt)?;
     let mut summary = ModelBenchSummary {
         name: engine.cfg.model_name.clone(),
         use_mes_kv: engine.cfg.use_mes_kv,
@@ -629,9 +703,11 @@ fn evaluate_single_model_5axis(
     };
 
     println!(
-        "\n>>> Evaluating Model: {} (MES-KV O(1) = {}, weights = {:.2} GiB)",
+        "\n>>> Evaluating Model: {} (MES-KV O(1) = {}, bank_cap = {}, tau = {:.3}, weights = {:.2} GiB)",
         summary.name,
         summary.use_mes_kv,
+        engine.cfg.mes_bank_cap,
+        engine.cfg.mes_tau,
         (engine.weight_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
     );
 
@@ -773,7 +849,7 @@ fn evaluate_single_model_5axis(
     }
 
     // Axis 4: LFM3 Agentic Tool-Calling & Structured Output (20 built-in EN/JA cases)
-    {
+    if run_tool_bench {
         let cases = builtin_tool_call_benchmark();
         let mut st = engine.new_state();
         let mut total_ok = 0usize;
@@ -925,6 +1001,9 @@ fn cmd_bench(args: &[String]) {
     let mut ifeval_n = 60usize;
     let mut niah_csv = "1024,2048,4096,8192,16384".to_string();
     let mut out_json_opt: Option<String> = None;
+    let mut niah_only = false;
+    let mut bank_cap_opt: Option<usize> = None;
+    let mut tau_opt: Option<f32> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -961,6 +1040,18 @@ fn cmd_bench(args: &[String]) {
                 niah_csv = args[i + 1].clone();
                 i += 2;
             }
+            "--niah-only" => {
+                niah_only = true;
+                i += 1;
+            }
+            "--bank-cap" if i + 1 < args.len() => {
+                bank_cap_opt = args[i + 1].parse::<usize>().ok();
+                i += 2;
+            }
+            "--tau" if i + 1 < args.len() => {
+                tau_opt = args[i + 1].parse::<f32>().ok();
+                i += 2;
+            }
             "--out-json" if i + 1 < args.len() => {
                 out_json_opt = Some(args[i + 1].clone());
                 i += 2;
@@ -982,13 +1073,13 @@ fn cmd_bench(args: &[String]) {
     // Cap exact Teacher FP32 KV allocation at 18,432 tokens (~540 MiB across 6 layers) so 16 GB GPUs never OOM
     let max_teacher_ctx = (max_niah + 1024).clamp(8196, 18432);
 
-    let val_tokens = if Path::new(&val_u32_path).exists() {
+    let val_tokens = if !niah_only && Path::new(&val_u32_path).exists() {
         read_u32_tokens(Path::new(&val_u32_path), 65536).ok()
     } else {
         None
     };
 
-    let gsm_rows = if gsm8k_n > 0 && Path::new(&gsm8k_path).exists() {
+    let gsm_rows = if !niah_only && gsm8k_n > 0 && Path::new(&gsm8k_path).exists() {
         fs::read_to_string(&gsm8k_path)
             .ok()
             .and_then(|s| parse_gsm8k_jsonl(&s).ok())
@@ -1001,7 +1092,7 @@ fn cmd_bench(args: &[String]) {
         Vec::new()
     };
 
-    let ifeval_rows = if ifeval_n > 0 && Path::new(&ifeval_path).exists() {
+    let ifeval_rows = if !niah_only && ifeval_n > 0 && Path::new(&ifeval_path).exists() {
         fs::read_to_string(&ifeval_path)
             .ok()
             .and_then(|s| parse_ifeval_jsonl(&s).ok())
@@ -1022,6 +1113,9 @@ fn cmd_bench(args: &[String]) {
         &ifeval_rows,
         &niah_lengths,
         max_teacher_ctx,
+        bank_cap_opt,
+        tau_opt,
+        !niah_only,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -1038,6 +1132,9 @@ fn cmd_bench(args: &[String]) {
             &ifeval_rows,
             &niah_lengths,
             max_teacher_ctx,
+            None,
+            None,
+            !niah_only,
         ) {
             Ok(ts) => Some(ts),
             Err(e) => {

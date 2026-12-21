@@ -218,6 +218,20 @@ impl Lfm3ModelConfig {
         if has_mes_tensors {
             cfg.use_mes_kv = true;
         }
+        if let Ok(s) = std::env::var("GALOIS_MES_CAP") {
+            if let Ok(v) = s.trim().parse::<usize>() {
+                if v >= 16 {
+                    cfg.mes_bank_cap = v;
+                }
+            }
+        }
+        if let Ok(s) = std::env::var("GALOIS_MES_TAU") {
+            if let Ok(v) = s.trim().parse::<f32>() {
+                if (0.0..=2.0).contains(&v) {
+                    cfg.mes_tau = v;
+                }
+            }
+        }
         Ok(cfg)
     }
 

@@ -35,6 +35,8 @@ static float* g_lfm_scratch_a = nullptr;
 static size_t g_lfm_scratch_a_cap = 0;
 static float* g_lfm_scratch_b = nullptr;
 static size_t g_lfm_scratch_b_cap = 0;
+static float* g_lfm_bnorm_scratch = nullptr;
+static size_t g_lfm_bnorm_scratch_cap = 0;
 
 __global__ void k_lfm_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -663,6 +665,7 @@ __global__ void k_lfm_mes_commit_chunk_f32(
     float* udelta,
     int* bpos,
     int* act_arr,
+    float* bnorm,
     int c_len,
     int chunk_sz,
     int n_heads,
@@ -684,12 +687,15 @@ __global__ void k_lfm_mes_commit_chunk_f32(
     float* my_util = butil + (size_t)h * bank_cap;
     float* my_ud = udelta + (size_t)h * bank_cap;
     int* my_bp = bpos + (size_t)h * bank_cap;
+    float* my_bn = bnorm + (size_t)h * bank_cap;
 
-    __shared__ float s_bn[1024];
-    __shared__ float s_kt[256];
-    __shared__ float s_vt[256];
+    __shared__ __align__(16) float s_kt[256];
+    __shared__ __align__(16) float s_vt[256];
     __shared__ float s_w_sim[8];
     __shared__ int   s_w_m[8];
+    __shared__ float s_w_min_u[8];
+    __shared__ int   s_w_min_m[8];
+    __shared__ int   s_w_min_p[8];
     __shared__ float s_inv_nk;
     __shared__ int   s_act;
     __shared__ int   s_chosen_m;
@@ -699,7 +705,7 @@ __global__ void k_lfm_mes_commit_chunk_f32(
     if (tid == 0) s_act = act_arr[h];
     __syncthreads();
     int act = s_act;
-    int lim_cap = (bank_cap <= 1024) ? bank_cap : 1024;
+    int lim_cap = bank_cap;
 
     // 1. Utility decay + slot inv-norms
     float inv_cs = 1.0f / (float)chunk_sz;
@@ -715,7 +721,7 @@ __global__ void k_lfm_mes_commit_chunk_f32(
             n2 += kv * kv;
         }
         for (int off = 16; off > 0; off >>= 1) n2 += __shfl_down_sync(0xffffffff, n2, off);
-        if (lane == 0) s_bn[m] = rsqrtf(n2 + 1e-12f);
+        if (lane == 0) my_bn[m] = rsqrtf(n2 + 1e-12f);
     }
     __syncthreads();
 
@@ -748,7 +754,7 @@ __global__ void k_lfm_mes_commit_chunk_f32(
             }
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffff, dot, off);
             if (lane == 0) {
-                float sc = dot * s_bn[m];
+                float sc = dot * my_bn[m];
                 if (sc > w_best) {
                     w_best = sc;
                     w_m = m;
@@ -758,6 +764,37 @@ __global__ void k_lfm_mes_commit_chunk_f32(
         if (lane == 0) {
             s_w_sim[warp_id] = w_best;
             s_w_m[warp_id] = w_m;
+        }
+        __syncthreads();
+
+        if (act >= lim_cap) {
+            float loc_u = 1e30f;
+            int   loc_m = 0;
+            int   loc_p = 0x7fffffff;
+            for (int m = tid; m < lim_cap; m += 256) {
+                float u = my_util[m];
+                int   pm = my_bp[m];
+                if (u < loc_u - 1e-6f || (fabsf(u - loc_u) <= 1e-6f && pm < loc_p)) {
+                    loc_u = u;
+                    loc_p = pm;
+                    loc_m = m;
+                }
+            }
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                float ou = __shfl_xor_sync(0xffffffffu, loc_u, mask);
+                int   om = __shfl_xor_sync(0xffffffffu, loc_m, mask);
+                int   op = __shfl_xor_sync(0xffffffffu, loc_p, mask);
+                if (ou < loc_u - 1e-6f || (fabsf(ou - loc_u) <= 1e-6f && op < loc_p)) {
+                    loc_u = ou;
+                    loc_p = op;
+                    loc_m = om;
+                }
+            }
+            if (lane == 0) {
+                s_w_min_u[warp_id] = loc_u;
+                s_w_min_m[warp_id] = loc_m;
+                s_w_min_p[warp_id] = loc_p;
+            }
         }
         __syncthreads();
 
@@ -784,15 +821,16 @@ __global__ void k_lfm_mes_commit_chunk_f32(
                 s_chosen_m = act;
                 act++;
             } else {
-                int ev = 0;
-                float min_u = my_util[0];
-                int min_p = my_bp[0];
-                for (int m = 1; m < lim_cap; ++m) {
-                    float u = my_util[m];
-                    if (u < min_u - 1e-6f || (fabsf(u - min_u) <= 1e-6f && my_bp[m] < min_p)) {
+                int ev = s_w_min_m[0];
+                float min_u = s_w_min_u[0];
+                int min_p = s_w_min_p[0];
+                for (int w = 1; w < 8; ++w) {
+                    float u = s_w_min_u[w];
+                    int pm = s_w_min_p[w];
+                    if (u < min_u - 1e-6f || (fabsf(u - min_u) <= 1e-6f && pm < min_p)) {
                         min_u = u;
-                        min_p = my_bp[m];
-                        ev = m;
+                        min_p = pm;
+                        ev = s_w_min_m[w];
                     }
                 }
                 float new_u = 0.10f + 0.40f * beta;
@@ -859,7 +897,7 @@ __global__ void k_lfm_mes_commit_chunk_f32(
                 nn2 += nk * nk;
             }
             for (int off = 16; off > 0; off >>= 1) nn2 += __shfl_down_sync(0xffffffff, nn2, off);
-            if (lane == 0) s_bn[m] = rsqrtf(nn2 + 1e-12f);
+            if (lane == 0) my_bn[m] = rsqrtf(nn2 + 1e-12f);
         }
         __syncthreads();
     }
@@ -898,6 +936,476 @@ __global__ void k_lfm_mes_lse_merge_f32(
     float w1 = 1.0f - w2;
     float sig_out = 1.0f / (1.0f + __expf(-gloc[rh]));
     out[idx] = sig_out * (w1 * o_swa[idx] + w2 * o_lm[idx]);
+}
+
+// ============================================================================
+// Tensor-Core Accelerated Batched Bank Attention & Chunk Commit Helpers
+// ============================================================================
+
+__global__ void k_lfm_mes_pack_q_bf16(
+    const float* q_span,      // [span_len, n_heads, 128]
+    __nv_bfloat16* q_bf16,    // [n_heads, span_len, 128]
+    int span_len,
+    int n_heads,
+    float scale)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)span_len * n_heads * 128;
+    if (idx >= total) return;
+    int d = (int)(idx & 127);
+    size_t sh = idx >> 7;
+    int h = (int)(sh % n_heads);
+    int s = (int)(sh / n_heads);
+    q_bf16[((size_t)h * span_len + s) * 128 + d] = __float2bfloat16(q_span[idx] * scale);
+}
+
+__global__ void k_lfm_mes_bank_softmax_udelta(
+    const float* scores,      // [n_heads, span_len, bank_cap]
+    const float* bmass,       // [n_heads, bank_cap]
+    const int* bpos,          // [n_heads, bank_cap]
+    const int* act_arr,       // [n_heads]
+    float* udelta,            // [n_heads, bank_cap]
+    __nv_bfloat16* p_bf16,    // [n_heads, span_len, bank_cap]
+    float* lse_lm,            // [span_len, n_heads]
+    int span_len,
+    int n_heads,
+    int bank_cap,
+    int pos_start)
+{
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int q_idx = blockIdx.x * 4 + warp_id;
+    int total_qh = n_heads * span_len;
+    if (q_idx >= total_qh) return;
+
+    int h = q_idx / span_len;
+    int s = q_idx % span_len;
+    int act = act_arr[h];
+    __nv_bfloat16* p_row = p_bf16 + (size_t)q_idx * bank_cap;
+
+    if (act <= 0) {
+        for (int m = lane; m < bank_cap; m += 32) {
+            p_row[m] = __float2bfloat16(0.0f);
+        }
+        if (lane == 0) lse_lm[(size_t)s * n_heads + h] = -1e30f;
+        return;
+    }
+
+    const float rec_slope = (h < (n_heads >> 1)) ? 0.0f : 0.08f;
+    int cur_pos = pos_start + s;
+    const float* sc_row = scores + (size_t)q_idx * bank_cap;
+    const float* my_mass = bmass + (size_t)h * bank_cap;
+    const int* my_bp = bpos + (size_t)h * bank_cap;
+    float* my_ud = udelta + (size_t)h * bank_cap;
+
+    float gmax = -1e30f;
+    for (int m = lane; m < act; m += 32) {
+        if (my_mass[m] > 0.0f) {
+            float age = (float)max(0, cur_pos - my_bp[m]);
+            float sc = sc_row[m] - rec_slope * __logf(1.0f + age);
+            if (sc > gmax) gmax = sc;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, off));
+    }
+
+    if (gmax < -1e20f) {
+        for (int m = lane; m < bank_cap; m += 32) {
+            p_row[m] = __float2bfloat16(0.0f);
+        }
+        if (lane == 0) lse_lm[(size_t)s * n_heads + h] = -1e30f;
+        return;
+    }
+
+    float gsum = 0.0f;
+    for (int m = lane; m < act; m += 32) {
+        if (my_mass[m] > 0.0f) {
+            float age = (float)max(0, cur_pos - my_bp[m]);
+            float sc = sc_row[m] - rec_slope * __logf(1.0f + age);
+            gsum += __expf(sc - gmax);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        gsum += __shfl_xor_sync(0xffffffffu, gsum, off);
+    }
+
+    float inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+    for (int m = lane; m < bank_cap; m += 32) {
+        float p = 0.0f;
+        if (m < act && my_mass[m] > 0.0f) {
+            float age = (float)max(0, cur_pos - my_bp[m]);
+            float sc = sc_row[m] - rec_slope * __logf(1.0f + age);
+            p = __expf(sc - gmax) * inv_sum;
+            if (p > 1e-4f) {
+                atomicAdd(&my_ud[m], p);
+            }
+        }
+        p_row[m] = __float2bfloat16(p);
+    }
+    if (lane == 0) {
+        lse_lm[(size_t)s * n_heads + h] = gmax + __logf(fmaxf(gsum, 1e-30f));
+    }
+}
+
+__global__ void k_lfm_mes_unpack_o_f32(
+    const float* o_tmp,       // [n_heads, span_len, 128]
+    float* o_lm_span,         // [span_len, n_heads, 128]
+    int span_len,
+    int n_heads)
+{
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)span_len * n_heads * 128;
+    if (idx >= total) return;
+    int d = (int)(idx & 127);
+    size_t sh = idx >> 7;
+    int h = (int)(sh % n_heads);
+    int s = (int)(sh / n_heads);
+    o_lm_span[idx] = o_tmp[((size_t)h * span_len + s) * 128 + d];
+}
+
+__global__ void k_lfm_mes_prep_commit_tc(
+    const float* pend_k,          // [c_len, n_heads, 128]
+    const float* bk,              // [n_heads, bank_cap, 128]
+    float* butil,                 // [n_heads, bank_cap]
+    float* udelta,                // [n_heads, bank_cap]
+    const int* act_arr,           // [n_heads]
+    float* bnorm,                 // [n_heads, bank_cap]
+    __nv_bfloat16* bk_unit16,     // [n_heads, bank_cap, 128]
+    __nv_bfloat16* pend_k16,      // [n_heads, c_len, 128]
+    int c_len,
+    int chunk_sz,
+    int n_heads,
+    int bank_cap)
+{
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int act = act_arr[h];
+
+    const float* my_bk = bk + (size_t)h * bank_cap * 128;
+    float* my_util = butil + (size_t)h * bank_cap;
+    float* my_ud = udelta + (size_t)h * bank_cap;
+    float* my_bn = bnorm + (size_t)h * bank_cap;
+    __nv_bfloat16* my_u16 = bk_unit16 + (size_t)h * bank_cap * 128;
+
+    float inv_cs = 1.0f / (float)chunk_sz;
+    for (int m = warp_id; m < bank_cap; m += 8) {
+        if (m < act) {
+            if (lane == 0) {
+                my_util[m] = 0.92f * my_util[m] + my_ud[m] * inv_cs;
+                my_ud[m] = 0.0f;
+            }
+            float n2 = 0.0f;
+            const float* bk_m = my_bk + (size_t)m * 128;
+            for (int d = lane; d < 128; d += 32) {
+                float kv = bk_m[d];
+                n2 += kv * kv;
+            }
+            for (int off = 16; off > 0; off >>= 1) n2 += __shfl_xor_sync(0xffffffffu, n2, off);
+            float inv = rsqrtf(n2 + 1e-12f);
+            if (lane == 0) my_bn[m] = inv;
+            __nv_bfloat16* dst_m = my_u16 + (size_t)m * 128;
+            for (int d = lane; d < 128; d += 32) {
+                dst_m[d] = __float2bfloat16(bk_m[d] * inv);
+            }
+        } else {
+            __nv_bfloat16* dst_m = my_u16 + (size_t)m * 128;
+            for (int d = lane; d < 128; d += 32) {
+                dst_m[d] = __float2bfloat16(0.0f);
+            }
+        }
+    }
+
+    __nv_bfloat16* my_pk16 = pend_k16 + (size_t)h * c_len * 128;
+    for (int idx = tid; idx < c_len * 128; idx += 256) {
+        int i = idx >> 7;
+        int d = idx & 127;
+        my_pk16[idx] = __float2bfloat16(pend_k[((size_t)i * n_heads + h) * 128 + d]);
+    }
+}
+
+__global__ void k_lfm_mes_commit_chunk_tc_f32(
+    const float* pend_k,
+    const float* pend_v,
+    const float* pend_beta,
+    const int* pend_pos,
+    const float* sim_mat,         // [n_heads, c_len, bank_cap]
+    float* bk,
+    float* bv,
+    __nv_bfloat16* bk16,
+    __nv_bfloat16* bv16,
+    float* bmass,
+    float* butil,
+    int* bpos,
+    int* act_arr,
+    float* bnorm,
+    int c_len,
+    int n_heads,
+    int bank_cap,
+    float tau)
+{
+    int h = blockIdx.x;
+    if (h >= n_heads || c_len <= 0) return;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+
+    float* my_bk = bk + (size_t)h * bank_cap * 128;
+    float* my_bv = bv + (size_t)h * bank_cap * 128;
+    __nv_bfloat16* my_bk16 = bk16 + (size_t)h * bank_cap * 128;
+    __nv_bfloat16* my_bv16 = bv16 + (size_t)h * bank_cap * 128;
+    float* my_mass = bmass + (size_t)h * bank_cap;
+    float* my_util = butil + (size_t)h * bank_cap;
+    int* my_bp = bpos + (size_t)h * bank_cap;
+    float* my_bn = bnorm + (size_t)h * bank_cap;
+    const float* my_sim_mat = sim_mat + (size_t)h * c_len * bank_cap;
+
+    __shared__ __align__(16) unsigned s_dirty_bits[512];
+    __shared__ __align__(16) int      s_dirty_list[256];
+    __shared__ __align__(16) float    s_kt[128];
+    __shared__ __align__(16) float    s_vt[128];
+    __shared__ float s_w_sim[8];
+    __shared__ int   s_w_m[8];
+    __shared__ float s_w_min_u[8];
+    __shared__ int   s_w_min_m[8];
+    __shared__ int   s_w_min_p[8];
+    __shared__ float s_inv_nk;
+    __shared__ int   s_act;
+    __shared__ int   s_chosen_m;
+    __shared__ int   s_is_new;
+    __shared__ float s_sim_best;
+    __shared__ int   s_num_dirty;
+
+    for (int j = tid; j < 512; j += 256) s_dirty_bits[j] = 0u;
+    if (tid == 0) {
+        s_act = act_arr[h];
+        s_num_dirty = 0;
+    }
+    __syncthreads();
+
+    int act = s_act;
+    int act_init = act;
+    int lim_cap = bank_cap;
+
+    for (int i = 0; i < c_len; ++i) {
+        if (tid < 128) {
+            size_t kv_off = ((size_t)i * n_heads + h) * 128 + tid;
+            s_kt[tid] = pend_k[kv_off];
+            s_vt[tid] = pend_v[kv_off];
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float kn2 = 0.0f;
+            for (int d = lane; d < 128; d += 32) {
+                float kt = s_kt[d];
+                kn2 += kt * kt;
+            }
+            for (int off = 16; off > 0; off >>= 1) kn2 += __shfl_xor_sync(0xffffffffu, kn2, off);
+            if (lane == 0) s_inv_nk = rsqrtf(kn2 + 1e-12f);
+        }
+
+        // 1) Reduce clean slots from cuBLAS Tensor-Core pre-chunk similarity matrix
+        const float* sim_row = my_sim_mat + (size_t)i * bank_cap;
+        float c_sim = -1e30f;
+        int   c_m = -1;
+        for (int m = tid; m < act_init; m += 256) {
+            if ((s_dirty_bits[m >> 5] & (1u << (m & 31))) == 0u) {
+                float sc = sim_row[m];
+                if (sc > c_sim || (sc == c_sim && (c_m < 0 || m < c_m))) {
+                    c_sim = sc;
+                    c_m = m;
+                }
+            }
+        }
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            float os = __shfl_xor_sync(0xffffffffu, c_sim, mask);
+            int   om = __shfl_xor_sync(0xffffffffu, c_m, mask);
+            if (os > c_sim || (os == c_sim && om >= 0 && (c_m < 0 || om < c_m))) {
+                c_sim = os;
+                c_m = om;
+            }
+        }
+
+        // 2) Exact FP32 evaluation of each warp's clean winner + all dirty slots modified in [0..i)
+        float w_best = -1e30f;
+        int   w_m = 0;
+        if (c_m >= 0) {
+            float dot = 0.0f;
+            const float* bk_m = my_bk + (size_t)c_m * 128;
+            for (int d = lane; d < 128; d += 32) dot += s_kt[d] * bk_m[d];
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            if (lane == 0) {
+                w_best = dot * my_bn[c_m];
+                w_m = c_m;
+            }
+        }
+        int nd = s_num_dirty;
+        for (int di = warp_id; di < nd; di += 8) {
+            int m = s_dirty_list[di];
+            float dot = 0.0f;
+            const float* bk_m = my_bk + (size_t)m * 128;
+            for (int d = lane; d < 128; d += 32) dot += s_kt[d] * bk_m[d];
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            if (lane == 0) {
+                float sc = dot * my_bn[m];
+                if (sc > w_best || (sc == w_best && m < w_m)) {
+                    w_best = sc;
+                    w_m = m;
+                }
+            }
+        }
+        if (lane == 0) {
+            s_w_sim[warp_id] = w_best;
+            s_w_m[warp_id] = w_m;
+        }
+
+        // 3) Parallel 256-thread min-utility reduction when bank is full
+        if (act >= lim_cap) {
+            float loc_u = 1e30f;
+            int   loc_m = 0;
+            int   loc_p = 0x7fffffff;
+            for (int m = tid; m < lim_cap; m += 256) {
+                float u = my_util[m];
+                int   pm = my_bp[m];
+                if (u < loc_u - 1e-6f || (fabsf(u - loc_u) <= 1e-6f && pm < loc_p)) {
+                    loc_u = u;
+                    loc_p = pm;
+                    loc_m = m;
+                }
+            }
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                float ou = __shfl_xor_sync(0xffffffffu, loc_u, mask);
+                int   om = __shfl_xor_sync(0xffffffffu, loc_m, mask);
+                int   op = __shfl_xor_sync(0xffffffffu, loc_p, mask);
+                if (ou < loc_u - 1e-6f || (fabsf(ou - loc_u) <= 1e-6f && op < loc_p)) {
+                    loc_u = ou;
+                    loc_p = op;
+                    loc_m = om;
+                }
+            }
+            if (lane == 0) {
+                s_w_min_u[warp_id] = loc_u;
+                s_w_min_m[warp_id] = loc_m;
+                s_w_min_p[warp_id] = loc_p;
+            }
+        }
+        __syncthreads();
+
+        float b_log_t = pend_beta[(size_t)i * n_heads + h];
+        float beta = 1.0f / (1.0f + __expf(-b_log_t));
+
+        if (tid == 0) {
+            float best_raw = -1e30f;
+            int m_best = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (s_w_sim[w] > best_raw || (s_w_sim[w] == best_raw && s_w_m[w] < m_best)) {
+                    best_raw = s_w_sim[w];
+                    m_best = s_w_m[w];
+                }
+            }
+            float sim_best = (act > 0) ? (best_raw * s_inv_nk) : -2.0f;
+            s_sim_best = sim_best;
+
+            if (act > 0 && sim_best >= tau) {
+                s_chosen_m = m_best;
+                s_is_new = 0;
+            } else if (act < lim_cap) {
+                s_is_new = 1;
+                s_chosen_m = act;
+                act++;
+            } else {
+                int ev = s_w_min_m[0];
+                float min_u = s_w_min_u[0];
+                int min_p = s_w_min_p[0];
+                for (int w = 1; w < 8; ++w) {
+                    float u = s_w_min_u[w];
+                    int pm = s_w_min_p[w];
+                    if (u < min_u - 1e-6f || (fabsf(u - min_u) <= 1e-6f && pm < min_p)) {
+                        min_u = u;
+                        min_p = pm;
+                        ev = s_w_min_m[w];
+                    }
+                }
+                float new_u = 0.10f + 0.40f * beta;
+                if (new_u >= min_u) {
+                    s_is_new = 1;
+                    s_chosen_m = ev;
+                } else {
+                    s_is_new = 0;
+                    s_chosen_m = -1;
+                }
+            }
+            s_act = act;
+        }
+        __syncthreads();
+
+        int m = s_chosen_m;
+        int is_new = s_is_new;
+        act = s_act;
+        if (m < 0) {
+            __syncthreads();
+            continue;
+        }
+
+        float alpha = beta;
+        if (!is_new) {
+            float g_sim = 1.0f / (1.0f + __expf(-8.0f * (s_sim_best - (tau - 0.15f))));
+            alpha = beta * g_sim;
+        }
+
+        if (tid < 128) {
+            size_t slot_off = (size_t)m * 128 + tid;
+            float kt = s_kt[tid];
+            float vt = s_vt[tid];
+            float new_k, new_v;
+            if (is_new) {
+                new_k = kt;
+                new_v = (2.0f * beta) * vt;
+            } else {
+                float oma = 1.0f - alpha;
+                new_k = oma * my_bk[slot_off] + alpha * kt;
+                new_v = oma * my_bv[slot_off] + alpha * vt;
+            }
+            my_bk[slot_off] = new_k;
+            my_bv[slot_off] = new_v;
+            my_bk16[slot_off] = __float2bfloat16(new_k);
+            my_bv16[slot_off] = __float2bfloat16(new_v);
+            if (tid == 0) {
+                unsigned bit = 1u << (m & 31);
+                if ((s_dirty_bits[m >> 5] & bit) == 0u) {
+                    s_dirty_bits[m >> 5] |= bit;
+                    if (s_num_dirty < 256) s_dirty_list[s_num_dirty++] = m;
+                }
+                my_bp[m] = pend_pos[i];
+                if (is_new) {
+                    my_mass[m] = beta;
+                    my_util[m] = 0.10f + 0.40f * beta;
+                } else {
+                    my_mass[m] = (1.0f - alpha) * my_mass[m] + alpha * beta;
+                    my_util[m] += 0.10f * alpha;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            float nn2 = 0.0f;
+            const float* bk_m = my_bk + (size_t)m * 128;
+            for (int d = lane; d < 128; d += 32) {
+                float nk = bk_m[d];
+                nn2 += nk * nk;
+            }
+            for (int off = 16; off > 0; off >>= 1) nn2 += __shfl_xor_sync(0xffffffffu, nn2, off);
+            if (lane == 0) my_bn[m] = rsqrtf(nn2 + 1e-12f);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) act_arr[h] = act;
 }
 
 } // namespace
@@ -1236,6 +1744,83 @@ void lfm_cuda_mes_bank_query_stateful_f32(
     int pos_start)
 {
     if (span_len <= 0) return;
+    if (span_len >= 16 && bank_cap >= 64 && (bank_cap & 15) == 0) {
+        size_t q_elems = (size_t)n_heads * span_len * 128;
+        size_t sc_elems = (size_t)n_heads * span_len * bank_cap;
+        __nv_bfloat16* q_bf16 = ensure_buf(g_tc_q, g_tc_q_cap, q_elems);
+        float* scores = ensure_buf(g_lfm_scratch_a, g_lfm_scratch_a_cap, sc_elems);
+        __nv_bfloat16* p_bf16 = ensure_buf(g_tc_p, g_tc_p_cap, sc_elems);
+        float* o_tmp = ensure_buf(g_tc_o, g_tc_o_cap, q_elems);
+
+        k_lfm_mes_pack_q_bf16<<<(int)((q_elems + 255) / 256), 256>>>(
+            q_span, q_bf16, span_len, n_heads, 0.08838834764831845f
+        );
+
+        const float one = 1.0f;
+        const float zero = 0.0f;
+        cublasGemmStridedBatchedEx(
+            get_cublas(),
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            bank_cap,
+            span_len,
+            128,
+            &one,
+            bk16,
+            CUDA_R_16BF,
+            128,
+            (long long)bank_cap * 128,
+            q_bf16,
+            CUDA_R_16BF,
+            128,
+            (long long)span_len * 128,
+            &zero,
+            scores,
+            CUDA_R_32F,
+            bank_cap,
+            (long long)span_len * bank_cap,
+            n_heads,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+
+        int total_qh = n_heads * span_len;
+        k_lfm_mes_bank_softmax_udelta<<<(total_qh + 3) / 4, 128>>>(
+            scores, bmass, bpos, act_arr, udelta, p_bf16, lse_lm_span,
+            span_len, n_heads, bank_cap, pos_start
+        );
+
+        cublasGemmStridedBatchedEx(
+            get_cublas(),
+            CUBLAS_OP_N,
+            CUBLAS_OP_N,
+            128,
+            span_len,
+            bank_cap,
+            &one,
+            bv16,
+            CUDA_R_16BF,
+            128,
+            (long long)bank_cap * 128,
+            p_bf16,
+            CUDA_R_16BF,
+            bank_cap,
+            (long long)span_len * bank_cap,
+            &zero,
+            o_tmp,
+            CUDA_R_32F,
+            128,
+            (long long)span_len * 128,
+            n_heads,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+
+        k_lfm_mes_unpack_o_f32<<<(int)((q_elems + 255) / 256), 256>>>(
+            o_tmp, o_lm_span, span_len, n_heads
+        );
+        return;
+    }
     int total_qh = span_len * n_heads;
     k_lfm_mes_bank_query_hd128_f32<<<(total_qh + 3) / 4, 128>>>(
         q_span,
@@ -1298,6 +1883,71 @@ void lfm_cuda_mes_commit_chunk_f32(
     float tau)
 {
     if (c_len <= 0 || n_heads <= 0) return;
+    size_t bnorm_elems = (size_t)n_heads * (size_t)((bank_cap > 0) ? bank_cap : 1);
+    float* d_bnorm = ensure_buf(g_lfm_bnorm_scratch, g_lfm_bnorm_scratch_cap, bnorm_elems);
+    if (c_len >= 16 && bank_cap >= 256 && bank_cap <= 16384 && (bank_cap & 15) == 0 && head_dim == 128) {
+        size_t bk_elems = (size_t)n_heads * bank_cap * 128;
+        size_t pk_elems = (size_t)n_heads * c_len * 128;
+        size_t sim_elems = (size_t)n_heads * c_len * bank_cap;
+        __nv_bfloat16* bk_unit16 = ensure_buf(g_bf16_a, g_bf16_a_cap, bk_elems);
+        __nv_bfloat16* pend_k16 = ensure_buf(g_bf16_b, g_bf16_b_cap, pk_elems);
+        float* sim_mat = ensure_buf(g_lfm_scratch_b, g_lfm_scratch_b_cap, sim_elems);
+
+        k_lfm_mes_prep_commit_tc<<<n_heads, 256>>>(
+            pend_k, bk, butil, udelta, act_arr, d_bnorm, bk_unit16, pend_k16,
+            c_len, chunk_sz, n_heads, bank_cap
+        );
+
+        const float one = 1.0f;
+        const float zero = 0.0f;
+        cublasGemmStridedBatchedEx(
+            get_cublas(),
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            bank_cap,
+            c_len,
+            128,
+            &one,
+            bk_unit16,
+            CUDA_R_16BF,
+            128,
+            (long long)bank_cap * 128,
+            pend_k16,
+            CUDA_R_16BF,
+            128,
+            (long long)c_len * 128,
+            &zero,
+            sim_mat,
+            CUDA_R_32F,
+            bank_cap,
+            (long long)c_len * bank_cap,
+            n_heads,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+
+        k_lfm_mes_commit_chunk_tc_f32<<<n_heads, 256>>>(
+            pend_k,
+            pend_v,
+            pend_beta,
+            pend_pos,
+            sim_mat,
+            bk,
+            bv,
+            reinterpret_cast<__nv_bfloat16*>(bk16),
+            reinterpret_cast<__nv_bfloat16*>(bv16),
+            bmass,
+            butil,
+            bpos,
+            act_arr,
+            d_bnorm,
+            c_len,
+            n_heads,
+            bank_cap,
+            tau
+        );
+        return;
+    }
     k_lfm_mes_commit_chunk_f32<<<n_heads, 256>>>(
         pend_k,
         pend_v,
@@ -1312,6 +1962,7 @@ void lfm_cuda_mes_commit_chunk_f32(
         udelta,
         bpos,
         act_arr,
+        d_bnorm,
         c_len,
         chunk_sz,
         n_heads,

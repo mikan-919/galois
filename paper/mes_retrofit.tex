@@ -243,13 +243,20 @@ Multi-Depth Passkey ($2\text{K}, 4\text{K}, 8\text{K}$) $\uparrow$ & $9/9$ ($100
 }
 \end{table}
 
+\paragraph{Zero-Retraining Elastic Slot Scaling ($M$) \& 36-SM BF16 Tensor-Core Prefill.}
+Because \texttt{NoPE + QAKS} bank keys and \texttt{Union-LSE} log-odds $w_{\mathrm{glb}} = \sigma(\mathrm{lse}_{\mathrm{bank}} - \mathrm{lse}_{\mathrm{loc}} + g_{\mathrm{glb}})$ carry zero hardcoded dependence on bank size $M$, a checkpoint distilled at fixed $M_{\mathrm{train}}$ can expand $M$ elastically at inference time without retraining. Eliminating 2-SM serial $O(T \cdot M)$ commit bottlenecks via 36-SM GQA-shared BF16 Tensor-Core (\texttt{mma.sync.m16n8k16}) bank attention, 64-slot tiled cosine argmax with SMEM dirty-bit exact FP32 rescan, and $O(1)$ SMEM tournament eviction (\texttt{qwenling v0.4.1}, $+0\text{ B}$ scratch VRAM; \texttt{cublasGemmStridedBatchedEx} in \texttt{galois v0.2.2}, $1.53\times$ faster at $64\text{K--}128\text{K}$) yields $11.5\times\text{--}12.1\times$ faster $32\text{K}$ prefill ($278.2\text{ s} \to 23.0\text{--}24.1\text{ s}$) and shifts the recall frontier continuously on a single $16\text{ GB}$ RTX 5060 Ti:
+\begin{itemize}\setlength{\itemsep}{1.0pt}\setlength{\parskip}{0pt}
+    \item \textbf{\texttt{LFM3-1.7B-MES-KV}} ($M_{\mathrm{train}}{=}256$, 5-depth multi-attribute chat NIAH): $M{=}256$ ($90.1\text{ MiB}$) scores $12/30$ ($40.0\%$) across $1\text{K..}32\text{K}$; $M{=}512$ ($126.5\text{ MiB}$) reaches $\mathbf{30/30}$ ($\mathbf{100.0\%}$) across $1\text{K..}32\text{K}$; and $\mathbf{M{=}1024}$ ($\mathbf{199.3\text{ MiB}}$ state, $5{,}083\text{ MiB}$ flat VRAM --- $15.4\times$ smaller than $256\text{K}$ Full-KV) achieves $\mathbf{40/40}$ ($\mathbf{100.0\%}$) across $\mathbf{1\text{K..}128\text{K}}$ ($101{,}709$ tokens).
+    \item \textbf{\texttt{Qwen4-35B-A3B-MES-KV}} ($M_{\mathrm{train}}{=}4096$, non-periodic corpus Passkey $[0.1, 0.5, 0.9]$): $100\%$ recall scales linearly as $T_{100\%} \approx 2.0 M$ --- reaching $\mathbf{16\text{K}}$ ($3/3$, $9.9\text{ s}$, $12.42\text{ GB}$) at $M{=}8\text{K}$; $\mathbf{32\text{K}}$ ($3/3$, $23.0\text{--}24.1\text{ s}$, $12.93\text{ GB}$) plus \textbf{\texttt{OpenAI MRCR 8k\_16k} $\mathbf{39.17\% \to 100.00\%}$ ($3/3$)} at $M{=}16\text{K}$; $\mathbf{64\text{K}}$ ($3/3$, $57.4\text{--}59.2\text{ s}$, $13.94\text{ GB}$) at $M{=}32\text{K}$; and $\mathbf{96\text{K}}$ ($98{,}304\text{ tok}$, $3/3$, $112.7\text{--}115.0\text{ s}$, $14.96\text{ GB}$ alloc / $15{,}727\text{ MiB}$ live VRAM) at $M{=}49{,}152$.
+\end{itemize}
+
 \section{Conclusion and Open Artifacts}
 \label{sec:conclusion}
 
 Retrofitting only the $25\%$ residual $O(T)$ global attention layers of modern hybrid language models converts multi-billion-parameter checkpoints into strictly $O(1)$ constant-memory systems on a single $16\text{ GB}$ consumer GPU without degrading reasoning, instruction following, or tool use. Pretrained weights, patchers, and zero-HTTP-crate OpenAI-compatible CUDA servers are openly available:
 \begin{itemize}\setlength{\itemsep}{1.0pt}\setlength{\parskip}{0pt}
     \item \textbf{\texttt{LFM3-1.7B-MES-KV}} (LFM Open License v1.0): \url{https://huggingface.co/mikan-919/LFM3-1.7B-MES-KV} \& \texttt{galois lfm} in \url{https://github.com/mikan-919/galois}.
-    \item \textbf{\texttt{Qwen4-35B-A3B-MES-KV}} ($10.80\text{ MiB}$ Apache-2.0 sidecar \& patcher): \url{https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV} \& \texttt{qwenling v0.4.0} in \url{https://github.com/mikan-919/qwenling/releases/tag/v0.4.0}.
+    \item \textbf{\texttt{Qwen4-35B-A3B-MES-KV}} ($10.80\text{ MiB}$ Apache-2.0 sidecar \& patcher): \url{https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV} \& \texttt{qwenling v0.4.1} in \url{https://github.com/mikan-919/qwenling/releases/tag/v0.4.1}.
 \end{itemize}
 
 \begin{thebibliography}{99}\setlength{\itemsep}{1.4pt}\footnotesize

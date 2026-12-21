@@ -1,6 +1,6 @@
 [package]
 name = "galois"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 default-run = "galois"
 description = "Project Galois: zero-dependency Rust + custom CUDA C++ R&D engine for O(1)-memory & dynamic-token language models (MES-KV, MES-MoE, ICENet, RC-Muon, Spin-VO-RoPE, Galois-02, LFM3-MES-KV)"

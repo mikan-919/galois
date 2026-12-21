@@ -1726,10 +1726,30 @@ impl Lfm3Engine {
         max_sessions: usize,
         teacher_full_cap: usize,
     ) -> io::Result<Self> {
+        Self::load_with_mes_opts(model_path, max_sessions, teacher_full_cap, None, None)
+    }
+
+    pub fn load_with_mes_opts(
+        model_path: &Path,
+        max_sessions: usize,
+        teacher_full_cap: usize,
+        bank_cap_opt: Option<usize>,
+        tau_opt: Option<f32>,
+    ) -> io::Result<Self> {
         let (dir, st_path) = resolve_safetensors_path(model_path)?;
         let mut st = SafeTensorsFile::open(&st_path)?;
         let has_mes = st.has_tensor("model.layers.2.self_attn.mes_beta_proj.weight");
-        let cfg = Lfm3ModelConfig::from_model_dir(&dir, has_mes)?;
+        let mut cfg = Lfm3ModelConfig::from_model_dir(&dir, has_mes)?;
+        if let Some(bc) = bank_cap_opt {
+            if bc >= 16 {
+                cfg.mes_bank_cap = bc;
+            }
+        }
+        if let Some(t) = tau_opt {
+            if (0.0..=2.0).contains(&t) {
+                cfg.mes_tau = t;
+            }
+        }
 
         let tok_path = dir.join("tokenizer.json");
         let tokenizer = Lfm3Tokenizer::from_tokenizer_json_path(&tok_path)?;
