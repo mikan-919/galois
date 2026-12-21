@@ -1,9 +1,10 @@
 //! Project Galois — Generation-Structured R&D Engine (`00`, `01`, `02`, `next`).
 //!   - `00/`  : Galois-00 Unified Engine (ICENet v2 x MES-MoE) & Papers I–III, V
 //!   - `01/`  : Galois-01 Waterfall Council Swarm & 4-Expert MES-MoE Ladder
-//!   - `02/`  : Galois-02 Public Modules (`RC-Muon` Paper IV Multi-Seed Suite & Fast Kernels)
-//!   - `next/`: Local-only R&D (`Galois-02` Trunk, `Galois-03`, Zero-Opt Iso-Delta-CFL, Hourglass, Babelea)
+//!   - `02/`  : Galois-02 Engine (`ByteWing x Looped Coarse-MoE WordTrunk + JointSparseEngram`) & `RC-Muon` (Paper IV)
+//!   - `next/`: Local-only R&D (`Galois-03`, GOPA, Bi-UICE, ZBT, ARL, Zero-Opt Iso-Delta-CFL, Hourglass, Babelea)
 
+pub mod lfm;
 #[cfg(galois_has_next)]
 pub mod next;
 #[path = "00/mod.rs"]
@@ -12,7 +13,6 @@ pub mod v00;
 pub mod v01;
 #[path = "02/mod.rs"]
 pub mod v02;
-pub mod lfm;
 
 pub mod backend {
     pub use crate::v00::backend::*;
@@ -21,9 +21,7 @@ pub mod backend {
 }
 
 #[cfg(galois_has_next)]
-pub use next::{
-    babelea, bi_uice, galois_02, galois_03, gopa, hourglass as hourglass_2stage, iso_cfl, zbt,
-};
+pub use next::{babelea, bi_uice, galois_03, gopa, hourglass as hourglass_2stage, iso_cfl, zbt};
 pub use v00::{
     arch_arena, bpe, cache, checkpoint, data, deltastream_v11, engine as galois_00, ffn_grid,
     icenet, infer, mes_kv as mes_paper_bench, mes_moe, model, server, spin_rope, train,
@@ -33,7 +31,7 @@ pub use v01::{
     sft as galois_waterfall_sft, swarm_v2 as galois_waterfall_swarm_v2,
     swarm_v3 as galois_waterfall_swarm_v3, waterfall_1m as galois_waterfall_1m,
 };
-pub use v02::rc_muon as rc_muon_bench;
+pub use v02::{galois_02, rc_muon as rc_muon_bench};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -125,7 +123,18 @@ fn main() {
                 v01::dpo::run_cli(&args[2..]);
                 return;
             }
-            // Galois-02 Public Modules: RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
+            // Galois-02 Public Engine (`02/`), RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
+            "02" | "galois-02" | "g02" | "studio" => {
+                if args[1].as_str() == "studio" {
+                    let mut fwd = Vec::with_capacity(args.len() - 1);
+                    fwd.push("studio".to_string());
+                    fwd.extend_from_slice(&args[2..]);
+                    v02::galois_02::run_cli(&fwd);
+                } else {
+                    v02::galois_02::run_cli(&args[2..]);
+                }
+                return;
+            }
             "rc-muon-general" | "rc-general" | "rc-muon" => {
                 v02::rc_muon::run_cli(&args[2..]);
                 return;
@@ -135,18 +144,6 @@ fn main() {
                 return;
             }
             // Local-Only `next/` R&D Systems & Unsubmitted Suites
-            #[cfg(galois_has_next)]
-            "02" | "galois-02" | "g02" | "studio" => {
-                if args[1].as_str() == "studio" {
-                    let mut fwd = Vec::with_capacity(args.len() - 1);
-                    fwd.push("studio".to_string());
-                    fwd.extend_from_slice(&args[2..]);
-                    next::galois_02::run_cli(&fwd);
-                } else {
-                    next::galois_02::run_cli(&args[2..]);
-                }
-                return;
-            }
             #[cfg(galois_has_next)]
             "03" | "galois-03" | "g03" => {
                 next::galois_03::run_cli(&args[2..]);

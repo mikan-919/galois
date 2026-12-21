@@ -10,6 +10,7 @@
 
 | Submodule | Focus & Core Mechanism | Runtime State | Verified Scale | Paper & Artifacts |
 | :--- | :--- | :---: | :---: | :--- |
+| **[Galois-02 Engine (`02/`)](#galois-02-engine-2-tier-bytewing--looped-coarse-moe-wordtrunk--jointsparseengram-34m)** | 2-Tier `ByteWing` (16×16 Nibble-DFA) × Looped `1+14 Top-2` Coarse-MoE `WordTrunk` + `JointSparseEngram-34M` + `[2,3]->3` DynLoop + `RC-Muon` + Web Studio | $O(1)$ (`128`-slot Delayed `U-MES-KV` + 4-Head `MES-MoE`) | `42.2M–262.3M` (`1.66×–2.54×` Chinchilla FLOPs; `621.7 MiB` `base-145m` preview `1.2178 BPB`) | [HF `galois-02`](https://huggingface.co/mikan-919/galois-02) · `src/02/galois_02/` · `kernels/02/galois_02.cu` · `galois_02_runner` |
 | **[VI. Disjoint-Partition MES-KV Retrofitting](#submodule-vi-disjoint-partition-mes-kv-retrofitting-lfm3-17b--qwen4-35b-a3b-on-a-single-16-gb-gpu)** | Frozen-Backbone Residual-Global `MES-KV` Swap (`b_ks=-5.5, b_gglb=0` Exact-Identity Init, `< 2304` TC Short-Circuit, FWHT-Exterior Sidecar) | `75.4–90.1 MiB` (`LFM3`) / `180.6–396.6 MiB` (`Qwen4`) | `1.73B` (`LFM3-1.7B`) & `35B-A3B` (`Qwen4`, `1M` ctx, `+9.3%` `DFly2`) | [PDF](paper/mes_retrofit.pdf) · [TeX](paper/mes_retrofit.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25472883) · [HF LFM3](https://huggingface.co/mikan-919/LFM3-1.7B-MES-KV) · [HF Qwen4](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) · `src/lfm/` |
 | **[V. Spin-VO-RoPE & Spin-MES-KV](#submodule-v-spin-vo-rope--spin-mes-kv-disentangling-qk-vs-vo-non-commutative-so4-rotations)** | Closed-Form RoPE/YaRN on $(Q, K)$ + Warp Kogge-Stone $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ on $(V \to O)$ + $+1/H$ `Shared-Frame Spin-VO-MES-KV` | `+1/H` KV-slot overhead (`2 d_h` floats/slot) | `0.436M–10.82M` ($A_5$, $S_5$, `PaTH-1H/2H`, Snapshot B `8×` Byte-LM, `Spin-MES-KV`) | [PDF](paper/spin_rope.pdf) · [TeX](paper/spin_rope.tex) · `src/00/spin_rope/` · `kernels/00/spin_rope.cu` |
 | **[IV. RC-Muon](#submodule-iv-rc-muon-submodule-data-clocked-spectral-orthogonal-optimization)** | Submodule Data-Clock $\Delta\tau_{k,t} = M_{k,t}/M_{\mathrm{ref},k}$ ($\beta_{\mathrm{ref}}^{\Delta\tau_{k,t}}$, Telescoping $b_{c,t}$, $\lambda\Delta\tau_{k,t}$ WD, $\sqrt{\Delta\tau_{k,t}}$, `0-FLOP` Freeze) + Stationary 1D Malladi Companion | `+4 B`/matrix (`\tau_{k,t}` in `v_row`), `0` extra tuned HPs | `10.82M–66.52M` (8-Seed Dense, 5/10-Seed SFT, 5-Seed Sparse MoE, 3-Seed `98.30 MB` 2-Stage) | [PDF](paper/rc_muon.pdf) · [TeX](paper/rc_muon.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25423793) · `src/02/rc_muon/` · `kernels/02/rc_muon_fast.cu` |
@@ -18,6 +19,26 @@
 | **[I. MES-KV](#submodule-i-mes-kv-explicit-softmax-eviction-slot-banks)** | Shared Query-Aligned Key-Shift + Fixed-Capacity NoPE Eviction Slot Bank + `SMEM64` Rewind Kernels | `5.00–8.00 MB` @ `128K` (`-99.8%`) | `38M` (`16×` MQAR extrap, `32K` prefill, `38M–3B` CLI) | [PDF](paper/mes_kv.pdf) · [TeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605) |
 
 All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, Blackwell `sm_120`, CUDA 13.5)** with `0%` background GPU utilization verified prior to timed runs. Licensed under **MIT OR Apache-2.0**.
+
+---
+
+## Galois-02 Engine: 2-Tier `ByteWing` × Looped Coarse-MoE `WordTrunk` + `JointSparseEngram-34M`
+
+**Galois-02** (`src/02/galois_02/`, `kernels/02/galois_02.cu`, `kernels/02/galois_02/*.cuh`, `src/bin/galois_02_runner.rs`, [`mikan-919/galois-02`](https://huggingface.co/mikan-919/galois-02)) promotes the 2nd-generation tokenizer-free dynamic-token engine into `02/` alongside `RC-Muon`:
+
+- **Architecture (`base-145m` Chinchilla-Breaker: `262.28M` Total Unique / `134.35M` Active Dense + `33.55M` $O(1)$ Sparse / `327.51M` Effective @ `R=3`)**:
+  1. **2-Tier Self-Synchronizing Causal Cutter & `ByteWing` (`1.0 B/step` × `~3.6–4.2 B/word`)**: Pairs an 8-state RFC-3629 UTF-8 DFA + rolling FNV-1a word cutter (`0%` phase drift, exact prefill/streaming tree equivalence) with a full-rank `16×16` Nibble-DFA output peeler and delayed (`m' <= M - 2`) `128`-slot `U-MES-KV` copy bridge.
+  2. **Looped `WordTrunk` with Aux-Loss-Free `1 Shared + 14 Routed Top-2` Coarse-MoE FFN & Non-Collapsing `[2, 3] -> 3` Dynamic Multi-Loop**: Combines a shared-bank 4-expert `Spin-VO` / `MES-MoE` recurrent memory core with zero-sync static-capacity BF16 Tensor-Core `cublasGemmStridedBatchedEx` Top-2 MoE FFNs (`f = 640`), Sigmoid-affinity load-balancing biases (`0` auxiliary loss), per-expert split `RC-Muon` (`v` stride `sub_rows + 2`), and a strictly `R >= 2` (`0% R=1`) loop curriculum so `R = 3` improves held-out perplexity over `R = 2` (`1.14155 < 1.14260 << 1.29758` at `R=1`).
+  3. **`JointSparseEngram-34M` (`+33.55M` $O(1)$ Sparse Parameters, `+1.5%` Active FLOPs)**: Dual-timescale `WordEngram` (`4 × 131,072 × 32`, including particle-skipping `(W-3, W-1)` causal skip-grams) + long-horizon `ByteEngram` (`N = 3, 5, 7, 10`) gated by context-compatibility dot-product Sigmoid projections and updated via zero-scan `O(batch)` deduplicated `SparseAdam` — reaching **`2.54×` FLOPs efficiency** at `mini-8m` and **`1.66×` FLOPs / `1.16×` wall-clock efficiency** at `base-145m` on a single 16 GB RTX 5060 Ti.
+  4. **Early-Stopped `base-145m` Milestone Checkpoint ([`mikan-919/galois-02`](https://huggingface.co/mikan-919/galois-02))**: Pretrained exclusively on open-license corpora (`0` proprietary-LLM synthetic tokens) to `79,573` steps (`621.66 MiB` seen, `~5%` of Chinchilla-optimal data budget, reaching `val_bpb = 1.21779` after a `3,000`-step `R=3` WSD cosine decay), followed by open-license `llm-jp/magpie-sft-v1.0` (Apache-2.0) Stage-2 SFT (`val_resp_bpb = 0.96499`) and Stage-3 DPO (`Chosen BPB = 0.83304`). Because pretraining concluded early at `0.62 GiB`, the checkpoint acquires polite Japanese `です・ます` structure and `<|end|>` termination without reliable factual world-knowledge recall, serving as an honest architectural & systems baseline ahead of `Galois-03`.
+
+```bash
+# Build public Galois-02 engine & Web Studio supervisor (zero `next/` dependency)
+nix develop -c env GALOIS_SKIP_NEXT=1 cargo build --release --features cuda --bin galois_02_runner --bin galois
+nix develop -c ./target/release/galois_02_runner verify
+nix develop -c ./target/release/galois_02_runner studio --port 8084
+nix develop -c ./target/release/galois_02_runner chat --ckpt checkpoints_galois_02/base145m_dpo/best_chat.galois02.ckpt --best-of 8
+```
 
 ---
 

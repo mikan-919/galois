@@ -17,10 +17,10 @@ target
 /src/bin/gbabelea.rs
 /src/bin/hourglass_runner.rs
 /src/bin/iso_cfl_runner.rs
-/src/bin/galois_02_runner.rs
 /src/bin/gopa_runner.rs
 /src/bin/bi_uice_runner.rs
 /src/bin/zbt_runner.rs
 /src/bin/galois_03_runner.rs
 /src/bin/arl_runner.rs
 /src/bin/galois_03a_runner.rs
+/src/bin/mes_retrofit_runner.rs

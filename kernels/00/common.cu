@@ -17,10 +17,16 @@ cublasHandle_t get_cublas() {
 // 0. Zero-Sync Device Memory Pool, Pinned Scratch Ring & Persistent Workspaces
 // =============================================================================
 
-static std::unordered_map<size_t, std::vector<void*>> g_free_pool;
+struct FreeSlabEntry {
+    void*    ptr;
+    uint64_t tick;
+};
+
+static std::unordered_map<size_t, std::vector<FreeSlabEntry>> g_free_pool;
 static std::unordered_map<void*, size_t> g_alloc_sizes;
 size_t g_live_pool_bytes = 0;
 size_t g_free_pool_bytes = 0;
+static uint64_t g_pool_clock = 1;
 
 static inline size_t round_up_pool(size_t bytes) {
     if (bytes <= 256) return 256;
@@ -29,26 +35,34 @@ static inline size_t round_up_pool(size_t bytes) {
         return (bytes + 262143ULL) & ~size_t(262143ULL);
     }
     if (bytes >= (16ULL << 20)) {
-        // [16 MiB, 64 MiB): 2 MiB buckets eliminate cache misses across High-M packed Core/Stage-1 tapes
+        // [16 MiB, 64 MiB): 4 MiB buckets collapse dynamic word-count `nw` shapes into a handful of hot slots
+        return (bytes + 4194303ULL) & ~size_t(4194303ULL);
+    }
+    if (bytes >= (2ULL << 20)) {
+        // [2 MiB, 16 MiB): 2 MiB buckets maximize reuse across dynamic `nw` WordTrunk/MoE activation tapes!
         return (bytes + 2097151ULL) & ~size_t(2097151ULL);
     }
-    if (bytes >= (1ULL << 20)) {
-        // [1 MiB, 16 MiB): 1 MiB buckets maximize reuse across dynamic Router-1/Router-2 m_step shapes
-        return (bytes + 1048575ULL) & ~size_t(1048575ULL);
+    if (bytes >= (256ULL << 10)) {
+        // [256 KiB, 2 MiB): 256 KiB buckets prevent fine-grained `nw` bucket proliferation
+        return (bytes + 262143ULL) & ~size_t(262143ULL);
+    }
+    if (bytes >= (16ULL << 10)) {
+        // [16 KiB, 256 KiB): 16 KiB buckets
+        return (bytes + 16383ULL) & ~size_t(16383ULL);
     }
     int msb = 63 - __builtin_clzll((unsigned long long)(bytes - 1));
     if (msb < 10) return (bytes + 255) & ~size_t(255);
-    size_t step = size_t(1) << (msb - 2);
+    size_t step = size_t(1) << (msb - 1);
     return (bytes + step - 1) & ~(step - 1);
 }
 
 void pool_clear() {
     for (auto& kv : g_free_pool) {
-        for (void* p : kv.second) {
+        for (const FreeSlabEntry& e : kv.second) {
             if (g_live_pool_bytes >= kv.first) g_live_pool_bytes -= kv.first;
             else g_live_pool_bytes = 0;
-            g_alloc_sizes.erase(p);
-            cudaFree(p);
+            g_alloc_sizes.erase(e.ptr);
+            cudaFree(e.ptr);
         }
         kv.second.clear();
     }
@@ -56,36 +70,45 @@ void pool_clear() {
 }
 
 void pool_evict_incremental(size_t needed_key, size_t max_free_cap, size_t max_live_cap) {
-    // Pass 1: Evict cached slabs from OTHER bucket sizes (`kv.first != needed_key`) until within caps
-    for (auto& kv : g_free_pool) {
-        if (kv.first == needed_key) continue;
-        while (!kv.second.empty()
-               && (g_free_pool_bytes > max_free_cap
-                   || (g_free_pool_bytes > 0 && g_live_pool_bytes + needed_key > max_live_cap))) {
-            void* p = kv.second.back();
-            kv.second.pop_back();
-            if (g_live_pool_bytes >= kv.first) g_live_pool_bytes -= kv.first;
-            else g_live_pool_bytes = 0;
-            if (g_free_pool_bytes >= kv.first) g_free_pool_bytes -= kv.first;
-            else g_free_pool_bytes = 0;
-            g_alloc_sizes.erase(p);
-            cudaFree(p);
-        }
-    }
-    // Pass 2: If still above hard live cap, evict from any remaining free list
-    if (g_free_pool_bytes > 0 && g_live_pool_bytes + needed_key > max_live_cap) {
+    // Strict True-LRU Eviction across all free buckets: always evicts the oldest untouched slab
+    // (e.g. cold outlier `nw` or eval-only buffers) instead of hot `unordered_map`-order active buckets!
+    while (g_free_pool_bytes > max_free_cap
+           || (g_free_pool_bytes > 0 && g_live_pool_bytes + needed_key > max_live_cap)) {
+        size_t best_key = 0;
+        size_t best_idx = 0;
+        uint64_t oldest_tick = UINT64_MAX;
+        bool found = false;
+
         for (auto& kv : g_free_pool) {
-            while (!kv.second.empty() && g_live_pool_bytes + needed_key > max_live_cap) {
-                void* p = kv.second.back();
-                kv.second.pop_back();
-                if (g_live_pool_bytes >= kv.first) g_live_pool_bytes -= kv.first;
-                else g_live_pool_bytes = 0;
-                if (g_free_pool_bytes >= kv.first) g_free_pool_bytes -= kv.first;
-                else g_free_pool_bytes = 0;
-                g_alloc_sizes.erase(p);
-                cudaFree(p);
+            if (kv.first == needed_key || kv.second.empty()) continue;
+            // Front of vector (`[0]`) is the oldest entry pushed into this bucket!
+            if (kv.second[0].tick < oldest_tick) {
+                oldest_tick = kv.second[0].tick;
+                best_key = kv.first;
+                best_idx = 0;
+                found = true;
             }
         }
+        if (!found) {
+            auto it = g_free_pool.find(needed_key);
+            if (it != g_free_pool.end() && !it->second.empty()
+                && g_live_pool_bytes + needed_key > max_live_cap) {
+                best_key = needed_key;
+                best_idx = 0;
+                found = true;
+            }
+        }
+        if (!found) break;
+
+        auto& vec = g_free_pool[best_key];
+        void* p = vec[best_idx].ptr;
+        vec.erase(vec.begin() + (ptrdiff_t)best_idx);
+        if (g_live_pool_bytes >= best_key) g_live_pool_bytes -= best_key;
+        else g_live_pool_bytes = 0;
+        if (g_free_pool_bytes >= best_key) g_free_pool_bytes -= best_key;
+        else g_free_pool_bytes = 0;
+        g_alloc_sizes.erase(p);
+        cudaFree(p);
     }
 }
 
@@ -94,18 +117,19 @@ void* pool_alloc(size_t bytes) {
     {
         auto& vec = g_free_pool[key];
         if (!vec.empty()) {
-            void* ptr = vec.back();
+            void* ptr = vec.back().ptr;
             vec.pop_back();
             if (g_free_pool_bytes >= key) g_free_pool_bytes -= key;
             else g_free_pool_bytes = 0;
             return ptr;
         }
     }
-    // Keep up to 7.75 GiB of hot activation tape slabs resident across step boundaries
-    // (holding an entire `gate-48m` B=16 step or `base-145m` B=8 step with ZERO cudaFree/cudaMalloc!),
-    // while strictly capping total pool allocations at 10.75 GiB so physical 16 GB VRAM never spills to PCIe.
-    const size_t max_free_cap = 8704ULL << 20;
-    const size_t max_live_cap = 11264ULL << 20;
+    // Keep up to 5.50 GiB of hot activation tape slabs resident across step boundaries
+    // while strictly capping total pool allocations at 7.75 GiB so total physical GPU footprint
+    // (including Engram/MoE workspaces + ~1.8 GiB Windows WDDM DWM/browser VRAM) stays <= 12.1 GiB
+    // and NEVER reaches the WSL2 WDDM PCIe shared-memory paging cliff!
+    const size_t max_free_cap = 5632ULL << 20;
+    const size_t max_live_cap = 7936ULL << 20;
     if (g_free_pool_bytes > max_free_cap
         || (g_free_pool_bytes > 0 && g_live_pool_bytes + key > max_live_cap)) {
         pool_evict_incremental(key, max_free_cap, max_live_cap);
@@ -132,7 +156,7 @@ void pool_free(void* ptr) {
     if (ptr == nullptr) return;
     auto it = g_alloc_sizes.find(ptr);
     if (it != g_alloc_sizes.end()) {
-        g_free_pool[it->second].push_back(ptr);
+        g_free_pool[it->second].push_back({ptr, ++g_pool_clock});
         g_free_pool_bytes += it->second;
     } else {
         cudaFree(ptr);

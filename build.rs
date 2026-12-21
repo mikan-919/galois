@@ -23,18 +23,19 @@ const PUBLIC_CUDA_SOURCES: &[&str] = &[
     // Galois-01 Waterfall Swarm & Primitives
     "kernels/01/waterfall_primitives.cu",
     "kernels/01/waterfall_swarm.cu",
-    // Galois-02 Public Primitives, RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
+    // Galois-02 Public Engine (`src/02/galois_02`), RC-Muon (Paper IV) & Constant-Memory LFM3 (`galois lfm`)
     "kernels/02/rc_muon_fast.cu",
     "kernels/02/lfm_kernels.cu",
+    "kernels/02/galois_02.cu",
 ];
 
 // Local-only `next/` CUDA sources (excluded from public Git commits; compiled when present locally).
 const NEXT_CUDA_SOURCES: &[&str] = &[
-    "kernels/next/galois_02.cu",
     "kernels/next/gopa.cu",
     "kernels/next/bi_uice.cu",
     "kernels/next/zbt.cu",
     "kernels/next/arl.cu",
+    "kernels/next/mes_retrofit.cu",
 ];
 
 fn mtime(p: &Path) -> Option<SystemTime> {
