@@ -1,14 +1,16 @@
 # Project Galois (`galois-rs`) — Constant-Memory Sequence Architectures in Zero-Crate Rust + Custom CUDA
 
+[![MES-KV Retrofit DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25472883.svg)](https://doi.org/10.5281/zenodo.25472883)
 [![RC-Muon DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25423793.svg)](https://doi.org/10.5281/zenodo.25423793)
 [![ICENet DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25142663.svg)](https://doi.org/10.5281/zenodo.25142663)
 [![MES-MoE DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25129971.svg)](https://doi.org/10.5281/zenodo.25129971)
 [![MES-KV DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25060605.svg)](https://doi.org/10.5281/zenodo.25060605)
 
-**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for strictly constant-memory ($O(1)$-state) and dynamic-token language models. Built from scratch on `std` + `nvcc` FFI with analytic backward kernels and IEEE FP32/FP64 finite-difference rigor gates, `galois-rs` serves as the unified engine behind five standalone preprints:
+**Project Galois (`galois-rs`)** is a zero-external-crate Rust + custom CUDA C++ architectural R&D engine for strictly constant-memory ($O(1)$-state) and dynamic-token language models. Built from scratch on `std` + `nvcc` FFI with analytic backward kernels and IEEE FP32/FP64 finite-difference rigor gates, `galois-rs` serves as the unified engine behind five standalone preprints and a hybrid-LLM retrofitting technical report:
 
 | Submodule | Focus & Core Mechanism | Runtime State | Verified Scale | Paper & Artifacts |
 | :--- | :--- | :---: | :---: | :--- |
+| **[VI. Disjoint-Partition MES-KV Retrofitting](#submodule-vi-disjoint-partition-mes-kv-retrofitting-lfm3-17b--qwen4-35b-a3b-on-a-single-16-gb-gpu)** | Frozen-Backbone Residual-Global `MES-KV` Swap (`b_ks=-5.5, b_gglb=0` Exact-Identity Init, `< 2304` TC Short-Circuit, FWHT-Exterior Sidecar) | `75.4–90.1 MiB` (`LFM3`) / `180.6–396.6 MiB` (`Qwen4`) | `1.73B` (`LFM3-1.7B`) & `35B-A3B` (`Qwen4`, `1M` ctx, `+9.3%` `DFly2`) | [PDF](paper/mes_retrofit.pdf) · [TeX](paper/mes_retrofit.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25472883) · [HF LFM3](https://huggingface.co/mikan-919/LFM3-1.7B-MES-KV) · [HF Qwen4](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV) · `src/lfm/` |
 | **[V. Spin-VO-RoPE & Spin-MES-KV](#submodule-v-spin-vo-rope--spin-mes-kv-disentangling-qk-vs-vo-non-commutative-so4-rotations)** | Closed-Form RoPE/YaRN on $(Q, K)$ + Warp Kogge-Stone $\mathrm{Spin}(4) \cong SU(2)_L \times SU(2)_R$ on $(V \to O)$ + $+1/H$ `Shared-Frame Spin-VO-MES-KV` | `+1/H` KV-slot overhead (`2 d_h` floats/slot) | `0.436M–10.82M` ($A_5$, $S_5$, `PaTH-1H/2H`, Snapshot B `8×` Byte-LM, `Spin-MES-KV`) | [PDF](paper/spin_rope.pdf) · [TeX](paper/spin_rope.tex) · `src/00/spin_rope/` · `kernels/00/spin_rope.cu` |
 | **[IV. RC-Muon](#submodule-iv-rc-muon-submodule-data-clocked-spectral-orthogonal-optimization)** | Submodule Data-Clock $\Delta\tau_{k,t} = M_{k,t}/M_{\mathrm{ref},k}$ ($\beta_{\mathrm{ref}}^{\Delta\tau_{k,t}}$, Telescoping $b_{c,t}$, $\lambda\Delta\tau_{k,t}$ WD, $\sqrt{\Delta\tau_{k,t}}$, `0-FLOP` Freeze) + Stationary 1D Malladi Companion | `+4 B`/matrix (`\tau_{k,t}` in `v_row`), `0` extra tuned HPs | `10.82M–66.52M` (8-Seed Dense, 5/10-Seed SFT, 5-Seed Sparse MoE, 3-Seed `98.30 MB` 2-Stage) | [PDF](paper/rc_muon.pdf) · [TeX](paper/rc_muon.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25423793) · `src/02/rc_muon/` · `kernels/02/rc_muon_fast.cu` |
 | **[III. ICENet](#submodule-iii-icenet-tokenizer-free-o1-byte-level-lm)** | Tokenizer-free UTF-8 DFA + MDL `ICENet-Toll` + $O(1)$ `[SWA, QAKS DTPR-H, MES-KV]` Trunk + 4-Slot Dechunking | `1.44–11.28 MiB` (`15.1×–50.4×` < BPE) | `37.5M → 260M` (`58.8 MB` EN/JA/Rust/CUDA) | [PDF](paper/icenet.pdf) · [TeX](paper/icenet.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25142663) · [Ledger](experiments/icenet_paper/ICENET_PAPER_EXPERIMENTS.md) |
@@ -16,6 +18,23 @@
 | **[I. MES-KV](#submodule-i-mes-kv-explicit-softmax-eviction-slot-banks)** | Shared Query-Aligned Key-Shift + Fixed-Capacity NoPE Eviction Slot Bank + `SMEM64` Rewind Kernels | `5.00–8.00 MB` @ `128K` (`-99.8%`) | `38M` (`16×` MQAR extrap, `32K` prefill, `38M–3B` CLI) | [PDF](paper/mes_kv.pdf) · [TeX](paper/mes_kv.tex) · [Zenodo](https://doi.org/10.5281/zenodo.25060605) |
 
 All empirical benchmarks below are measured on a single **NVIDIA GeForce RTX 5060 Ti (16 GB VRAM, Blackwell `sm_120`, CUDA 13.5)** with `0%` background GPU utilization verified prior to timed runs. Licensed under **MIT OR Apache-2.0**.
+
+---
+
+## Submodule VI: Disjoint-Partition MES-KV Retrofitting (`LFM3-1.7B` & `Qwen4-35B-A3B` on a Single 16 GB GPU)
+
+**Disjoint-Partition MES-KV Retrofitting** ([`10.5281/zenodo.25472883`](https://doi.org/10.5281/zenodo.25472883), [`paper/mes_retrofit.pdf`](paper/mes_retrofit.pdf), [`paper/mes_retrofit.tex`](paper/mes_retrofit.tex), `src/lfm/`, `kernels/00/lfm3.cu`, [`mikan-919/LFM3-1.7B-MES-KV`](https://huggingface.co/mikan-919/LFM3-1.7B-MES-KV), [`mikan-919/Qwen4-35B-A3B-MES-KV`](https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV)) freezes all native $O(1)$ layers (`75%` of hybrid depth), FFN/MoE blocks, and embeddings while distilling only the residual $O(T)$ global Softmax attention layers (`6/24` in `LiquidAI/LFM3-1.7B`; `10/40` `QSA` in `Qwen/Qwen4-35B-A3B`) into constant-memory `MES-KV` modules on a single 16 GB RTX 5060 Ti (`0` proprietary-LLM synthetic tokens):
+
+- **Stage-0 Exact-Identity Initialization & Short-Context Tensor-Core Parity**: Neutralizing internal QAKS offset (`b_ks = -5.5`, `< 0.25°` initial rotation vs. `34.0°` uncompensated) and Union-LSE log-odds bias (`b_gglb = 0.0`) lifts `0`-step output cosine similarity on `LFM3-1.7B` (`blk.10`) from `0.9425` to **`0.9892`** (`NMSE`: `0.1246 -> 0.0250`), while empty-bank short-circuiting (`T < W_loc + L_c`) fused with `attn_prefill_tc` (`qwenling v0.4.0`) eliminates `~1e-3` FP32-vs-BF16 MoE routing bifurcations for **100% bit-exact parity** on short/medium prompts.
+- **`LFM3-1.7B-MES-KV` (`1.73B` BF16, Pre-Merged Rank-32 LoRA + `786 KB` Gates `< 0.03%`)**: Caps total 24-layer state at **`75.43 MiB`** (`transformers` `Lfm3ConstCache`) / **`90.13 MiB`** (`galois lfm`, flat **`4,626.6 MiB`** live VRAM across `1K -> 32K`, **`34.11×` smaller** at `256K`), improving held-out `2K / 8K` PPL (`12.5152 -> 12.3291` / `12.3591 -> 12.2375`) and `IFEval` instruction-strict (`67.11% -> 69.74%`, `+2.63 pt`) while preserving `GSM8K` (`57.50%`, `<think>` closure `+5.00 pt`), bilingual `Tool-Calling` (`95.00%`), and `4K` single-passkey recall (`100.0%`, `16× W_loc`).
+- **`Qwen4-35B-A3B-MES-KV` (`10.80 MiB` FWHT-Exterior BF16 Sidecar, [`qwenling v0.4.0`](https://github.com/mikan-919/qwenling/releases/tag/v0.4.0))**: Placed outside `.strata` `fwht128` Walsh-Hadamard rotations via 4-stream Hyper-Connection drift-canceling cascade distillation (`1.33 GiB` workspace); serves **`1M`-token** contexts in **`11.85–12.07 GB`** constant VRAM (`-98.1%` to `-99.1%` KV at `1M`), improves `8K / 16K` PPL (`6.3243 -> 6.3149` / `11.2240 -> 11.1566`), achieves `9/9 (100%)` multi-depth Passkey (`2K–8K`) under Time-Invariant Landmark Salience + 12-token burst protection, and accelerates `DFly2` 7-token speculative decoding to **`200.1 tok/s` (`+6.4%`, short)** and **`113.1 tok/s` (`+9.3%` at `12K`, $\tau: 1.670 \to 2.133$)**.
+
+```bash
+# Run constant-memory LFM3-1.7B-MES-KV CLI, 5-axis benchmark, and OpenAI-compatible HTTP/SSE server
+nix develop -c env GALOIS_SKIP_NEXT=1 cargo build --release --features cuda --bin galois
+nix develop -c ./target/release/galois lfm info /path/to/LFM3-1.7B-MES-KV
+nix develop -c ./target/release/galois lfm serve /path/to/LFM3-1.7B-MES-KV --addr 127.0.0.1:8080
+```
 
 ---
 
@@ -216,6 +235,18 @@ cargo build --release --features cuda
 ## Citation
 
 ```bibtex
+@techreport{mikan919_2026_mesretrofit,
+  author      = {mikan-919},
+  title       = {Disjoint-Partition MES-KV Retrofitting: Converting Residual Global Attention in Hybrid Language Models to Strictly Constant Memory on a Single 16 GB GPU},
+  institution = {Project Galois (galois-rs) and qwenling},
+  year        = {2026},
+  month       = dec,
+  type        = {Technical Report},
+  publisher   = {Zenodo},
+  doi         = {10.5281/zenodo.25472883},
+  url         = {https://doi.org/10.5281/zenodo.25472883}
+}
+
 @misc{mikan919_2026_spinrope,
   author       = {mikan-919},
   title        = {Spin-VO-RoPE and Spin-MES-KV: Disentangling Query-Key vs. Value-Output Non-Commutative SO(4) Rotations Around Unmodified Online-Softmax Attention and Evicted KV Banks},

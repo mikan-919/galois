@@ -1,0 +1,307 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage[letterpaper,margin=0.72in]{geometry}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\definecolor{primary}{RGB}{24,78,158}
+\definecolor{kvcol}{RGB}{16,112,96}
+\definecolor{tprcol}{RGB}{142,58,152}
+\definecolor{rtcol}{RGB}{184,92,20}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\hypersetup{
+  pdftitle={Disjoint-Partition MES-KV Retrofitting: Converting Residual Global Attention in Hybrid Language Models to Strictly Constant Memory on a Single 16 GB GPU},
+  pdfauthor={mikan-919},
+  pdfsubject={Constant-Memory Attention Retrofitting for Hybrid LLMs},
+  pdfkeywords={Large Language Models, KV Cache Eviction, Constant-Memory Inference, Hybrid Architectures, LFM3, Qwen4, Mixture-of-Experts, Speculative Decoding, Walsh-Hadamard Quantization, CUDA}
+}
+
+\setlength{\parskip}{3.2pt plus 1.0pt minus 0.8pt}
+\setlength{\parindent}{0pt}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.80}
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{2.5pt}\noindent\colorbox{primary!7}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{2.0pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{2.0pt}%
+    }%
+  }\vspace{2.5pt}%
+}
+
+\title{\Large\textbf{Disjoint-Partition MES-KV Retrofitting:\\Converting Residual Global Attention in Hybrid Language Models\\to Strictly Constant Memory on a Single 16\,GB GPU}}
+\author{mikan-919\\[2pt]{\small Project Galois (\texttt{galois-rs}) \& \texttt{qwenling}}\\{\footnotesize \url{https://github.com/mikan-919/galois} \quad \url{https://github.com/mikan-919/qwenling}}}
+\date{{\small\textbf{Technical Report} --- December 2026 \enspace$\cdot$\enspace DOI: \href{https://doi.org/10.5281/zenodo.25472883}{\texttt{10.5281/zenodo.25472883}}}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Modern open-weight hybrid language models execute $75\%$ of their depth in constant $O(1)$ memory via short convolutions, sliding-window attention (SWA), or Gated DeltaNet (GDN) recurrences, yet retain $6\text{--}10$ global Softmax attention layers whose $O(T)$ key-value (KV) caches consume $3.00\text{ GiB}$ at $256\text{K}$ tokens in \texttt{LFM3-1.7B} and $20.00\text{ GiB}$ at $1\text{M}$ tokens in \texttt{Qwen4-35B-A3B}---exceeding $16\text{ GB}$ consumer GPUs. Existing linear-RNN attention conversions sacrifice sharp Softmax retrieval and rely on multi-GPU end-to-end backpropagation. We introduce \textbf{Disjoint-Partition MES-KV Retrofitting}, a single-GPU framework that freezes all native $O(1)$ layers, feed-forward/MoE weights, and token tables while converting only the residual global attention layers into constant-memory \textbf{MES-KV} modules~\cite{mikan2026meskv} (exact circular local ring $[t_{\mathrm{bank}}, t]$ of width $W_{\mathrm{loc}}$ paired with a fixed-$M$ episodic slot bank $[0, t_{\mathrm{bank}}-1]$ via single-Softmax Union-LSE gating). We establish four technical results on a single NVIDIA RTX~5060~Ti ($16\text{ GB}$ GDDR7, Blackwell \texttt{sm\_120}) using strictly open-licensed calibration corpora ($0$ proprietary-LLM synthetic tokens): (1)~\emph{Stage-0 Exact-Identity Initialization}: neutralizing internal Query-Aligned Key-Shift (QAKS) bias ($b_{\mathrm{ks}}=-5.5$, $<0.25^\circ$ initial key rotation vs.\ $34^\circ$ uncompensated) and log-odds bias ($b_{\mathrm{glb}}=0$) lifts $0$-step output cosine similarity on \texttt{LFM3-1.7B} from $0.9425$ to $0.9892$ ($\mathrm{NMSE}\; 0.1246 \to 0.0250$), matching naive $5\text{M}$-token training prior to optimization; (2)~\emph{Short-Context Bit-Identity and MoE Routing Sensitivity}: for $T < W_{\mathrm{loc}} + L_c$, empty-bank short-circuiting guarantees exact mathematical equivalence, while routing linear-ring prefill through identical BF16 Tensor-Core kernels (\texttt{attn\_prefill\_tc}) eliminates $\sim\!10^{-3}$ FP32-vs-BF16 rounding divergences across $40$-layer $256$-expert Top-$8$ MoE routers; (3)~\emph{Walsh-Hadamard Exterior Sidecars}: placing rank-$32$ LoRA and MES-KV gates ($10.80\text{ MiB}$, $140$ BF16 tensors) outside \texttt{.strata} block-Hadamard rotations ($(W H_d)(H_d x)=Wx$) enables $4$-stream Hyper-Connection cascade distillation inside a $1.33\text{ GiB}$ training workspace while preserving algebraic compatibility with unrotated BF16 checkpoints; and (4)~\emph{Empirical Non-Degradation and Speculative Acceleration}: \textbf{LFM3-1.7B-MES-KV} caps state memory at $75.43\text{--}90.13\text{ MiB}$ ($+0.0\text{ MiB}$ growth, $34.11\times$ smaller at $256\text{K}$) while improving $2\text{K}/8\text{K}$ perplexity ($-0.1860 / -0.1216$) and preserving GSM8K ($57.5\%$), IFEval ($+2.63\text{ pt}$ instruction strict), EN/JA Tool-Calling ($95.0\%$), and $4\text{K}$ single-passkey recall ($100\%$), while \textbf{Qwen4-35B-A3B-MES-KV} (\texttt{qwenling v0.4.0}) serves $1\text{M}$-token contexts in $11.85\text{--}12.07\text{ GB}$ total VRAM ($-98.1\%\text{ to }-99.1\%$ KV @ $1\text{M}$), improves $8\text{K}/16\text{K}$ perplexity, and \emph{accelerates} \texttt{DFly2} $7$-token speculative decoding by $+6.4\%$ (short: $200.1\text{ tok/s}$) and $\mathbf{+9.3\%}$ ($12\text{K}$: $113.1\text{ tok/s}$, acceptance $\tau: 1.67 \to 2.13$).
+\end{abstract}
+
+\section{Introduction: The Residual \texorpdfstring{$O(T)$}{O(T)} Bottleneck in Hybrid Backbones}
+\label{sec:intro}
+
+Recent open-weight foundation models increasingly replace uniform full-attention stacks with heterogeneous hybrids interleaving sub-quadratic sequence mixers and sparse periodic global attention:
+\begin{itemize}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}
+    \item \textbf{Tri-Hybrid Conv + SWA + Full Attention (\texttt{LiquidAI/LFM3-1.7B}~\cite{liquidai2026lfm3}):} Across $24$ layers ($d=2048$, $16$ query / $4$ KV GQA heads, $d_h=128$), $13$ causal depthwise Gated ShortConv layers ($k=7$) and $5$ Sliding-Window Attention layers ($W=256$) require only $3.11\text{ MiB}$ of combined fixed state. However, the remaining \textbf{$6$ global full-attention layers} ($\ell \in \{2, 6, 10, 14, 18, 22\}$) allocate $12.00\text{ MiB}$ of BF16 KV state per $1{,}024$ tokens, reaching $3{,}072\text{ MiB}$ ($3.00\text{ GiB}$) at the model's $256\text{K}$ maximum context---nearly matching the $3.46\text{ GB}$ BF16 model weights for a single stream.
+    \item \textbf{GDN + SparseMoE + Hyper-Connection Hybrid (\texttt{Qwen/Qwen4-35B-A3B}~\cite{qwen2026qwen4}):} Across $40$ layers ($35\text{B}$ total / $3\text{B}$ active parameters, $256$ routed experts Top-$8$ per layer, $4$-stream Hyper-Connections, and a $20.48\text{B}$ Per-Layer Embedding table), $30$ Gated DeltaNet~\cite{yang2024gated} layers compress their entire history into $63.1\text{ MiB}$ of fixed recurrent state. Yet the \textbf{$10$ Qwen Sparse Attention (QSA) layers} ($\ell \in \{3, 7, 11, \dots, 39\}$, $N_{\mathrm{KV}}=2$, $d_h=256$) retain an $O(T)$ KV buffer ($4\text{ MiB}/1\text{K}$ tokens in BF16) that reaches $1.28\text{ GiB}$ at $64\text{K}$ and $\mathbf{20.00\text{ GiB}}$ \textbf{at} $\mathbf{1\text{M}}$ \textbf{tokens}, causing out-of-memory (OOM) failure on $16\text{ GB}$ GPUs even when weights are compressed via quantized arenas (\texttt{.strata}) and Mapped Pinned Host PLE~\cite{mikan2026qwenling}.
+\end{itemize}
+
+Prior post-pretraining attention-conversion methods---such as \textbf{LoLCATs}~\cite{zhang2024lolcats} and \textbf{RADLADS}~\cite{goldstein2025radlads}---linearize full-attention Transformers into recurrent feature-map states using $<0.2\%$ trainable LoRA parameters, but lose exponential Softmax separation on exact needle retrieval and rely on end-to-end recovery backpropagation through time (BPTT). Most recently, \textbf{EdgeRock}~\cite{edgerock2026} retrofitted \texttt{Qwen3.5-4B}'s $8$ full-attention layers into parallel local SWA plus fixed-size anchor banks ($72\text{ MiB}$ KV at $256\text{K}$), validating bounded-bank retrofitting at $4\text{B}$ scale. However, no prior work has demonstrated: (i)~single-$16\text{ GB}$-GPU constant-memory conversion of tri-hybrid \texttt{LFM3} or $35\text{B}$ $4$-stream Hyper-Connection MoEs; (ii)~strictly bit-exact short-context equivalence across quantized MoE Tensor-Core prefill pipelines; (iii)~quantization-invariant unrotated BF16 sidecars trained directly over Walsh-Hadamard compressed weights; or (iv)~constructive synergy between constant-size KV slot banks and multi-token speculative decoding.
+
+\begin{figure}[!htbp]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw, rounded corners=3pt, align=center, minimum height=0.82cm, inner sep=4.2pt, line width=0.65pt},
+    frzbox/.style={box, draw=black!45, fill=black!4},
+    locbox/.style={box, draw=primary!85!black, fill=primary!7},
+    bnkbox/.style={box, draw=kvcol!85!black, fill=kvcol!8},
+    mrgbox/.style={box, draw=tprcol!85!black, fill=tprcol!8},
+    sidbox/.style={box, draw=rtcol!85!black, fill=rtcol!10},
+    arr/.style={-{Stealth[length=2.0mm,width=1.4mm]}, line width=0.65pt, color=primary!85!black}
+]
+  \node[frzbox, minimum width=2.9cm] (frz) at (0, 0) {\textbf{Frozen Backbone}\\{\scriptsize $75\%$ Native $O(1)$ Layers}\\{\scriptsize (Conv/SWA/GDN) + FFN/MoE}};
+
+  \node[sidbox, minimum width=3.1cm] (sid) at (3.75, 0) {\textbf{Unrotated Sidecar}\\{\scriptsize Exterior to FWHT $(WH)(Hx)$}\\{\scriptsize Rank-$32$ LoRA + $3\text{--}4$ Gates}};
+
+  \node[locbox, minimum width=4.5cm] (loc) at (8.45, 0.85) {\textbf{Exact Local Ring $[t_{\mathrm{bank}}, t]$}\\{\scriptsize $W_{\mathrm{loc}} \in \{256, 2048\}$ + Chunk $L_c=256$}\\{\scriptsize Exact Softmax $\to (o_{\mathrm{loc}}, \mathrm{lse}_{\mathrm{loc}})$}};
+
+  \node[bnkbox, minimum width=4.5cm] (bnk) at (8.45, -0.85) {\textbf{Episodic Slot Bank $[0, t_{\mathrm{bank}}-1]$}\\{\scriptsize Fixed $M \in \{256, 1024, 4096\}$ Slots + QAKS}\\{\scriptsize Landmark Evict/Merge $\to (o_{\mathrm{bank}}, \mathrm{lse}_{\mathrm{bank}})$}};
+
+  \node[mrgbox, minimum width=3.35cm] (mrg) at (13.3, 0) {\textbf{Single-Softmax Union}\\{\scriptsize $w_b = \sigma(\mathrm{lse}_b - \mathrm{lse}_l + g_{\mathrm{glb}})$}\\{\scriptsize $T < W_{\mathrm{loc}}{+}L_c$: TC Bit-Exact}};
+
+  \draw[arr, black!55] (frz) -- (sid);
+  \draw[arr, rtcol!85!black] (sid.east) -- ++(0.25,0) |- (loc.west);
+  \draw[arr, rtcol!85!black] (sid.east) -- ++(0.25,0) |- (bnk.west);
+  \draw[arr] (loc.east) -- ++(0.25,0) |- (mrg.west);
+  \draw[arr, kvcol!85!black] (bnk.east) -- ++(0.25,0) |- (mrg.west);
+\end{tikzpicture}%
+}
+\vspace{-4pt}
+\caption{Disjoint-Partition \textbf{MES-KV} retrofit architecture. Native $O(1)$ layers ($18/24$ in \texttt{LFM3-1.7B}; $30/40$ in \texttt{Qwen4-35B-A3B}) and all FFN/MoE weights remain frozen. Residual global attention layers partition causal history into two disjoint $O(1)$ buffers merged via exact single-Softmax log-sum-exp odds, falling through to unmodified Tensor-Core FlashAttention when $t_{\mathrm{bank}}=0$ ($T < W_{\mathrm{loc}} + L_c$).}
+\label{fig:arch}
+\end{figure}
+
+\section{Method: Disjoint-Partition Union-LSE and \texorpdfstring{16\,GB}{16 GB} Cascade Distillation}
+\label{sec:method}
+
+\subsection{Disjoint Causal Partition, Union-LSE Identity, and Stage-0 Zero-Drift Initialization}
+
+Let $\ell \in \mathcal{L}_{\mathrm{glb}}$ denote a residual global attention layer with pretrained projections $(W_q, W_k, W_v, W_o)$, optional QK-RMSNorm, and post-attention headwise sigmoid gate $\gamma(h_t) = \sigma(W_{\mathrm{gate}} h_t)$ (present in both \texttt{LFM3} and \texttt{Qwen4}). At token index $t \ge 0$, we partition causal history $\{0, \dots, t\}$ at chunk boundary $t_{\mathrm{bank}} = \max(0, \lfloor (t - W_{\mathrm{loc}}) / L_c \rfloor L_c)$ into two \textbf{strictly disjoint} sets (Figure~\ref{fig:arch}):
+\begin{enumerate}\setlength{\itemsep}{1.0pt}\setlength{\parskip}{0pt}
+    \item \textbf{Exact Local Ring $\mathcal{I}_{\mathrm{loc}}(t) = \{t_{\mathrm{bank}}, \dots, t\}$} ($|\mathcal{I}_{\mathrm{loc}}(t)| \le W_{\mathrm{loc}} + L_c$): stores exact rotary-embedded keys and values, yielding local attention output $o_{\mathrm{loc},t} \in \mathbb{R}^{d_h}$ and log-normalizer $\mathrm{lse}_{\mathrm{loc},t} = \log \sum_{j \in \mathcal{I}_{\mathrm{loc}}(t)} \exp(q_t^\top k_j / \sqrt{d_h})$.
+    \item \textbf{Fixed-Capacity Episodic Slot Bank $\mathcal{B}_t = \{(\tilde{k}_m, \tilde{v}_m, u_m, p_m)\}_{m=1}^{a_t}$} ($a_t \le M$): summarizes all evicted prefix tokens $\{0, \dots, t_{\mathrm{bank}}-1\}$ via Query-Aligned Key-Shift (QAKS)~\cite{altena2026deltastream,mikan2026meskv},
+    \begin{equation}
+    k_j^{\mathrm{ks}} = \cos\!\Bigl(\frac{\pi}{2} s_j\Bigr) k_j + \sin\!\Bigl(\frac{\pi}{2} s_j\Bigr) q_{j-1}, \qquad s_j = \sigma(w_{\mathrm{ks}}^\top h_j + b_{\mathrm{ks}} + b_{\mathrm{kern},h}),
+    \label{eq:qaks}
+    \end{equation}
+    producing bank readout $o_{\mathrm{bank},t}$ and log-normalizer $\mathrm{lse}_{\mathrm{bank},t}$ ($\mathrm{lse}_{\mathrm{bank},t} \coloneqq -\infty$ when $a_t = 0$).
+\end{enumerate}
+
+\begin{proposition}[Exact Single-Softmax Partition and Stage-0 Identity]
+\label{prop:stage0}
+Let $w_{\mathrm{bank},t} = \sigma(\mathrm{lse}_{\mathrm{bank},t} - \mathrm{lse}_{\mathrm{loc},t} + g_{\mathrm{glb},t})$ with $g_{\mathrm{glb},t} = w_{\mathrm{glb}}^\top h_t + b_{\mathrm{glb}}$, and define $o_{u,t} = (1 - w_{\mathrm{bank},t}) o_{\mathrm{loc},t} + w_{\mathrm{bank},t} o_{\mathrm{bank},t}$.
+(i)~Whenever $a_t = t_{\mathrm{bank}} \le M$ without eviction or cosine merging ($\tau \to 1$) and $s_j \to 0$, setting $w_{\mathrm{glb}} = 0, b_{\mathrm{glb}} = 0$ yields $o_{u,t} \equiv o_{\mathrm{full},t}$, the exact full-sequence Softmax attention over $\{0, \dots, t\}$ with zero blind spots and zero double-counting.
+(ii)~For any sequence length $T < W_{\mathrm{loc}} + L_c$, $t_{\mathrm{bank}} = 0 \implies a_t = 0 \implies w_{\mathrm{bank},t} \equiv 0$; gated adapter short-circuiting $\Delta_{\mathrm{LoRA}}(h_t) \leftarrow \mathbb{I}[a_t > 0]\,\Delta_{\mathrm{LoRA}}(h_t)$ makes the student algebraically identical to the unmodified teacher.
+\end{proposition}
+
+\textbf{Stage-0 Initialization Pitfalls.} Proposition~\ref{prop:stage0} explains why naive gate initialization severely degrades pretrained weights at step~$0$. In \texttt{galois-rs} CUDA kernels (\texttt{k\_mes\_key\_shift\_fwd\_f32}), upper heads ($h \ge H/2$) include a built-in offset $b_{\mathrm{kern},h} = -0.5$; initializing $b_{\mathrm{ks}} = 0$ gives $s_j = \sigma(-0.5) \approx 0.3775$, rotating pretrained keys by $\theta_0 = \frac{\pi}{2} s_j \approx \mathbf{34.0^\circ}$ toward $q_{j-1}$ prior to any training! Likewise, initializing $b_{\mathrm{glb}} < 0$ exponentially suppresses attention-sink mass (BOS at $j=0$) once BOS enters $\mathcal{B}_t$. Setting $b_{\mathrm{glb}} = 0.0$, $b_{\mathrm{loc}} = +8.0$ ($\sigma(8) = 0.9997$), $b_{\mathrm{ks}} = -5.5$ ($\theta_0 < 0.25^\circ$, $\cos\theta_0 = 0.99999$ while preserving non-zero gradient), $b_\beta = 0.0$ ($2\sigma(0)v_j = 1.0 v_j$), and matching \texttt{LFM3}'s native $50\%$ Partial-RoPE ($\theta_{\mathrm{RoPE}} = 10^6$) across both branches reduces step-$0$ single-layer normalized MSE on \texttt{LFM3-1.7B} \texttt{blk.10} by $\mathbf{5.0\times}$ ($0.1246 \to 0.0250$, cosine $0.9425 \to \mathbf{0.9892}$; Table~\ref{tab:gater0}).
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Gate R0 Single-Layer Initialization \& Distillation Ablation} on \texttt{LiquidAI/LFM3-1.7B-NVFP4} (\texttt{blk.10}, $W_{\mathrm{loc}}=256, M=128$, $T=1024 = 4\times W_{\mathrm{loc}}$, single RTX~5060~Ti, peak training VRAM $8{,}307\text{ MiB}$, runtime $291.5\text{ s}$ for $5.01\text{M}$ tokens with \texttt{RC-Muon}~\cite{mikan2026rcmuon}).}
+\label{tab:gater0}
+\vspace{3pt}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}Ycccc@{}}
+\toprule
+\textbf{Configuration (\texttt{LFM3-1.7B} Layer 10)} & \textbf{Tokens} & \textbf{Layer NMSE $\downarrow$ / Cos $\uparrow$} & \textbf{Held-Out PPL ($\Delta$NLL)} & \textbf{Passkey ($4\times W_{\mathrm{loc}}$)} \\
+\midrule
+Frozen Teacher (\texttt{LFM3-1.7B-NVFP4}) & --- & $0.0000$ / $1.0000$ & $26.5856$ ($3.2804\text{ nats}$) & $100.0\%$ ($8/8$) \\
+Naive Stage-0 (Split NoPE, $b_{\mathrm{ks}}=0, L_c=64$) & $0$ & $0.1246$ / $0.9425$ & $27.3977$ ($+0.0301\text{ nats}$) & $100.0\%$ ($8/8$) \\
+Naive Stage-1 (After $5.01\text{M}$ tok Distillation) & $5.01\text{M}$ & $0.0228$ / $0.9892$ & $27.1245$ ($+0.0201\text{ nats}$) & $100.0\%$ ($8/8$) \\
+\textbf{Exact-Identity Stage-0} ($b_{\mathrm{glb}}{=}0, b_{\mathrm{ks}}{=}-5.5$, Partial-RoPE) & $\mathbf{0}$ & $\mathbf{0.0250}$ / $\mathbf{0.9892}$ & $\mathbf{26.8272}$ ($\mathbf{+0.0090\text{ nats}}$) & $\mathbf{100.0\%}$ ($8/8$) \\
+\textbf{Exact-Identity Stage-1} (Unified RoPE-1M, $L_c=256$) & $\mathbf{5.01\text{M}}$ & $\mathbf{0.0157}$ / $\mathbf{0.9925}$ & $\mathbf{26.7211}$ ($\mathbf{+0.0051\text{ nats}}$) & $\mathbf{100.0\%}$ ($8/8$) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Walsh-Hadamard Exterior Sidecars and 4-Stream Hyper-Connection Cascade Distillation}
+
+Fitting \texttt{Qwen4-35B-A3B} ($70\text{ GB}$ in BF16) onto a single $16\text{ GB}$ GPU for both distillation and $1\text{M}$-context serving requires operating directly on block-Hadamard quantized \texttt{.strata} weights (\texttt{Compact}, $\sim\!11\text{ GB}$ VRAM + Mapped Pinned Host PLE) without baking quantization artifacts into the released adapter. Because normalized $128$-point Fast Walsh-Hadamard Transforms ($H_{128}^\top = H_{128}, H_{128}^2 = I_{128}$) preserve Euclidean inner products,
+\begin{equation}
+\bigl(\mathcal{Q}(W H_{128})\bigr)(H_{128} x) + B_{\mathrm{LoRA}} A_{\mathrm{LoRA}} x \approx \bigl(W + B_{\mathrm{LoRA}} A_{\mathrm{LoRA}}\bigr) x,
+\label{eq:hadamard}
+\end{equation}
+defining all $14$ adapter tensors per QSA layer---rank-$32$ $(A, B)$ pairs on $(W_q, W_k, W_v, W_o)$ plus BF16 gate projections $(W_\beta, b_\beta, W_{\mathrm{ks}}, b_{\mathrm{ks}}, W_{\mathrm{glb}}, b_{\mathrm{glb}})$---in \textbf{unrotated activation space} exterior to $H_{128}$ produces a single $\mathbf{10.80\text{ MiB}}$ sidecar (\texttt{mes\_kv.safetensors}, $140$ BF16 tensors) that applies without conversion across \texttt{qwenling} (\texttt{Compact}/\texttt{Balanced}/\texttt{Ultra} \texttt{.strata}) and unrotated Hugging Face BF16 weights (\texttt{mes\_kv\_patcher.py}).\footnote{Because full $70\text{ GB}$ BF16 weights exceed our $16\text{ GB}$ GPU, all empirical \texttt{Qwen4} benchmarks in Table~\ref{tab:qwen4} are measured on \texttt{Compact} \texttt{.strata}; BF16/other-tier compatibility follows algebraically from Eq.~\eqref{eq:hadamard} and is verified structurally via unit tests.}
+
+To prevent inter-layer drift across \texttt{Qwen4}'s $4$-stream Hyper-Connections ($H^{(\ell)} \in \mathbb{R}^{4 \times T \times d}$) without $40$-layer BPTT, we execute \textbf{4-Stream Cascade Drift-Canceling Distillation} in a $1{,}331.15\text{ MiB}$ CUDA training workspace: as frozen GDN/MoE blocks propagate the live student $4$-stream state $H_{\mathrm{stu}}^{(\ell)}$, each QSA layer $\ell \in \{3, 7, \dots, 39\}$ solves for the closed-form target attention output $y_{\star}^{(\ell)}$ that cancels accumulated $4$-stream discrepancy against the teacher trajectory $H_{\mathrm{tea}}^{(\ell+1)}$. Analytic CUDA backward kernels were verified against central finite differences at Layer~3 ($T=2560$, cosine similarity $\mathbf{0.994610}$; $\partial \mathcal{L}/\partial B_o$: $-3.5176\times 10^{-5}$ vs.\ FD $-3.5199\times 10^{-5}$), reducing held-out $8\text{K}$ $4$-stream loss from $4.1710\times 10^{-2}$ (Stage~0) to $4.1446\times 10^{-2}$ using \texttt{RC-Muon}~\cite{mikan2026rcmuon} + $\mu\text{P}$ $1/d$ gate LR scaling ($10^{-5}$). For \texttt{LFM3-1.7B-MES-KV} ($3.46\text{ GB}$ BF16), all $6$ global layers are distilled in BF16 and rank-$32$ LoRA weights are pre-merged into $(W_q, W_k, W_v, W_o)$, adding just $\mathbf{786\text{ KB}}$ ($<0.03\%$ parameters) and zero inference GEMMs.
+
+\subsection{Tensor-Core Prefill Divergence in 256-Expert MoEs and Eviction Landmark Salience}
+
+\textbf{Short-Context Numerical Path Sensitivity in Sparse MoEs.} During initial \texttt{Qwen4-35B-A3B-MES-KV} evaluation, $2\text{K}$ held-out perplexity matched the teacher to $16$ significant digits ($17.28889604227438$ vs.\ $17.28889604227438$), yet short-prompt \texttt{IFEval} ($700\text{--}900 < 2304$ tokens, where $a_t = 0$ and \texttt{mes\_kv.safetensors} contributes \emph{zero} bits!) differed by $4/50$ prompts ($38/50 \to 34/50$; Table~\ref{tab:qwen4}). Static kernel audit isolated the exact mechanism: \texttt{PPL-2K} executed identical FP32-query FMA decode/verify kernels on both models, whereas prompt prefill dispatched the teacher to BF16 Tensor-Core FlashAttention-2 (\texttt{attn\_prefill\_tc}, rounding $Q$ and Softmax probabilities $P$ to BF16 prior to \texttt{mma.sync.aligned.m16n8k16}) while dispatching \texttt{--kv mes} to full-FP32 \texttt{mes\_attn\_fwht}. Across $40$ layers of $256$-expert Top-$8$ routing, $\sim\!10^{-3}$ BF16-vs-FP32 prefill rounding shifted boundary expert selections and greedy tokens on brittle word/comma-count constraints. Fusing \texttt{mes\_qk\_prep} + \texttt{mes\_commit\_one} directly into \texttt{attn\_prefill\_tc} over the contiguous linear prefix \texttt{kc[0..2560]} whenever $\text{pos} + n < 2304$ (\texttt{qwenling v0.4.0}) restores \textbf{100\% bit-exact prefill and decode identity} across all $<2{,}304$-token tasks at full Tensor-Core throughput.
+
+\textbf{Time-Invariant Landmark Salience \& BPE Span Protection.} Standard chunk-exponential utility decay ($u_m \leftarrow 0.94 u_m + \Delta u_m / L_c$) causes monotonic forgetting over dozens of chunks, degrading $1024$-slot \texttt{Qwen4} Passkey recall from $3/3$ ($2\text{K}$) to $2/3$ ($4\text{K}$), $1/3$ ($8\text{K}\text{--}16\text{K}$), and $0/3$ ($32\text{K}+$). Removing age decay in favor of \textbf{Time-Invariant Landmark Salience} ($\|v_t\|_{\mathrm{RMS}} \times \text{key novelty} \times \text{local query alignment}$) with $M=4096$ GQA-native slots ($396.6\text{ MiB}$ total across $10$ layers) lifts multi-depth Passkey ($0.1 / 0.5 / 0.9$ depth) to $\mathbf{9/9}$ ($\mathbf{100.0\%}$) across $2\text{K}, 4\text{K}$, and $8\text{K}$ while improving $16\text{K}$ PPL from $11.2249$ to $\mathbf{11.1566}$. Beyond $16\text{K}$, \texttt{Qwen4}'s digit-splitting BPE tokenizer splits $6$-digit codes into $6$ single-digit tokens, causing high-salience prefixes (\texttt{"428..."}) to survive while trailing single digits evict; adding a $12$-token contiguous burst-protection counter (\texttt{s\_burst\_rem = 12}) preserves multi-token literals after high-salience landmarks.
+
+\takeaway{Practical Scope Boundary}{Disjoint-Partition MES-KV eliminates $O(T)$ KV growth with zero short-context loss, improves $8\text{K}\text{--}16\text{K}$ language-modeling perplexity, and preserves single-needle retrieval up to $4\text{K}\text{--}8\text{K}$ ($8\times\text{--}16\times$ beyond $W_{\mathrm{loc}}=256$). However, fixed-$M$ centroid merging ($\tau \in [0.85, 0.96]$) remains lossy for dense multi-record numeric lookup at $32\text{K}+$, where tool-augmented retrieval (e.g., local hybrid search) or larger $M$ should complement $O(1)$ generation.}
+
+\section{Experimental Evaluation on a Single RTX 5060 Ti (\texorpdfstring{16\,GB}{16 GB})}
+\label{sec:experiments}
+
+All training and paired benchmarks were executed on one consumer \textbf{NVIDIA GeForce RTX~5060~Ti ($16\text{ GB}$ GDDR7, $36\text{ SMs}$, $448\text{ GB/s}$, Blackwell \texttt{sm\_120})} on NixOS Linux using strictly open-licensed corpora (FineWeb-2-Edu-JA [\texttt{ODC-BY}], Wikipedia [\texttt{CC-BY-SA}], Swallow-Code-v2 and Swallow-Math-v2 [\texttt{Apache-2.0}], and Cosmopedia-v2 [\texttt{ODC-BY}]; $0$ closed-LLM synthetic outputs).
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Paired 5-Axis Audit: \texttt{LFM3-1.7B-MES-KV} vs.\ Official BF16 \texttt{LiquidAI/LFM3-1.7B}} ($24$ layers: $18$ native $O(1)$ frozen + $6$ global layers $\to$ MES-KV with $W_{\mathrm{loc}}=256, L_c=256, M=256, \tau=0.85$; pre-merged BF16 weights $+786\text{ KB}$ gates).}
+\label{tab:lfm3}
+\vspace{3pt}
+\resizebox{\linewidth}{!}{%
+\footnotesize
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Evaluation Axis} & \textbf{Metric} & \textbf{\texttt{LiquidAI/LFM3-1.7B}} & \textbf{\texttt{LFM3-1.7B-MES-KV}} & \textbf{$\Delta$ (Student $-$ Teacher)} \\
+\midrule
+Held-Out PPL ($2\text{K}$) & NLL / PPL (JA+EN+Code+Math) $\downarrow$ & $2.52694$ / $12.5152$ & $\mathbf{2.51197}$ / $\mathbf{12.3291}$ & $\mathbf{-0.01497\text{ nats}}$ ($\mathbf{-0.1860}$) \\
+Long-Context PPL ($8\text{K}$) & NLL / PPL (JA+EN+Code+Math) $\downarrow$ & $2.51439$ / $12.3591$ & $\mathbf{2.50450}$ / $\mathbf{12.2375}$ & $\mathbf{-0.00989\text{ nats}}$ ($\mathbf{-0.1216}$) \\
+\texttt{openai/gsm8k} ($n=40$) & Exact Match / \texttt{</think>} Closed $\uparrow$ & $57.50\%$ / $57.50\%$ & $\mathbf{57.50\%}$ / $\mathbf{62.50\%}$ & $0.00\text{ pt}$ ($\mathbf{+5.00\text{ pt}}$ closed) \\
+\texttt{google/IFEval} ($n=50$) & Prompt Strict / Inst Strict $\uparrow$ & $64.00\%$ / $67.11\%$ & $\mathbf{64.00\%}$ / $\mathbf{69.74\%}$ & $0.00\text{ pt}$ / $\mathbf{+2.63\text{ pt}}$ \\
+Agentic Tool-Call ($n=20$) & Overall / Call / Abstain (EN+JA) $\uparrow$ & $95.0\%$ / $93.8\%$ / $100\%$ & $\mathbf{95.0\%}$ / $\mathbf{93.8\%}$ / $\mathbf{100\%}$ & $\mathbf{0.00\text{ pt}}$ (Exact Parity) \\
+Single Passkey ($2\text{K}, 4\text{K}$) & $8$ Depths ($16\times W_{\mathrm{loc}}$) $\uparrow$ & $100.0\%$ ($8/8, 8/8$) & $\mathbf{100.0\%}$ ($\mathbf{8/8, 8/8}$) & $\mathbf{0.00\text{ pt}}$ \\
+Multi-Attr Chat NIAH & $1\text{K}\text{--}16\text{K}$ / $32\text{K}$ ($5$ Depths, No-Think) & $100.0\%$ / --- & $40\%\text{--}60\%$ / $20.0\%$ & Centroid merge limit ($M{=}256$) \\
+State \& Live VRAM & $1\text{K}\to 32\text{K}$ State ($256\text{K}$ Proj.) $\downarrow$ & $12.4\to 151.9\text{ MiB}$ ($3.0\text{ GiB}$) & $\mathbf{75.4\text{ / }90.1\text{ MiB}}$ ($\mathbf{4{,}626.6\text{ MiB}}$) & $\mathbf{+0.0\text{ MiB}}$ ($\mathbf{34.11\times}$ @ $256\text{K}$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Paired Multi-Axis \& Speculative Decoding Audit: \texttt{Qwen4-35B-A3B-MES-KV} vs.\ Vanilla QSA BF16} in \texttt{qwenling} (\texttt{Compact} \texttt{.strata} + Mapped Host PLE + \texttt{DFly2} $7$-token MTP on single $16\text{ GB}$ RTX~5060~Ti; $10.80\text{ MiB}$ sidecar across $10$ QSA layers). $^{\dagger}$Pre-\texttt{v0.4.0} FP32-prefill measurement ($T < 2304$); \texttt{v0.4.0} fuses \texttt{attn\_prefill\_tc} for $100\%$ bit-exact teacher parity on all $<2{,}304$-token prompts.}
+\label{tab:qwen4}
+\vspace{3pt}
+\resizebox{\linewidth}{!}{%
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Benchmark / Metric} & \textbf{Teacher (\texttt{QSA BF16}, $64\text{K}$ Cap)} & \textbf{Student (\texttt{MES-KV O(1)}, $1\text{M}$ Cap)} & \textbf{Delta / Observation} \\
+\midrule
+Allocated Engine VRAM (w/ \texttt{DFly2}) & $12.96\text{ GB}$ ($31.7\text{ GB}$ @ $1\text{M} \to \text{OOM}$) & $\mathbf{11.85\text{ GB}}$ ($1\text{K}$) / $\mathbf{12.07\text{ GB}}$ ($4\text{K}$) & $\mathbf{0.0\text{ B/tok}}$ ($-99.1\% / -98.1\%$ KV @ $1\text{M}$) \\
+Live Total GPU Memory ($2\text{K} \to 128\text{K}$) & $13{,}939\text{--}13{,}952\text{ MiB}$ ($>64\text{K}$ OOM) & $\mathbf{12{,}473\text{--}12{,}885\text{ MiB}}$ & Saves $\sim\!1.1\text{ GiB}$ even below $64\text{K}$ \\
+Held-Out Perplexity ($2\text{K}$) $\downarrow$ & $17.288896$ & $\mathbf{17.288896}$ & $\mathbf{0.000000}$ ($16$-digit bit-exact) \\
+Held-Out Perplexity ($8\text{K}$ / $16\text{K}$) $\downarrow$ & $6.3243$ / $11.2240$ & $\mathbf{6.3149}$ / $\mathbf{11.1566}$ & $\mathbf{-0.0094}$ / $\mathbf{-0.0674}$ (Beats Teacher) \\
+Held-Out Perplexity (Post-$2304$) $\downarrow$ & $10.4164$ & $\mathbf{10.3433}$ & $\mathbf{-0.0731}$ (Active bank outperforms) \\
+Short Tasks ($<2304$ tok: GSM8K / IFEval / Tool) & $95.0\%$ / $76.0\%$ / $90.0\%$ & $92.5\%^{\dagger}$ / $68.0\%^{\dagger}$ / $85.0\%^{\dagger}$ $\to \mathbf{Exact}$ & $^{\dagger}$FP32-vs-TC rounding; \texttt{v0.4.0} bit-exact \\
+Multi-Depth Passkey ($2\text{K}, 4\text{K}, 8\text{K}$) $\uparrow$ & $9/9$ ($100.0\%$) & $\mathbf{9/9}$ ($\mathbf{100.0\%}$) & Time-invariant Landmark ($M{=}4096$) \\
+\texttt{DFly2} Decode Speed (Short $<2.3\text{K}$) $\uparrow$ & $188.1\text{ tok/s}$ ($\tau = 2.46$) & $\mathbf{200.1\text{ tok/s}}$ ($\mathbf{\tau = 2.59}$) & $\mathbf{+6.4\%}$ throughput \\
+\texttt{DFly2} Decode Speed ($12\text{K}$ Bank Active) $\uparrow$ & $103.5\text{ tok/s}$ ($\tau = 1.67$) & $\mathbf{113.1\text{ tok/s}}$ ($\mathbf{\tau = 2.13}$) & $\mathbf{+9.3\%}$ speed ($\mathbf{+27.5\%}$ acceptance $\tau$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Key Empirical Findings.}
+(1)~\emph{Language Modeling Improves Under Bounded Slot Denoising}: Across both \texttt{LFM3-1.7B} ($-0.1860$ PPL at $2\text{K}$, $-0.1216$ at $8\text{K}$; Table~\ref{tab:lfm3}) and \texttt{Qwen4-35B-A3B} ($-0.0674$ PPL at $16\text{K}$, $-0.0731$ post-$2304$; Table~\ref{tab:qwen4}), distilled MES-KV slightly \emph{outperforms} the full-KV teacher on held-out multilingual/code/math prose by filtering low-utility distant distractors while keeping recent tokens exact.
+(2)~\emph{Speculative Decoding Accelerates Over Constant Slot Banks}: Sharing a compact, cache-hot $180.6\text{--}396.6\text{ MiB}$ contiguous state arena between the $35\text{B}$ target model and \texttt{DFly2} $7$-token draft layers~\cite{leviathan2023speculative} lifts mean accepted draft length at $12\text{K}$ context from $\tau = 1.67$ to $\mathbf{2.13}$ ($+27.5\%$), increasing single-stream generation speed from $103.5$ to $\mathbf{113.1\text{ tok/s}}$ ($+9.3\%$) while supporting $1$-DMA multi-turn \texttt{StateCheckpoint} prefix reuse at $1\text{M}$ context.
+
+\section{Conclusion and Open Artifacts}
+\label{sec:conclusion}
+
+Retrofitting only the $25\%$ residual $O(T)$ global attention layers of modern hybrid language models converts multi-billion-parameter checkpoints into strictly $O(1)$ constant-memory systems on a single $16\text{ GB}$ consumer GPU without degrading reasoning, instruction following, or tool use. Pretrained weights, patchers, and zero-HTTP-crate OpenAI-compatible CUDA servers are openly available:
+\begin{itemize}\setlength{\itemsep}{1.0pt}\setlength{\parskip}{0pt}
+    \item \textbf{\texttt{LFM3-1.7B-MES-KV}} (LFM Open License v1.0): \url{https://huggingface.co/mikan-919/LFM3-1.7B-MES-KV} \& \texttt{galois lfm} in \url{https://github.com/mikan-919/galois}.
+    \item \textbf{\texttt{Qwen4-35B-A3B-MES-KV}} ($10.80\text{ MiB}$ Apache-2.0 sidecar \& patcher): \url{https://huggingface.co/mikan-919/Qwen4-35B-A3B-MES-KV} \& \texttt{qwenling v0.4.0} in \url{https://github.com/mikan-919/qwenling/releases/tag/v0.4.0}.
+\end{itemize}
+
+\begin{thebibliography}{99}\setlength{\itemsep}{1.4pt}\footnotesize
+
+\bibitem{mikan2026meskv}
+mikan-919.
+\newblock {MES-KV}: Constant-Memory Explicit Softmax {KV} Retrieval via Query-Aligned Key-Shift and Eviction Slot Banks.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25060605}{doi:10.5281/zenodo.25060605}, 2026.
+
+\bibitem{mikan2026mesmoe}
+mikan-919.
+\newblock {MES-MoE}: Orthogonal Division of Labor Between Episodic Slot Banks and Householder Tensor-Product States in Constant-Memory Language Models.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25129971}{doi:10.5281/zenodo.25129971}, 2026.
+
+\bibitem{mikan2026icenet}
+mikan-919.
+\newblock {ICENet}: Iso-Information Causal Elastic Networks for Constant-Memory, {UTF-8}-Exact, and Noise-Immune Byte-Level Language Modeling.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25142663}{doi:10.5281/zenodo.25142663}, 2026.
+
+\bibitem{mikan2026rcmuon}
+mikan-919.
+\newblock {RC-Muon}: Submodule Data-Clocked Spectral Orthogonal Optimization for Non-Stationary Dynamic-Token Models.
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25423793}{doi:10.5281/zenodo.25423793}, 2026.
+
+\bibitem{liquidai2026lfm3}
+Liquid~AI.
+\newblock {LFM3}: Tri-Hybrid Liquid Foundation Models (\texttt{LiquidAI/LFM3-1.7B}).
+\newblock \url{https://huggingface.co/LiquidAI/LFM3-1.7B}, October 2026.
+
+\bibitem{qwen2026qwen4}
+Qwen~Team.
+\newblock {Qwen4-35B-A3B}: Hybrid {Gated DeltaNet} and Sparse {Mixture-of-Experts} Foundation Model.
+\newblock \url{https://huggingface.co/Qwen/Qwen4-35B-A3B}, 2026.
+
+\bibitem{mikan2026qwenling}
+mikan-919.
+\newblock \texttt{qwenling}: Single-16\,{GB} Blackwell {NVRTC} {CUDA} Inference Engine for {Qwen4-35B-A3B} with {DFly2} Speculative Decoding.
+\newblock \url{https://github.com/mikan-919/qwenling}, 2026.
+
+\bibitem{yang2024gated}
+Songlin Yang, Jan Kautz, and Ali Hatamizadeh.
+\newblock Gated {Delta} Networks: Improving {Mamba2} with Delta Rule.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2412.06464}{arXiv:2412.06464}, 2024.
+
+\bibitem{zhang2024lolcats}
+Michael Zhang, Simran Arora, Rahul Chalamala, Alan Wu, Benjamin Spector, Aaryan Singhal, Krithik Ramesh, and Christopher R{\'e}.
+\newblock {LoLCATs}: On Low-Rank Linearizing of Large Language Models.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2410.10254}{arXiv:2410.10254}, 2024.
+
+\bibitem{goldstein2025radlads}
+Daniel Goldstein et~al.
+\newblock {RADLADS}: Rapid Attention Distillation to Linear Attention Decoders at Scale.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2505.03005}{arXiv:2505.03005}, 2025.
+
+\bibitem{edgerock2026}
+RockMatrix~AI.
+\newblock {EdgeRock}: Retrofitting Full-Attention Layers into Bounded Sliding-Window and Anchor Memory Banks.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2610.10118}{arXiv:2610.10118}, October 2026.
+
+\bibitem{altena2026deltastream}
+Altena.
+\newblock {DeltaStream} v1.1: Constant-Memory Linear Sequence Modeling via Unit-Sphere Query-Aligned Key Shift (\texttt{QAKS}).
+\newblock \emph{Zenodo}, \href{https://doi.org/10.5281/zenodo.25110505}{doi:10.5281/zenodo.25110505}, 2026.
+
+\bibitem{dao2023flashattention2}
+Tri Dao.
+\newblock {FlashAttention-2}: Faster Attention with Better Parallelism and Work Partitioning.
+\newblock \emph{arXiv preprint}, \href{https://arxiv.org/abs/2307.08691}{arXiv:2307.08691}, 2023.
+
+\bibitem{leviathan2023speculative}
+Yaniv Leviathan, Matan Kalman, and Yossi Matias.
+\newblock Fast Inference from Transformers via Speculative Decoding.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages 19274--19286, 2023.
+
+\end{thebibliography}
+
+\end{document}
