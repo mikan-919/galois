@@ -58,6 +58,7 @@ SERVE OPTIONS:
   --host <ADDR>             Bind host (default: 127.0.0.1)
   --port <PORT>             Bind port (default: 8080)
   --max-sessions <N>        LRU O(1) SessionPrefixCache capacity (default: 8)
+  --teacher-max-ctx <N>     Full-KV window capacity when serving vanilla BF16 teacher (default: 16384)
 
 BENCH OPTIONS:
   --teacher <DIR>           Optional official BF16 LiquidAI/LFM3-1.7B directory for paired delta
@@ -139,8 +140,17 @@ fn cmd_info(args: &[String]) {
 
     println!("=== Galois LFM3 Checkpoint & O(1) State Budget ===");
     println!("  Directory        : {}", dir.display());
-    println!("  Safetensors      : {} ({} tensors, {:.2} GiB)", st_path.display(), st.tensors.len(), (st.total_tensor_bytes() as f64) / (1024.0 * 1024.0 * 1024.0));
-    println!("  Total Parameters : {:.3}M ({} elems)", (st.total_param_count() as f64) / 1e6, st.total_param_count());
+    println!(
+        "  Safetensors      : {} ({} tensors, {:.2} GiB)",
+        st_path.display(),
+        st.tensors.len(),
+        (st.total_tensor_bytes() as f64) / (1024.0 * 1024.0 * 1024.0)
+    );
+    println!(
+        "  Total Parameters : {:.3}M ({} elems)",
+        (st.total_param_count() as f64) / 1e6,
+        st.total_param_count()
+    );
     println!(
         "  Architecture     : {} layers ({} ShortConv, {} SWA-{}, {} {})",
         cfg.num_hidden_layers,
@@ -149,14 +159,22 @@ fn cmd_info(args: &[String]) {
         cfg.sliding_window,
         budget.full_layers,
         if cfg.use_mes_kv {
-            format!("MES-KV [W_loc={}, C={}, M={}, tau={:.2}]", cfg.mes_loc_window, cfg.mes_chunk_sz, cfg.mes_bank_cap, cfg.mes_tau)
+            format!(
+                "MES-KV [W_loc={}, C={}, M={}, tau={:.2}]",
+                cfg.mes_loc_window, cfg.mes_chunk_sz, cfg.mes_bank_cap, cfg.mes_tau
+            )
         } else {
             "Full-Attention (O(T) KV)".to_string()
         }
     );
     println!(
         "  Dimensions       : hidden={}, ffn={}, heads={}Q/{}KV (hd={}), vocab={}",
-        cfg.hidden_size, cfg.intermediate_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.vocab_size
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+        cfg.vocab_size
     );
     println!(
         "  O(1) Const State : {:.2} MiB total (ShortConv {:.2} MiB + SWA {:.2} MiB + MES-KV {:.2} MiB)",
@@ -166,7 +184,10 @@ fn cmd_info(args: &[String]) {
         mib(budget.mes_bytes)
     );
     println!("\n  Context Scaling Comparison (State / KV Cache Memory):");
-    println!("    {:>8} | {:>18} | {:>18} | {:>10}", "Tokens", "Vanilla LFM3 (BF16)", "LFM3-MES-KV O(1)", "Reduction");
+    println!(
+        "    {:>8} | {:>18} | {:>18} | {:>10}",
+        "Tokens", "Vanilla LFM3 (BF16)", "LFM3-MES-KV O(1)", "Reduction"
+    );
     for &ctx in &[1024usize, 4096, 16384, 32768, 65536, 131072, 262144] {
         let t_b = cfg.teacher_kv_bytes_at(ctx);
         let s_b = budget.total_const_bytes;
@@ -228,7 +249,10 @@ fn cmd_run(args: &[String]) {
     let engine = match Lfm3Engine::load(Path::new(&model_path), 2, 16384) {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[galois lfm run] Failed to load model '{}': {}", model_path, err);
+            eprintln!(
+                "[galois lfm run] Failed to load model '{}': {}",
+                model_path, err
+            );
             std::process::exit(1);
         }
     };
@@ -273,11 +297,12 @@ fn cmd_run(args: &[String]) {
         ..Default::default()
     };
     let t_gen = Instant::now();
-    let (gen_ids, _raw, finish) = engine.generate_on_state(&mut state, &prompt_ids, &params, &mut |_, piece| {
-        print!("{}", piece);
-        let _ = io::stdout().flush();
-        true
-    });
+    let (gen_ids, _raw, finish) =
+        engine.generate_on_state(&mut state, &prompt_ids, &params, &mut |_, piece| {
+            print!("{}", piece);
+            let _ = io::stdout().flush();
+            true
+        });
     println!();
     let elapsed = t_gen.elapsed().as_secs_f64().max(1e-6);
     let vram_str = query_vram_mib()
@@ -347,7 +372,10 @@ fn cmd_chat(args: &[String]) {
     let engine = match Lfm3Engine::load(Path::new(&model_path), 2, 32768) {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[galois lfm chat] Failed to load model '{}': {}", model_path, err);
+            eprintln!(
+                "[galois lfm chat] Failed to load model '{}': {}",
+                model_path, err
+            );
             std::process::exit(1);
         }
     };
@@ -479,6 +507,7 @@ fn cmd_serve(args: &[String]) {
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut max_sessions = 8usize;
+    let mut teacher_max_ctx = 16384usize;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -499,6 +528,10 @@ fn cmd_serve(args: &[String]) {
                 max_sessions = args[i + 1].parse().unwrap_or(8);
                 i += 2;
             }
+            "--teacher-max-ctx" if i + 1 < args.len() => {
+                teacher_max_ctx = args[i + 1].parse().unwrap_or(16384);
+                i += 2;
+            }
             "--help" | "-h" => {
                 print_lfm_help();
                 return;
@@ -508,10 +541,13 @@ fn cmd_serve(args: &[String]) {
     }
 
     let t0 = Instant::now();
-    let engine = match Lfm3Engine::load(Path::new(&model_path), max_sessions, 16384) {
+    let engine = match Lfm3Engine::load(Path::new(&model_path), max_sessions, teacher_max_ctx) {
         Ok(e) => e,
         Err(err) => {
-            eprintln!("[galois lfm serve] Failed to load model '{}': {}", model_path, err);
+            eprintln!(
+                "[galois lfm serve] Failed to load model '{}': {}",
+                model_path, err
+            );
             std::process::exit(1);
         }
     };
@@ -667,7 +703,8 @@ fn evaluate_single_model_5axis(
                 },
             );
             let pids = engine.tokenizer.encode(&rendered, false);
-            let (_gids, raw, _fin) = engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
+            let (_gids, raw, _fin) =
+                engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
             let (pred_opt, closed) = extract_gsm8k_pred(&raw, true);
             if closed {
                 closed_cnt += 1;
@@ -715,7 +752,8 @@ fn evaluate_single_model_5axis(
                 },
             );
             let pids = engine.tokenizer.encode(&rendered, false);
-            let (_gids, raw, _fin) = engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
+            let (_gids, raw, _fin) =
+                engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
             results.push(evaluate_ifeval_row(row, &raw, false));
         }
         let m = aggregate_ifeval_metrics(&results);
@@ -753,7 +791,11 @@ fn evaluate_single_model_5axis(
         };
         for tc in &cases {
             st.reset();
-            let tools_json: Vec<String> = tc.available_tools.iter().map(render_tool_spec_json).collect();
+            let tools_json: Vec<String> = tc
+                .available_tools
+                .iter()
+                .map(render_tool_spec_json)
+                .collect();
             let sys = "You are a helpful assistant with access to tools. Call a tool inside <tool_call>...</tool_call> only when a tool is required to fulfill the user's request; otherwise answer directly without calling any tool.";
             let rendered = Lfm3ChatTemplate::render(
                 &[
@@ -768,7 +810,8 @@ fn evaluate_single_model_5axis(
                 },
             );
             let pids = engine.tokenizer.encode(&rendered, false);
-            let (_gids, raw, _fin) = engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
+            let (_gids, raw, _fin) =
+                engine.generate_on_state(&mut st, &pids, &params, &mut |_, _| true);
             let ev = validate_tool_call_with_think(tc, &raw, true);
             if ev.passed {
                 total_ok += 1;
@@ -1162,7 +1205,10 @@ fn cmd_bench(args: &[String]) {
             teacher_json
         );
         if let Err(e) = fs::write(&out_path, full_json) {
-            eprintln!("[galois lfm bench] Warning: failed to write {}: {}", out_path, e);
+            eprintln!(
+                "[galois lfm bench] Warning: failed to write {}: {}",
+                out_path, e
+            );
         } else {
             println!("  Saved JSON report -> {}", out_path);
         }
@@ -1237,10 +1283,15 @@ mod tests {
             "checking weather</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=limit>\n3\n</parameter>\n</function>\n</tool_call>",
             true,
         );
-        assert_eq!(parsed.reasoning_content.as_deref(), Some("checking weather"));
+        assert_eq!(
+            parsed.reasoning_content.as_deref(),
+            Some("checking weather")
+        );
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].name, "get_weather");
-        assert!(parsed.tool_calls[0].arguments.contains("\"city\":\"Tokyo\""));
+        assert!(parsed.tool_calls[0]
+            .arguments
+            .contains("\"city\":\"Tokyo\""));
         assert!(parsed.tool_calls[0].arguments.contains("\"limit\":3"));
     }
 

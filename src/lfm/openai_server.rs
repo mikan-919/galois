@@ -103,7 +103,11 @@ impl<S: Clone> SessionPrefixCache<S> {
         self.entries.is_empty()
     }
 
-    pub fn lookup_prefix(&mut self, session_key: Option<&str>, prompt_ids: &[u32]) -> Option<(usize, S)> {
+    pub fn lookup_prefix(
+        &mut self,
+        session_key: Option<&str>,
+        prompt_ids: &[u32],
+    ) -> Option<(usize, S)> {
         if prompt_ids.is_empty() || self.entries.is_empty() {
             return None;
         }
@@ -230,10 +234,7 @@ fn render_chat_prompt(messages: &[Json], tools: &[Json], enable_thinking: bool) 
             }
             out.push_str("<tools>\n");
             for t in tools {
-                let fn_obj = t
-                    .as_object()
-                    .and_then(|o| o.get("function"))
-                    .unwrap_or(t);
+                let fn_obj = t.as_object().and_then(|o| o.get("function")).unwrap_or(t);
                 out.push_str(&fn_obj.to_json_string());
                 out.push('\n');
             }
@@ -317,11 +318,17 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line)?;
     if n == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty request",
+        ));
     }
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed request line"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
     }
     let method = parts[0].to_string();
     let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
@@ -559,7 +566,10 @@ fn handle_chat_completions(
         );
     };
 
-    let messages = obj.get("messages").and_then(|v| v.as_array()).unwrap_or(&[]);
+    let messages = obj
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&[]);
     let tools = obj.get("tools").and_then(|v| v.as_array()).unwrap_or(&[]);
     let is_stream = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let params = parse_sampling_params(obj);

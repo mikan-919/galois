@@ -239,8 +239,9 @@ impl Lfm3ModelConfig {
         let nh = self.num_attention_heads;
         let hd = self.head_dim;
         let loc_bytes = 2 * self.mes_loc_window * nh * hd * 4;
-        let pend_bytes =
-            2 * self.mes_chunk_sz * nh * hd * 4 + self.mes_chunk_sz * nh * 4 + self.mes_chunk_sz * 4;
+        let pend_bytes = 2 * self.mes_chunk_sz * nh * hd * 4
+            + self.mes_chunk_sz * nh * 4
+            + self.mes_chunk_sz * 4;
         let prev_q_bytes = nh * hd * 4;
         let bank_f32_bytes = 2 * nh * self.mes_bank_cap * hd * 4;
         let bank_bf16_bytes = 2 * nh * self.mes_bank_cap * hd * 2;
@@ -342,10 +343,17 @@ pub fn resolve_safetensors_path(model_path: &Path) -> io::Result<(PathBuf, PathB
 }
 
 fn parse_safetensors_header(hdr_json: &str) -> io::Result<BTreeMap<String, SafeTensorMeta>> {
-    let root = mini_json::parse(hdr_json)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("safetensors header: {e}")))?;
+    let root = mini_json::parse(hdr_json).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("safetensors header: {e}"),
+        )
+    })?;
     let obj = root.as_object().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "safetensors header must be JSON object")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "safetensors header must be JSON object",
+        )
     })?;
     let mut out = BTreeMap::new();
     for (k, v) in obj {
@@ -431,7 +439,10 @@ impl SafeTensorsFile {
     }
 
     pub fn total_tensor_bytes(&self) -> u64 {
-        self.tensors.values().map(|m| m.end.saturating_sub(m.start)).sum()
+        self.tensors
+            .values()
+            .map(|m| m.end.saturating_sub(m.start))
+            .sum()
     }
 
     pub fn read_raw(&mut self, name: &str) -> io::Result<(String, Vec<u8>)> {

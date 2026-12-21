@@ -402,9 +402,7 @@ pub fn pre_tokenize_llama3(text: &str) -> Vec<&str> {
                 Some(2)
             } else if i + 2 < len {
                 let c2 = chars[i + 2].1.to_ascii_lowercase();
-                if (c1 == 'r' && c2 == 'e')
-                    || (c1 == 'v' && c2 == 'e')
-                    || (c1 == 'l' && c2 == 'l')
+                if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')
                 {
                     Some(3)
                 } else {

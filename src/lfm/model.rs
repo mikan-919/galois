@@ -17,7 +17,7 @@ use super::safetensors::{
 };
 use super::tokenizer::Lfm3Tokenizer;
 
-const PREFILL_BLOCK_TOKENS: usize = 512;
+const PREFILL_BLOCK_TOKENS: usize = 2048;
 
 #[cfg(feature = "cuda")]
 mod ffi {
@@ -878,13 +878,7 @@ fn op_gather_bf16(emb: &DevBf16, ids: &[u32], dim: usize) -> DevF32 {
     unsafe {
         let out = DevF32::uninit(n * dim);
         let ids_i32: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
-        ffi::lfm_cuda_gather_bf16_to_f32(
-            emb.ptr,
-            ids_i32.as_ptr(),
-            out.ptr,
-            n as i32,
-            dim as i32,
-        );
+        ffi::lfm_cuda_gather_bf16_to_f32(emb.ptr, ids_i32.as_ptr(), out.ptr, n as i32, dim as i32);
         out
     }
     #[cfg(not(feature = "cuda"))]
@@ -914,7 +908,9 @@ fn op_linear_bf16w(
     #[cfg(feature = "cuda")]
     unsafe {
         let out = DevF32::uninit(m * n);
-        let b_ptr = bias_opt.map(|b| b.ptr as *const f32).unwrap_or(std::ptr::null());
+        let b_ptr = bias_opt
+            .map(|b| b.ptr as *const f32)
+            .unwrap_or(std::ptr::null());
         ffi::lfm_cuda_linear_bf16w_f32(x.ptr, w.ptr, b_ptr, out.ptr, m as i32, k as i32, n as i32);
         out
     }
@@ -1073,7 +1069,13 @@ fn op_add_inplace(dst: &mut DevF32, src: &DevF32) {
     }
 }
 
-fn op_head_sigmoid_gate(attn: &DevF32, gate_logit: &DevF32, rows: usize, nh: usize, hd: usize) -> DevF32 {
+fn op_head_sigmoid_gate(
+    attn: &DevF32,
+    gate_logit: &DevF32,
+    rows: usize,
+    nh: usize,
+    hd: usize,
+) -> DevF32 {
     #[cfg(feature = "cuda")]
     unsafe {
         let out = DevF32::uninit(rows * nh * hd);
@@ -1658,8 +1660,7 @@ fn op_mes_kv_forward_stateful(
                             bmass.data[meta] = beta;
                             butil.data[meta] = 0.10 + 0.40 * beta;
                         } else {
-                            let alpha =
-                                beta / (1.0 + (-8.0 * (sim_best - (*tau - 0.15))).exp());
+                            let alpha = beta / (1.0 + (-8.0 * (sim_best - (*tau - 0.15))).exp());
                             for d in 0..hd {
                                 bk.data[bo + d] = (1.0 - alpha) * bk.data[bo + d] + alpha * kt[d];
                                 bv.data[bo + d] = (1.0 - alpha) * bv.data[bo + d] + alpha * vt[d];
@@ -1804,10 +1805,7 @@ impl Lfm3Engine {
                     let is_sliding = lt == Lfm3LayerType::SlidingAttention;
                     let mes_gates = if !is_sliding && cfg.use_mes_kv {
                         let beta_w = DevBf16::from_slice(
-                            &st.load_bf16_u16(&format!(
-                                "{}.self_attn.mes_beta_proj.weight",
-                                pfx
-                            ))?,
+                            &st.load_bf16_u16(&format!("{}.self_attn.mes_beta_proj.weight", pfx))?,
                         );
                         let beta_b = DevF32::from_slice(
                             &st.load_f32(&format!("{}.self_attn.mes_beta_proj.bias", pfx))?,
@@ -1819,19 +1817,13 @@ impl Lfm3Engine {
                             &st.load_f32(&format!("{}.self_attn.mes_ks_proj.bias", pfx))?,
                         );
                         let gloc_w = DevBf16::from_slice(
-                            &st.load_bf16_u16(&format!(
-                                "{}.self_attn.mes_gloc_proj.weight",
-                                pfx
-                            ))?,
+                            &st.load_bf16_u16(&format!("{}.self_attn.mes_gloc_proj.weight", pfx))?,
                         );
                         let gloc_b = DevF32::from_slice(
                             &st.load_f32(&format!("{}.self_attn.mes_gloc_proj.bias", pfx))?,
                         );
                         let gglb_w = DevBf16::from_slice(
-                            &st.load_bf16_u16(&format!(
-                                "{}.self_attn.mes_gglb_proj.weight",
-                                pfx
-                            ))?,
+                            &st.load_bf16_u16(&format!("{}.self_attn.mes_gglb_proj.weight", pfx))?,
                         );
                         let gglb_b = DevF32::from_slice(
                             &st.load_f32(&format!("{}.self_attn.mes_gglb_proj.bias", pfx))?,
@@ -2019,19 +2011,8 @@ impl Lfm3Engine {
                             panic!("expected WindowKv state on layer {}", il);
                         };
                         let (o_win, _, new_len) = op_window_attn_stateful(
-                            &q_n,
-                            &k_n,
-                            &v_raw,
-                            k_cache,
-                            v_cache,
-                            *valid_len,
-                            cap,
-                            t_len,
-                            nh,
-                            nkv,
-                            hd,
-                            window,
-                            false,
+                            &q_n, &k_n, &v_raw, k_cache, v_cache, *valid_len, cap, t_len, nh, nkv,
+                            hd, window, false,
                         );
                         *valid_len = new_len;
                         o_win
@@ -2141,7 +2122,12 @@ impl Lfm3Engine {
         ((r >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
 
-    pub fn sample_token(&self, logits: &mut [f32], recent_ids: &[u32], params: &SamplingParams) -> u32 {
+    pub fn sample_token(
+        &self,
+        logits: &mut [f32],
+        recent_ids: &[u32],
+        params: &SamplingParams,
+    ) -> u32 {
         if (params.repetition_penalty - 1.0).abs() > 1e-4 || params.presence_penalty.abs() > 1e-4 {
             let mut seen = Vec::with_capacity(recent_ids.len().min(256));
             for &id in recent_ids.iter().rev().take(256) {
@@ -2265,7 +2251,12 @@ impl Lfm3Engine {
             let piece = self.tokenizer.decode(&[next_id], false);
             raw_text.push_str(&piece);
 
-            if !params.stop.is_empty() && params.stop.iter().any(|s| !s.is_empty() && raw_text.ends_with(s)) {
+            if !params.stop.is_empty()
+                && params
+                    .stop
+                    .iter()
+                    .any(|s| !s.is_empty() && raw_text.ends_with(s))
+            {
                 for s in &params.stop {
                     if !s.is_empty() && raw_text.ends_with(s) {
                         let new_len = raw_text.len() - s.len();
@@ -2331,11 +2322,10 @@ impl Lfm3Backend for Lfm3Engine {
 
         // Reuse longest cached O(1) state prefix strictly shorter than `prompt_ids`
         // so at least 1 trailing token is evaluated to produce next-token logits.
-        let cached = self
-            .session_cache
-            .lock()
-            .ok()
-            .and_then(|mut c| c.lookup_prefix(session_key, &prompt_ids[..prompt_ids.len() - 1]));
+        let cached =
+            self.session_cache.lock().ok().and_then(|mut c| {
+                c.lookup_prefix(session_key, &prompt_ids[..prompt_ids.len() - 1])
+            });
 
         let (reused_prefix_tokens, mut state) = match cached {
             Some((lcp, st)) if lcp > 0 && lcp < prompt_ids.len() => (lcp, st),

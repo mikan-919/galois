@@ -5,8 +5,31 @@
 // sm_120 (Blackwell) safety: omits `__ldg()` on dynamic activation/state buffers.
 
 #include "00/common.cuh"
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace {
+
+static std::mutex g_lfm_pool_mu;
+static std::unordered_map<size_t, std::vector<void*>> g_lfm_free_bins;
+static std::unordered_map<void*, size_t> g_lfm_live_sizes;
+static size_t g_lfm_idle_bytes = 0;
+static constexpr size_t LFM_POOL_MAX_IDLE_BYTES = 512ULL * 1024ULL * 1024ULL;
+
+static void lfm_drain_idle_pool_locked(size_t target_max_bytes) {
+    for (auto& kv : g_lfm_free_bins) {
+        size_t bsz = kv.first;
+        auto& vec = kv.second;
+        while (!vec.empty() && g_lfm_idle_bytes > target_max_bytes) {
+            void* p = vec.back();
+            vec.pop_back();
+            g_lfm_idle_bytes = (g_lfm_idle_bytes >= bsz) ? (g_lfm_idle_bytes - bsz) : 0;
+            cudaFree(p);
+        }
+        if (g_lfm_idle_bytes <= target_max_bytes) break;
+    }
+}
 
 static float* g_lfm_scratch_a = nullptr;
 static size_t g_lfm_scratch_a_cap = 0;
@@ -889,25 +912,58 @@ void lfm_cuda_vram_info(size_t* free_bytes, size_t* total_bytes) {
 }
 
 void* lfm_cuda_alloc_bytes(size_t bytes) {
+    size_t sz = ((bytes > 0 ? bytes : 4) + 4095ULL) & ~size_t(4095ULL);
+    {
+        std::lock_guard<std::mutex> lk(g_lfm_pool_mu);
+        auto it = g_lfm_free_bins.find(sz);
+        if (it != g_lfm_free_bins.end() && !it->second.empty()) {
+            void* p = it->second.back();
+            it->second.pop_back();
+            g_lfm_idle_bytes = (g_lfm_idle_bytes >= sz) ? (g_lfm_idle_bytes - sz) : 0;
+            g_lfm_live_sizes[p] = sz;
+            return p;
+        }
+    }
     void* p = nullptr;
-    size_t sz = (bytes > 0) ? bytes : 4;
     cudaError_t err = cudaMalloc(&p, sz);
+    if (err == cudaErrorMemoryAllocation) {
+        {
+            std::lock_guard<std::mutex> lk(g_lfm_pool_mu);
+            lfm_drain_idle_pool_locked(0);
+        }
+        err = cudaMalloc(&p, sz);
+    }
     if (err != cudaSuccess) {
         fprintf(stderr, "[galois::lfm] cudaMalloc(%zu) failed: %s\n", sz, cudaGetErrorString(err));
         abort();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_lfm_pool_mu);
+        g_lfm_live_sizes[p] = sz;
     }
     return p;
 }
 
 void lfm_cuda_free_bytes(void* ptr) {
-    if (ptr != nullptr) {
+    if (ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_lfm_pool_mu);
+    auto it = g_lfm_live_sizes.find(ptr);
+    if (it == g_lfm_live_sizes.end()) {
         cudaFree(ptr);
+        return;
+    }
+    size_t sz = it->second;
+    g_lfm_live_sizes.erase(it);
+    g_lfm_free_bins[sz].push_back(ptr);
+    g_lfm_idle_bytes += sz;
+    if (g_lfm_idle_bytes > LFM_POOL_MAX_IDLE_BYTES) {
+        lfm_drain_idle_pool_locked(LFM_POOL_MAX_IDLE_BYTES / 2);
     }
 }
 
 void lfm_cuda_zero_bytes(void* ptr, size_t bytes) {
     if (ptr != nullptr && bytes > 0) {
-        cudaMemset(ptr, 0, bytes);
+        cudaMemsetAsync(ptr, 0, bytes, 0);
     }
 }
 
@@ -925,7 +981,7 @@ void lfm_cuda_d2h_bytes(void* dst, const void* src, size_t bytes) {
 
 void lfm_cuda_d2d_bytes(void* dst, const void* src, size_t bytes) {
     if (bytes > 0) {
-        cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, 0);
     }
 }
 
@@ -938,7 +994,7 @@ void lfm_cuda_gather_bf16_to_f32(
 {
     if (n_tokens <= 0 || dim <= 0) return;
     int* d_ids = ensure_buf(g_int_scratch, g_int_scratch_cap, (size_t)n_tokens);
-    cudaMemcpyAsync(d_ids, ids_host, (size_t)n_tokens * sizeof(int), cudaMemcpyHostToDevice, 0);
+    cudaMemcpy(d_ids, ids_host, (size_t)n_tokens * sizeof(int), cudaMemcpyHostToDevice);
     size_t total = (size_t)n_tokens * dim;
     k_lfm_gather_bf16_to_f32<<<(int)((total + 255) / 256), 256>>>(
         reinterpret_cast<const __nv_bfloat16*>(emb_bf16),

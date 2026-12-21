@@ -176,8 +176,8 @@ impl<'a> JsonParser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err("invalid low surrogate".to_string());
                             }
-                            let combined = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let combined =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             let ch = char::from_u32(combined)
                                 .ok_or_else(|| "invalid unicode scalar value".to_string())?;
                             out.push(ch);
@@ -367,7 +367,12 @@ pub fn parse_ifeval_jsonl(input: &str) -> Result<Vec<IfevalRow>, String> {
         let id_arr = obj
             .get("instruction_id_list")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| format!("IFEval line {}: missing array 'instruction_id_list'", idx + 1))?;
+            .ok_or_else(|| {
+                format!(
+                    "IFEval line {}: missing array 'instruction_id_list'",
+                    idx + 1
+                )
+            })?;
         let mut instruction_id_list = Vec::with_capacity(id_arr.len());
         for item in id_arr {
             let s = item
@@ -389,9 +394,9 @@ pub fn parse_ifeval_jsonl(input: &str) -> Result<Vec<IfevalRow>, String> {
         }
         let mut kwargs = Vec::with_capacity(kwargs_arr.len());
         for item in kwargs_arr {
-            let map = item
-                .as_object()
-                .ok_or_else(|| format!("IFEval line {}: each kwargs entry must be object", idx + 1))?;
+            let map = item.as_object().ok_or_else(|| {
+                format!("IFEval line {}: each kwargs entry must be object", idx + 1)
+            })?;
             kwargs.push(map.clone());
         }
         rows.push(IfevalRow {
@@ -851,11 +856,17 @@ fn check_language_heuristic(text: &str, lang: &str) -> bool {
     let total = alpha_or_cjk.len() as f64;
     match l.as_str() {
         "en" | "english" => {
-            let ascii_alpha = alpha_or_cjk.iter().filter(|c| c.is_ascii_alphabetic()).count();
+            let ascii_alpha = alpha_or_cjk
+                .iter()
+                .filter(|c| c.is_ascii_alphabetic())
+                .count();
             (ascii_alpha as f64 / total) >= 0.85
         }
         "ja" | "japanese" => {
-            let ja_count = alpha_or_cjk.iter().filter(|c| is_japanese_char(**c)).count();
+            let ja_count = alpha_or_cjk
+                .iter()
+                .filter(|c| is_japanese_char(**c))
+                .count();
             (ja_count as f64 / total) >= 0.30
         }
         "zh" | "zh-cn" | "zh-tw" | "chinese" => {
@@ -898,13 +909,16 @@ pub fn verify_ifeval_instruction(
         }
 
         "length_constraints:number_paragraphs" => {
-            let expected = get_i64_arg(kwargs_json, "num_paragraphs").unwrap_or(1).max(0) as usize;
+            let expected = get_i64_arg(kwargs_json, "num_paragraphs")
+                .unwrap_or(1)
+                .max(0) as usize;
             split_paragraphs(response).len() == expected
         }
 
         "length_constraints:nth_paragraph_first_word" => {
-            let num_paragraphs =
-                get_i64_arg(kwargs_json, "num_paragraphs").unwrap_or(1).max(0) as usize;
+            let num_paragraphs = get_i64_arg(kwargs_json, "num_paragraphs")
+                .unwrap_or(1)
+                .max(0) as usize;
             let nth_paragraph = get_i64_arg(kwargs_json, "nth_paragraph").unwrap_or(1);
             let first_word = match get_str_arg(kwargs_json, "first_word") {
                 Some(w) => w.trim().to_lowercase(),
@@ -935,8 +949,9 @@ pub fn verify_ifeval_instruction(
         }
 
         "detectable_format:number_highlighted_sections" => {
-            let num_highlights =
-                get_i64_arg(kwargs_json, "num_highlights").unwrap_or(0).max(0) as usize;
+            let num_highlights = get_i64_arg(kwargs_json, "num_highlights")
+                .unwrap_or(0)
+                .max(0) as usize;
             count_highlighted_sections(response) >= num_highlights
         }
 
@@ -979,8 +994,9 @@ pub fn verify_ifeval_instruction(
         }
 
         "detectable_content:number_placeholders" => {
-            let num_placeholders =
-                get_i64_arg(kwargs_json, "num_placeholders").unwrap_or(0).max(0) as usize;
+            let num_placeholders = get_i64_arg(kwargs_json, "num_placeholders")
+                .unwrap_or(0)
+                .max(0) as usize;
             count_placeholders(response) >= num_placeholders
         }
 
@@ -1148,7 +1164,11 @@ pub struct IfevalMetrics {
     pub loose_instruction_acc: f64,
 }
 
-pub fn evaluate_ifeval_row(row: &IfevalRow, raw_output: &str, started_in_think: bool) -> IfevalRowResult {
+pub fn evaluate_ifeval_row(
+    row: &IfevalRow,
+    raw_output: &str,
+    started_in_think: bool,
+) -> IfevalRowResult {
     let (visible, thinking_closed) = strip_think_block(raw_output, started_in_think);
     let variants = ifeval_loose_variants(&visible);
     let mut strict_instructions = Vec::with_capacity(row.instruction_id_list.len());
@@ -1192,7 +1212,11 @@ pub fn aggregate_ifeval_metrics(results: &[IfevalRowResult]) -> IfevalMetrics {
         if r.loose_prompt_pass {
             loose_p_ok += 1;
         }
-        for (&s, &l) in r.strict_instructions.iter().zip(r.loose_instructions.iter()) {
+        for (&s, &l) in r
+            .strict_instructions
+            .iter()
+            .zip(r.loose_instructions.iter())
+        {
             instruction_count += 1;
             if s {
                 strict_i_ok += 1;
@@ -1203,8 +1227,16 @@ pub fn aggregate_ifeval_metrics(results: &[IfevalRowResult]) -> IfevalMetrics {
         }
     }
 
-    let p_denom = if prompt_count == 0 { 1.0 } else { prompt_count as f64 };
-    let i_denom = if instruction_count == 0 { 1.0 } else { instruction_count as f64 };
+    let p_denom = if prompt_count == 0 {
+        1.0
+    } else {
+        prompt_count as f64
+    };
+    let i_denom = if instruction_count == 0 {
+        1.0
+    } else {
+        instruction_count as f64
+    };
     IfevalMetrics {
         prompt_count,
         instruction_count,
@@ -1261,8 +1293,16 @@ fn spec(name: &str, description: &str, required: &[&str]) -> ToolSpec {
 }
 
 pub fn builtin_tool_call_benchmark() -> Vec<ToolBenchCase> {
-    let weather = spec("get_weather", "Fetch current weather for a city.", &["city", "unit"]);
-    let stock = spec("get_stock_price", "Get latest stock quote for a ticker.", &["ticker"]);
+    let weather = spec(
+        "get_weather",
+        "Fetch current weather for a city.",
+        &["city", "unit"],
+    );
+    let stock = spec(
+        "get_stock_price",
+        "Get latest stock quote for a ticker.",
+        &["ticker"],
+    );
     let calendar = spec(
         "create_calendar_event",
         "Create a calendar event.",
@@ -1288,7 +1328,11 @@ pub fn builtin_tool_call_benchmark() -> Vec<ToolBenchCase> {
         "Query service metrics by tags.",
         &["metric", "tags", "window_minutes"],
     );
-    let calc = spec("calculate", "Evaluate an arithmetic expression.", &["expression"]);
+    let calc = spec(
+        "calculate",
+        "Evaluate an arithmetic expression.",
+        &["expression"],
+    );
 
     vec![
         ToolBenchCase {
@@ -1546,7 +1590,9 @@ fn parse_lfm3_xml_function_call(block: &str) -> Option<JsonValue> {
         let Some(pe) = after_p.find('>') else { break };
         let key = after_p[..pe].trim().to_string();
         let val_rest = &after_p[pe + 1..];
-        let Some(val_end) = val_rest.find("</parameter>") else { break };
+        let Some(val_end) = val_rest.find("</parameter>") else {
+            break;
+        };
         let raw_val = val_rest[..val_end].trim();
         let jval = match parse_json(raw_val) {
             Ok(v) => v,
@@ -1725,7 +1771,11 @@ const DISTRACTOR_PARAGRAPHS: &[&str] = &[
     "Civic librarians reorganized the periodical reading room to accommodate quiet study desks while expanding evening access to technical journals and historical newspapers.",
 ];
 
-pub fn build_niah_case(target_chars_or_tokens_est: usize, depth_pct: usize, trial_idx: usize) -> NiahCase {
+pub fn build_niah_case(
+    target_chars_or_tokens_est: usize,
+    depth_pct: usize,
+    trial_idx: usize,
+) -> NiahCase {
     let clamped_depth = depth_pct.min(100);
     let seed = (trial_idx as u64)
         .wrapping_mul(6364136223846793005)
