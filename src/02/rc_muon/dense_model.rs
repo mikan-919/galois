@@ -598,7 +598,7 @@ pub(crate) fn set_rc_1d_emb_lr_mult(mult: f32) {
 #[cfg(feature = "cuda")]
 pub(crate) fn apply_companion_adamw_rc(
     adam_descs: &mut [backend::CudaAdamWDesc],
-    norm_sq_dev: *const f32,
+    norm_sq_dev: backend::DeviceNormSqPtr,
     rc_mode: i32,
     dt_eff: f32,
     tau_cum: f64,

@@ -6,7 +6,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HTTP_HEADER_LINES: usize = 128;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+const HTTP_READ_TIMEOUT_SECS: u64 = 30;
 
 /// Sampling and decoding parameters passed to [`Lfm3Backend`].
 #[derive(Debug, Clone)]
@@ -313,40 +318,81 @@ struct HttpRequest {
     body: String,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "empty request",
-        ));
+enum HttpReadError {
+    Io(io::Error),
+    BadRequest(&'static str),
+    HeadersTooLarge,
+    PayloadTooLarge,
+}
+
+impl From<io::Error> for HttpReadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
     }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpReadError> {
+    let mut raw = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut raw)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(HttpReadError::HeadersTooLarge);
+    }
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(HTTP_READ_TIMEOUT_SECS)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let request_line = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES)? {
+        Some(line) => line,
+        None => {
+            return Err(HttpReadError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty request",
+            )));
+        }
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed request line",
-        ));
+        return Err(HttpReadError::BadRequest("malformed request line"));
     }
     let method = parts[0].to_string();
     let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
 
     let mut headers = HashMap::new();
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let Some(line) = read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES)? else {
+            break;
+        };
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADER_LINES {
+            return Err(HttpReadError::HeadersTooLarge);
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vt = v.trim().to_string();
             if kl == "content-length" {
-                content_length = vt.parse::<usize>().unwrap_or(0);
+                content_length = vt
+                    .parse::<usize>()
+                    .map_err(|_| HttpReadError::BadRequest("invalid content-length"))?;
+                if content_length > MAX_HTTP_BODY_BYTES {
+                    return Err(HttpReadError::PayloadTooLarge);
+                }
             }
             headers.insert(kl, vt);
         }
@@ -409,7 +455,31 @@ fn send_sse_data(stream: &mut TcpStream, data: &str) -> io::Result<()> {
 }
 
 fn handle_connection(mut stream: TcpStream, backend: Arc<dyn Lfm3Backend>) -> io::Result<()> {
-    let req = read_http_request(&mut stream)?;
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err(HttpReadError::PayloadTooLarge) => {
+            return send_json(
+                &mut stream,
+                "413 Payload Too Large",
+                "{\"error\":{\"message\":\"request body exceeds maximum allowed size\",\"type\":\"invalid_request_error\"}}",
+            );
+        }
+        Err(HttpReadError::HeadersTooLarge) => {
+            return send_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "{\"error\":{\"message\":\"request headers exceed maximum allowed size\",\"type\":\"invalid_request_error\"}}",
+            );
+        }
+        Err(HttpReadError::BadRequest(msg)) => {
+            let body = format!(
+                "{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}",
+                json_quote(msg)
+            );
+            return send_json(&mut stream, "400 Bad Request", &body);
+        }
+        Err(HttpReadError::Io(e)) => return Err(e),
+    };
 
     if req.method == "OPTIONS" {
         let mut resp = String::from("HTTP/1.1 204 No Content\r\n");

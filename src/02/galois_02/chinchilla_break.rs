@@ -1976,7 +1976,7 @@ pub fn step_rc_muon_adamw_chinchilla_multirate_ex(
             1.0
         };
         let muon_lr_exp = raw_muon_lr * exp_trust_scale;
-        let exp_norm_sq_dev = unsafe { norm_sq_dev.add(1) };
+        let exp_norm_sq_dev = norm_sq_dev.aux();
         let mut any_updated = false;
         for ((rows, cols), (p_ptrs, g_ptrs, m_ptrs, v_ptrs, dtau_vec)) in &exp_muon_groups {
             if p_ptrs.is_empty() {

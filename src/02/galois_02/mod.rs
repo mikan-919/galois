@@ -37,7 +37,7 @@ pub fn print_help() {
         "  galois 02 verify                        Run all 5 mathematical & GPU verification gates"
     );
     println!("  galois 02 spec                          Print scale presets (micro / mini-8m / gate-48m / base-145m / pro-385m)");
-    println!("  galois 02 studio [--port 8084]          Launch Process-Decoupled Web Studio GUI (0 MB Supervisor VRAM)");
+    println!("  galois 02 studio [--host 127.0.0.1] [--port 8084] Launch Process-Decoupled Web Studio GUI (0 MB Supervisor VRAM)");
     println!("  galois 02 train [options]               Run direct CLI WSD + RC-Muon + Progressive Loop training");
     println!("  galois 02 generate --ckpt <path> [...]  Generate valid UTF-8 text from a Galois-02 checkpoint");
     println!("  galois 02 sft [--base-ckpt <path>]      Run Stage-2 response-masked Chat SFT");
@@ -54,12 +54,17 @@ pub fn run_cli(args: &[String]) {
         "spec" | "--spec" | "presets" => print_all_presets(),
         "verify" | "--verify" | "test" => run_verification_suite(),
         "studio" | "--studio" | "gui" => {
+            let mut host = "127.0.0.1".to_string();
             let mut port = 8084u16;
             let mut studio_dir = PathBuf::from("checkpoints_galois_02/studio_ipc");
             let mut ckpt_dir = PathBuf::from("checkpoints_galois_02/studio_run");
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--host" if i + 1 < args.len() => {
+                        host = args[i + 1].clone();
+                        i += 2;
+                    }
                     "--port" if i + 1 < args.len() => {
                         port = args[i + 1].parse().unwrap_or(8084);
                         i += 2;
@@ -75,7 +80,7 @@ pub fn run_cli(args: &[String]) {
                     _ => i += 1,
                 }
             }
-            run_studio_server(port, studio_dir, ckpt_dir);
+            run_studio_server(&host, port, studio_dir, ckpt_dir);
         }
         "train" | "worker" => {
             let cfg = parse_train_args(&args[1..]);

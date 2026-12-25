@@ -4,8 +4,8 @@ set -euo pipefail
 staged=$(git diff --cached --name-only --diff-filter=ACMR)
 [ -z "$staged" ] && exit 0
 
-# 1. Block any next/ paths or local-only next runners
-if echo "$staged" | grep -E '(^|/)next/|(^|/)galois_03|hourglass_runner|gbabelea'; then
+# 1. Block any next/ paths
+if echo "$staged" | grep -E '(^|/)next/'; then
   echo "[BLOCKED] Unpublished next/ files cannot be committed." >&2
   exit 1
 fi

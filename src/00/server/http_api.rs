@@ -3,7 +3,7 @@ use super::*;
 
 pub fn run_serve_cli(args: &[String]) {
     let mut port: u16 = 8080;
-    let mut host = "0.0.0.0".to_string();
+    let mut host = "127.0.0.1".to_string();
     let mut ckpt_root = "checkpoints_flagship".to_string();
     let mut explicit_logs: Vec<String> = Vec::new();
     let mut csv_paths: Vec<String> = Vec::new();

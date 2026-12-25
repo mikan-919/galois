@@ -7,7 +7,7 @@ mod tests {
 
     #[test]
     fn test_bf16_roundtrip() {
-        for &v in &[0.0f32, 1.0, -1.0, 3.1415926, -0.001234, 42.5] {
+        for &v in &[0.0f32, 1.0, -1.0, std::f32::consts::PI, -0.001234, 42.5] {
             let b = f32_to_bf16_bits(v);
             let r = bf16_bits_to_f32(b);
             let rel = (v - r).abs() / v.abs().max(1e-6);

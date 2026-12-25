@@ -369,10 +369,10 @@ pub(crate) fn verify_mathematical_gates() {
         let cos_rope = dot_std / (n0 * n3);
 
         let mut om = vec![0.0f32; b * t * 8];
-        om[(0 * t + 1) * 8 + 3] = 1.2;
-        om[(0 * t + 2) * 8 + 4] = 1.2;
-        om[(1 * t + 1) * 8 + 4] = 1.2;
-        om[(1 * t + 2) * 8 + 3] = 1.2;
+        om[8 + 3] = 1.2;
+        om[2 * 8 + 4] = 1.2;
+        om[(t + 1) * 8 + 4] = 1.2;
+        om[(t + 2) * 8 + 3] = 1.2;
         let vb = Buf::from_slice(&ka);
         let (q_ab, k_ab, _, _) = backend::spin_qkv_fwd(
             &Buf::from_slice(&qa),

@@ -19,12 +19,12 @@ pub(super) use crate::model::Rng;
 #[allow(unused_imports)]
 pub(super) use super::{clone_buf, cosine_sim, load_slice, max_abs_diff, sample_utf8_batch, Param};
 
-mod conn_layer_1;
+mod conn_layer;
 #[allow(unused_imports)]
-pub use conn_layer_1::*;
-mod conn_layer_2;
+pub use conn_layer::*;
+mod model_diagnostics;
 #[allow(unused_imports)]
-pub use conn_layer_2::*;
+pub use model_diagnostics::*;
 mod model;
 #[allow(unused_imports)]
 pub use model::*;

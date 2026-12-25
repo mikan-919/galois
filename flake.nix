@@ -29,6 +29,7 @@
 
         CUDA_PATH = "${cuda.cudatoolkit}";
         NVCC_CCBIN = "${cuda.backendStdenv.cc}/bin/g++";
+        RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
         shellHook = ''
           export LD_LIBRARY_PATH="/usr/lib/wsl/lib:/run/opengl-driver/lib:${cuda.cudatoolkit}/lib:${cuda.cudatoolkit}/lib64:${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"

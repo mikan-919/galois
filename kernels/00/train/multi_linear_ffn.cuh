@@ -6,7 +6,7 @@ extern uint64_t g_wcache_epoch;
 namespace {
 
 static constexpr int MAX_MULTI_SLOTS     = 12;
-static constexpr int MULTI_W_CACHE_CAP   = 64;
+static constexpr int MULTI_W_CACHE_CAP   = 256;
 static constexpr int MAX_MOE_GATE_LAYERS = 64;
 
 template <typename T>

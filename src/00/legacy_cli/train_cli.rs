@@ -1,7 +1,7 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(crate) fn run_train_cli(args: &[String]) {
+pub fn run_train_cli(args: &[String]) {
     let mut arch = "galois".to_string();
     let mut train_path: Option<String> = None;
     let mut val_path: Option<String> = None;

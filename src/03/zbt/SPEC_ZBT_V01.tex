@@ -1,0 +1,60 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=18mm]{geometry}
+\usepackage{fontspec}
+\usepackage{babel}
+\babelprovide[import,main]{japanese}
+\babelfont{rm}{Noto Serif CJK JP}
+\babelfont{sf}{Noto Sans CJK JP}
+\babelfont{tt}{Noto Sans CJK JP}
+
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\definecolor{primary}{RGB}{15,61,110}
+\definecolor{accent}{RGB}{13,148,136}
+\definecolor{purpleacc}{RGB}{109,40,217}
+\definecolor{amberacc}{RGB}{180,83,9}
+\definecolor{roseacc}{RGB}{190,24,93}
+\definecolor{slatebg}{RGB}{244,247,251}
+\definecolor{bordercol}{RGB}{203,213,225}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  urlcolor=primary,
+  citecolor=primary,
+  pdftitle={ZBT: Zero-Backprop Titans and Continuum Plasticity Architecture Specification},
+  pdfauthor={Project Galois (galois-rs)}
+}
+
+\setlength{\parskip}{5.5pt plus 1.5pt minus 1pt}
+\setlength{\parindent}{0pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{gray}Project Galois (\texttt{galois-rs}) --- \texttt{src/next/zbt/} Technical Specification}
+\fancyhead[R]{\small\sffamily\color{gray}ZBT v0.1 Draft}
+\fancyfoot[C]{\small\sffamily\color{gray}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\newcommand{\specbox}[2]{%
+  \vspace{4pt}\noindent\colorbox{slatebg}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{4pt}{\sffamily\bfseries\color{primary}#1}\par\vspace{2pt}#2\vspace{4pt}%
+    }%
+  }\vspace{4pt}%
+}
+
+\begin{document}
+% Archived ZBT v0.1 Specification for Project Galois (`src/next/zbt/` & `kernels/next/zbt/`)
+\section*{ZBT: Zero-Backprop Titans \& Continuum Plasticity (v0.1)}
+Implemented in \texttt{src/next/zbt/} and \texttt{kernels/next/zbt/} (`0` external crates, `sm\_120` CUDA).
+\end{document}

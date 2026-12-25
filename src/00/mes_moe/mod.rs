@@ -56,9 +56,9 @@ pub use looped_core::*;
 mod lm;
 #[allow(unused_imports)]
 pub use lm::*;
-mod verify_showdowns_1;
+mod verify_showdowns;
 #[allow(unused_imports)]
-pub use verify_showdowns_1::*;
-mod verify_showdowns_2;
+pub use verify_showdowns::*;
+mod lm_profile_cli;
 #[allow(unused_imports)]
-pub use verify_showdowns_2::*;
+pub use lm_profile_cli::*;

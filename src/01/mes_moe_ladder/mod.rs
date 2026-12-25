@@ -39,36 +39,36 @@ pub(super) use crate::model::Rng;
 #[allow(unused_imports)]
 pub(super) use crate::waterfall_1m_chat::{run_waterfall_swarm_with_fn, LocalWaterfallKb};
 
-mod scale_layer_1;
+mod scale_layer_fwd;
 #[allow(unused_imports)]
-pub use scale_layer_1::*;
-mod scale_layer_2;
+pub use scale_layer_fwd::*;
+mod scale_layer_bwd;
 #[allow(unused_imports)]
-pub(crate) use scale_layer_2::*;
-mod model_1;
+pub(crate) use scale_layer_bwd::*;
+mod model_core;
 #[allow(unused_imports)]
-pub use model_1::*;
-mod model_2;
+pub use model_core::*;
+mod model_eval;
 #[allow(unused_imports)]
-pub(crate) use model_2::*;
-mod model_3;
+pub(crate) use model_eval::*;
+mod model_train;
 #[allow(unused_imports)]
-pub(crate) use model_3::*;
-mod model_4;
+pub use model_train::*;
+mod model_optim_ckpt;
 #[allow(unused_imports)]
-pub(crate) use model_4::*;
-mod model_5;
+pub(crate) use model_optim_ckpt::*;
+mod model_generate;
 #[allow(unused_imports)]
-pub(crate) use model_5::*;
-mod gates_eval_1;
+pub(crate) use model_generate::*;
+mod gates_viability;
 #[allow(unused_imports)]
-pub use gates_eval_1::*;
-mod gates_eval_2;
+pub use gates_viability::*;
+mod scale_sweep_cli;
 #[allow(unused_imports)]
-pub use gates_eval_2::*;
-mod dpo_think_1;
+pub use scale_sweep_cli::*;
+mod dpo_think_core;
 #[allow(unused_imports)]
-pub(crate) use dpo_think_1::*;
-mod dpo_think_2;
+pub(crate) use dpo_think_core::*;
+mod think_ablation;
 #[allow(unused_imports)]
-pub use dpo_think_2::*;
+pub use think_ablation::*;

@@ -176,8 +176,8 @@ impl GruSwigluLayer {
         for d in 0..D_MODEL {
             let frac = (d as f32) / (D_MODEL as f32);
             // Multi-timescale recurrent retention spanning ~1 byte to ~180+ bytes
-            b_gru_init[0 * D_MODEL + d] = 1.35 - 3.60 * frac;
-            b_gru_init[1 * D_MODEL + d] = 0.50;
+            b_gru_init[d] = 1.35 - 3.60 * frac;
+            b_gru_init[D_MODEL + d] = 0.50;
         }
 
         Self {

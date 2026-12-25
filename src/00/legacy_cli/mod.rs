@@ -23,10 +23,10 @@ mod verify_bench;
 pub(crate) use verify_bench::*;
 mod train_cli;
 #[allow(unused_imports)]
-pub(crate) use train_cli::*;
-mod generate_probes_1;
+pub use train_cli::*;
+mod commands_help;
 #[allow(unused_imports)]
-pub use generate_probes_1::*;
-mod generate_probes_2;
+pub use commands_help::*;
+mod integration_tests;
 #[allow(unused_imports)]
-pub(crate) use generate_probes_2::*;
+pub(crate) use integration_tests::*;

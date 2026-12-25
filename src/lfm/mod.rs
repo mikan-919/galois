@@ -1459,5 +1459,21 @@ mod tests {
         assert!(resp.contains("200 OK"));
         assert!(resp.contains("Hello from MES-KV!"));
         assert!(resp.contains("\"reasoning_content\":\"step 1\""));
+
+        // Verify oversized Content-Length is rejected with 413 without OOM and server stays alive
+        let mut sock2 = TcpStream::connect(addr).unwrap();
+        let bad_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n";
+        sock2.write_all(bad_req.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        sock2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.contains("413 Payload Too Large"));
+
+        let mut sock3 = TcpStream::connect(addr).unwrap();
+        sock3
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp3 = String::new();
+        sock3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.contains("200 OK"));
     }
 }

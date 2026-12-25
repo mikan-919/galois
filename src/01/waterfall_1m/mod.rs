@@ -29,18 +29,18 @@ pub(super) use crate::model::Rng;
 mod gru_layer;
 #[allow(unused_imports)]
 pub use gru_layer::*;
-mod council_model_1;
+mod model_eval;
 #[allow(unused_imports)]
-pub use council_model_1::*;
-mod council_model_2;
+pub use model_eval::*;
+mod model_train_ckpt;
 #[allow(unused_imports)]
-pub(crate) use council_model_2::*;
-mod council_model_3;
+pub(crate) use model_train_ckpt::*;
+mod model_generate_data;
 #[allow(unused_imports)]
-pub use council_model_3::*;
-mod gates_cli_1;
+pub use model_generate_data::*;
+mod gates_eval_json;
 #[allow(unused_imports)]
-pub use gates_cli_1::*;
-mod gates_cli_2;
+pub use gates_eval_json::*;
+mod cli;
 #[allow(unused_imports)]
-pub use gates_cli_2::*;
+pub use cli::*;

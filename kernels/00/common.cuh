@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unordered_map>
 #include <vector>
+#include <mutex>
 
 // Global cuBLAS handle, fast GEMM toggle & weight-cache epoch (defined in kernels/00/common.cu)
 extern cublasHandle_t g_cublas;
@@ -30,9 +31,20 @@ void  reset_pinned_scratch();
 template <typename T>
 inline T* ensure_buf(T*& ptr, size_t& cap, size_t n) {
     if (n > cap) {
-        if (ptr != nullptr) cudaFree(ptr);
+        if (ptr != nullptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+            cap = 0;
+        }
         size_t new_cap = n + (n >> 2);
-        cudaMalloc(&ptr, new_cap * sizeof(T));
+        cudaError_t err = cudaMalloc(&ptr, new_cap * sizeof(T));
+        if (err != cudaSuccess || ptr == nullptr) {
+            fprintf(stderr,
+                    "\n[CUDA FATAL] ensure_buf cudaMalloc failed for %zu bytes: %s (%d)\n",
+                    new_cap * sizeof(T), cudaGetErrorString(err), (int)err);
+            fflush(stderr);
+            abort();
+        }
         cap = new_cap;
     }
     return ptr;

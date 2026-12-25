@@ -1,7 +1,7 @@
 //! Galois-02 Stage-2 Response-Masked Chat SFT, Stage-3 DPO, and Conversational CLI Decoder.
-//!   - `galois_02_runner sft`  : Response-masked `<|user|>...<|assistant|>...<|end|>` SFT
-//!   - `galois_02_runner dpo`  : Exact sequence-level DPO + Chosen-NLL anchor
-//!   - `galois_02_runner chat` : Multi-turn REPL / scripted chat with 3-byte UTF-8 character lookahead,
+//!   - `galois 02 sft`  : Response-masked `<|user|>...<|assistant|>...<|end|>` SFT
+//!   - `galois 02 dpo`  : Exact sequence-level DPO + Chosen-NLL anchor
+//!   - `galois 02 chat` : Multi-turn REPL / scripted chat with 3-byte UTF-8 character lookahead,
 //!                               N-gram repetition suppression, and `<|end|>` stop detection.
 
 use std::fs;

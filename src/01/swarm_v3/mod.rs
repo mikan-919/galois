@@ -29,12 +29,12 @@ pub(super) use crate::model::Rng;
 mod rgb_chamber;
 #[allow(unused_imports)]
 pub use rgb_chamber::*;
-mod council_model_1;
+mod model_eval;
 #[allow(unused_imports)]
-pub use council_model_1::*;
-mod council_model_2;
+pub use model_eval::*;
+mod model_train_ckpt;
 #[allow(unused_imports)]
-pub(crate) use council_model_2::*;
+pub(crate) use model_train_ckpt::*;
 mod gates_cli;
 #[allow(unused_imports)]
 pub use gates_cli::*;

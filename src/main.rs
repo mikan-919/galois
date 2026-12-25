@@ -1,37 +1,8 @@
-//! Project Galois — Generation-Structured R&D Engine (`00`, `01`, `02`, `next`).
-//!   - `00/`  : Galois-00 Unified Engine (ICENet v2 x MES-MoE) & Papers I–III, V
-//!   - `01/`  : Galois-01 Waterfall Council Swarm & 4-Expert MES-MoE Ladder
-//!   - `02/`  : Galois-02 Engine (`ByteWing x Looped Coarse-MoE WordTrunk + JointSparseEngram`) & `RC-Muon` (Paper IV)
-//!   - `next/`: Local-only R&D (`Galois-03`, GOPA, Bi-UICE, ZBT, ARL, Zero-Opt Iso-Delta-CFL, Hourglass, Babelea)
-
-pub mod lfm;
-#[cfg(galois_has_next)]
-pub mod next;
-#[path = "00/mod.rs"]
-pub mod v00;
-#[path = "01/mod.rs"]
-pub mod v01;
-#[path = "02/mod.rs"]
-pub mod v02;
-
-pub mod backend {
-    pub use crate::v00::backend::*;
-    pub use crate::v00::spin_rope::ops_baselines::*;
-    pub use crate::v01::ops::*;
-}
+//! Unified `galois` CLI entrypoint dispatching to all generations (`00`..`04`, `lfm`, and local `next`).
 
 #[cfg(galois_has_next)]
-pub use next::{babelea, bi_uice, galois_03, gopa, hourglass as hourglass_2stage, iso_cfl, zbt};
-pub use v00::{
-    arch_arena, bpe, cache, checkpoint, data, deltastream_v11, engine as galois_00, ffn_grid,
-    icenet, infer, mes_kv as mes_paper_bench, mes_moe, model, server, spin_rope, train,
-};
-pub use v01::{
-    chat as waterfall_1m_chat, dpo as galois_waterfall_dpo, mes_moe_ladder as waterfall_mes_moe,
-    sft as galois_waterfall_sft, swarm_v2 as galois_waterfall_swarm_v2,
-    swarm_v3 as galois_waterfall_swarm_v3, waterfall_1m as galois_waterfall_1m,
-};
-pub use v02::{galois_02, rc_muon as rc_muon_bench};
+use galois::next;
+use galois::{lfm, tools, v00, v01, v02, v03, v04};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -39,6 +10,18 @@ fn main() {
         match args[1].as_str() {
             "help" | "--help" | "-h" => {
                 v00::legacy_cli::print_galois_help();
+                return;
+            }
+            "data" => {
+                tools::run_data_cli(&args[2..]);
+                return;
+            }
+            "export" => {
+                tools::run_export_cli(&args[2..]);
+                return;
+            }
+            "upload" => {
+                tools::run_upload_cli(&args[2..]);
                 return;
             }
             // Galois-00 Engine & Papers I–III
@@ -143,25 +126,62 @@ fn main() {
                 lfm::run_cli(&args[2..]);
                 return;
             }
+            // Galois-03 Public 4-Axis Engine (`03/`), Galois-03a IME & Component Axes
+            "03" | "galois-03" | "g03" => {
+                v03::galois_03::run_cli(&args[2..]);
+                return;
+            }
+            "03a" | "galois-03a" | "g03a" => {
+                v03::galois_03a::run_cli(&args[2..]);
+                return;
+            }
+            "arl" => {
+                v03::arl::run_cli(&args[2..]);
+                return;
+            }
+            "gopa" => {
+                v03::gopa::run_cli(&args[2..]);
+                return;
+            }
+            "bi_uice" | "bi-uice" | "biuice" => {
+                v03::bi_uice::run_cli(&args[2..]);
+                return;
+            }
+            "zbt" | "zero-bp-titans" => {
+                #[cfg(galois_has_next)]
+                if matches!(
+                    args.get(2).map(|s| s.as_str()),
+                    Some("arena" | "--arena" | "showdown")
+                ) && (args[2..].iter().any(|a| a == "--100m")
+                    || args[2..].windows(2).any(|w| {
+                        w[0] == "--scale" && matches!(w[1].as_str(), "100m" | "zbt-100m" | "stage1")
+                    }))
+                {
+                    next::zbt_100m::run_cli(&args[2..]);
+                    return;
+                }
+                v03::zbt::run_cli(&args[2..]);
+                return;
+            }
+            // Galois-04 Frozen Generation (`04/`)
+            "04" | "galois-04" | "g04" => {
+                v04::galois_04::run_cli(&args[2..]);
+                return;
+            }
             // Local-Only `next/` R&D Systems & Unsubmitted Suites
             #[cfg(galois_has_next)]
-            "03" | "galois-03" | "g03" => {
-                next::galois_03::run_cli(&args[2..]);
+            "05" | "galois-05" | "g05" => {
+                next::galois_05::run_cli(&args[2..]);
                 return;
             }
             #[cfg(galois_has_next)]
-            "gopa" => {
-                next::gopa::run_cli(&args[2..]);
+            "04a" | "galois-04a" | "g04a" => {
+                next::galois_04a::run_cli(&args[2..]);
                 return;
             }
             #[cfg(galois_has_next)]
-            "bi_uice" | "bi-uice" | "biuice" => {
-                next::bi_uice::run_cli(&args[2..]);
-                return;
-            }
-            #[cfg(galois_has_next)]
-            "zbt" | "zero-bp-titans" => {
-                next::zbt::run_cli(&args[2..]);
+            "mes-retrofit" | "retrofit" => {
+                next::mes_retrofit::run_cli(&args[2..]);
                 return;
             }
             #[cfg(galois_has_next)]
@@ -171,12 +191,14 @@ fn main() {
             }
             #[cfg(galois_has_next)]
             "hourglass" | "hg" => {
-                next::hourglass::run_cli(&args[2..]);
-                return;
-            }
-            #[cfg(galois_has_next)]
-            "babelea" => {
-                next::babelea::run_cli(&args[2..]);
+                if args[2..]
+                    .iter()
+                    .any(|a| a == "--zero-opt" || a == "--cfl-arena" || a == "--iso-cfl")
+                {
+                    next::iso_cfl::run_cli(&args[2..]);
+                } else {
+                    next::hourglass::run_cli(&args[2..]);
+                }
                 return;
             }
             _ => {}

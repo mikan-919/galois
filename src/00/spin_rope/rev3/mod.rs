@@ -29,30 +29,30 @@ pub(super) use super::rev2::{eval_rev2_bpb, mean_std, FinitePermGroup, Rev2Mode,
 #[allow(unused_imports)]
 pub(super) use super::{cosine_sim, load_slice, max_abs_diff, sample_utf8_batch};
 
-mod r3_r4_suites_1;
+mod r3_vo_attribution;
 #[allow(unused_imports)]
-pub use r3_r4_suites_1::*;
-mod r3_r4_suites_2;
+pub use r3_vo_attribution::*;
+mod r3_r4_meskv_vorope;
 #[allow(unused_imports)]
-pub use r3_r4_suites_2::*;
-mod r5_audits_1;
+pub use r3_r4_meskv_vorope::*;
+mod r5_voyarn_fisher;
 #[allow(unused_imports)]
-pub use r5_audits_1::*;
-mod r5_audits_2;
+pub use r5_voyarn_fisher::*;
+mod r5_isotime_tables;
 #[allow(unused_imports)]
-pub use r5_audits_2::*;
-mod r6_audits_1;
+pub use r5_isotime_tables::*;
+mod r6_s5_bossink_latency;
 #[allow(unused_imports)]
-pub use r6_audits_1::*;
-mod r6_audits_2;
+pub use r6_s5_bossink_latency::*;
+mod r6_bytelm_spectrum;
 #[allow(unused_imports)]
-pub use r6_audits_2::*;
-mod r7_to_r9_cli_1;
+pub use r6_bytelm_spectrum::*;
+mod r7_r8_audits;
 #[allow(unused_imports)]
-pub use r7_to_r9_cli_1::*;
-mod r7_to_r9_cli_2;
+pub use r7_r8_audits::*;
+mod r9_r10_cli;
 #[allow(unused_imports)]
-pub use r7_to_r9_cli_2::*;
+pub use r9_r10_cli::*;
 mod r11_audit;
 #[allow(unused_imports)]
 pub use r11_audit::*;

@@ -113,13 +113,13 @@ library_name: galois-rs
 cargo build --release --features cuda
 
 # Flagship 38M Showdown
-./target/release/galois-rs mes-paper-38m
+./target/release/galois meskv 38m
 
 # Key-Shift Confounder Check & MQAR Extrapolation
-./target/release/galois-rs mes-paper-ks
-./target/release/galois-rs mes-paper-s2
+./target/release/galois meskv ks
+./target/release/galois meskv s2
 
 # Ablations & Systems Reality Check
-./target/release/galois-rs mes-paper-s3
-./target/release/galois-rs mes-paper-s4
+./target/release/galois meskv s3
+./target/release/galois meskv s4
 ```

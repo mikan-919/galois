@@ -55,39 +55,39 @@ pub use utf8_config::*;
 mod local_wing;
 #[allow(unused_imports)]
 pub use local_wing::*;
-mod trunk_block_1;
+mod trunk_block_fwd;
 #[allow(unused_imports)]
-pub use trunk_block_1::*;
-mod trunk_block_2;
+pub use trunk_block_fwd::*;
+mod trunk_block_bwd;
 #[allow(unused_imports)]
-pub(crate) use trunk_block_2::*;
-mod model_1;
+pub(crate) use trunk_block_bwd::*;
+mod model_core;
 #[allow(unused_imports)]
-pub use model_1::*;
-mod model_2;
+pub use model_core::*;
+mod model_routing;
 #[allow(unused_imports)]
-pub(crate) use model_2::*;
-mod trainer_1;
+pub(crate) use model_routing::*;
+mod trainer_state;
 #[allow(unused_imports)]
-pub use trainer_1::*;
-mod trainer_2;
+pub use trainer_state::*;
+mod trainer_tiled;
 #[allow(unused_imports)]
-pub(crate) use trainer_2::*;
-mod trainer_3;
+pub(crate) use trainer_tiled::*;
+mod trainer_tape;
 #[allow(unused_imports)]
-pub(crate) use trainer_3::*;
-mod trainer_4;
+pub(crate) use trainer_tape::*;
+mod trainer_optim;
 #[allow(unused_imports)]
-pub(crate) use trainer_4::*;
-mod stream_state_1;
+pub(crate) use trainer_optim::*;
+mod stream_step;
 #[allow(unused_imports)]
-pub use stream_state_1::*;
-mod stream_state_2;
+pub use stream_step::*;
+mod stream_prefill_spec;
 #[allow(unused_imports)]
-pub(crate) use stream_state_2::*;
-mod stream_state_3;
+pub(crate) use stream_prefill_spec::*;
+mod stream_trunk_sample;
 #[allow(unused_imports)]
-pub use stream_state_3::*;
+pub use stream_trunk_sample::*;
 mod verify;
 #[allow(unused_imports)]
 pub use verify::*;
@@ -97,12 +97,12 @@ pub use pretrain_sft::*;
 mod chat_bench;
 #[allow(unused_imports)]
 pub use chat_bench::*;
-mod arenas_cli_1;
+mod arenas_rc_muon;
 #[allow(unused_imports)]
-pub use arenas_cli_1::*;
-mod arenas_cli_2;
+pub use arenas_rc_muon::*;
+mod arenas_galois1_cli;
 #[allow(unused_imports)]
-pub use arenas_cli_2::*;
+pub use arenas_galois1_cli::*;
 mod arenas_rev9;
 #[allow(unused_imports)]
 pub use arenas_rev9::*;

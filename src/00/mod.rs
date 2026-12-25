@@ -1,5 +1,5 @@
 pub mod arch_arena;
-pub mod backend;
+pub use crate::backend;
 pub mod bpe;
 pub mod cache;
 pub mod checkpoint;

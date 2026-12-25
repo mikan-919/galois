@@ -4,17 +4,24 @@
 cublasHandle_t g_cublas = nullptr;
 int g_use_fast_gemm = 1; // 1 = BF16 Tensor Core, 0 = strict IEEE FP32
 uint64_t g_wcache_epoch = 1;
+static std::mutex g_cublas_mu;
 
 cublasHandle_t get_cublas() {
+    std::lock_guard<std::mutex> lk(g_cublas_mu);
     if (g_cublas == nullptr) {
-        cublasCreate(&g_cublas);
-        cublasSetMathMode(g_cublas, CUBLAS_TF32_TENSOR_OP_MATH);
+        cublasStatus_t st = cublasCreate(&g_cublas);
+        if (st != CUBLAS_STATUS_SUCCESS || g_cublas == nullptr) {
+            fprintf(stderr, "\n[CUDA FATAL] cublasCreate failed (%d)\n", (int)st);
+            fflush(stderr);
+            abort();
+        }
+        cublasSetMathMode(g_cublas, g_use_fast_gemm ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
     }
     return g_cublas;
 }
 
 // =============================================================================
-// 0. Zero-Sync Device Memory Pool, Pinned Scratch Ring & Persistent Workspaces
+// 0. Thread-Safe Slab Device Memory Pool, Pinned Scratch Ring & Persistent Workspaces
 // =============================================================================
 
 struct FreeSlabEntry {
@@ -22,11 +29,17 @@ struct FreeSlabEntry {
     uint64_t tick;
 };
 
+static std::mutex g_pool_mu;
 static std::unordered_map<size_t, std::vector<FreeSlabEntry>> g_free_pool;
 static std::unordered_map<void*, size_t> g_alloc_sizes;
 size_t g_live_pool_bytes = 0;
 size_t g_free_pool_bytes = 0;
 static uint64_t g_pool_clock = 1;
+
+static size_t pool_live_bytes_snapshot() {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    return g_live_pool_bytes;
+}
 
 static inline size_t round_up_pool(size_t bytes) {
     if (bytes <= 256) return 256;
@@ -34,12 +47,14 @@ static inline size_t round_up_pool(size_t bytes) {
         // >= 64 MiB: 256 KiB alignment eliminates multi-GiB slab padding on giant 1B/3.5B weights
         return (bytes + 262143ULL) & ~size_t(262143ULL);
     }
-    if (bytes >= (16ULL << 20)) {
-        // [16 MiB, 64 MiB): 4 MiB buckets collapse dynamic word-count `nw` shapes into a handful of hot slots
-        return (bytes + 4194303ULL) & ~size_t(4194303ULL);
+    if (bytes >= (8ULL << 20)) {
+        // [8 MiB, 64 MiB): 8 MiB buckets collapse dynamic phrase/word/ARL-survivor shapes
+        // (e.g. B=64 `np ~ 10,000..10,300` straddling 20 MiB and `nw ~ 28k..33k` straddling 32 MiB)
+        // into deterministic hot slabs, preventing `max_live_cap` WDDM cudaFree/cudaMalloc thrashing!
+        return (bytes + 8388607ULL) & ~size_t(8388607ULL);
     }
     if (bytes >= (2ULL << 20)) {
-        // [2 MiB, 16 MiB): 2 MiB buckets maximize reuse across dynamic `nw` WordTrunk/MoE activation tapes!
+        // [2 MiB, 8 MiB): 2 MiB buckets maximize reuse across dynamic `nw` WordTrunk/MoE activation tapes!
         return (bytes + 2097151ULL) & ~size_t(2097151ULL);
     }
     if (bytes >= (256ULL << 10)) {
@@ -56,7 +71,7 @@ static inline size_t round_up_pool(size_t bytes) {
     return (bytes + step - 1) & ~(step - 1);
 }
 
-void pool_clear() {
+static void pool_clear_locked() {
     for (auto& kv : g_free_pool) {
         for (const FreeSlabEntry& e : kv.second) {
             if (g_live_pool_bytes >= kv.first) g_live_pool_bytes -= kv.first;
@@ -69,7 +84,12 @@ void pool_clear() {
     g_free_pool_bytes = 0;
 }
 
-void pool_evict_incremental(size_t needed_key, size_t max_free_cap, size_t max_live_cap) {
+void pool_clear() {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
+    pool_clear_locked();
+}
+
+static void pool_evict_incremental_locked(size_t needed_key, size_t max_free_cap, size_t max_live_cap) {
     // Strict True-LRU Eviction across all free buckets: always evicts the oldest untouched slab
     // (e.g. cold outlier `nw` or eval-only buffers) instead of hot `unordered_map`-order active buckets!
     while (g_free_pool_bytes > max_free_cap
@@ -113,6 +133,7 @@ void pool_evict_incremental(size_t needed_key, size_t max_free_cap, size_t max_l
 }
 
 void* pool_alloc(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_pool_mu);
     size_t key = round_up_pool(bytes);
     {
         auto& vec = g_free_pool[key];
@@ -132,13 +153,13 @@ void* pool_alloc(size_t bytes) {
     const size_t max_live_cap = 7936ULL << 20;
     if (g_free_pool_bytes > max_free_cap
         || (g_free_pool_bytes > 0 && g_live_pool_bytes + key > max_live_cap)) {
-        pool_evict_incremental(key, max_free_cap, max_live_cap);
+        pool_evict_incremental_locked(key, max_free_cap, max_live_cap);
     }
     void* ptr = nullptr;
     cudaError_t err = cudaMalloc(&ptr, key);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
-        pool_clear();
+        pool_clear_locked();
         err = cudaMalloc(&ptr, key);
     }
     if (err != cudaSuccess || ptr == nullptr) {
@@ -154,6 +175,7 @@ void* pool_alloc(size_t bytes) {
 
 void pool_free(void* ptr) {
     if (ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_pool_mu);
     auto it = g_alloc_sizes.find(ptr);
     if (it != g_alloc_sizes.end()) {
         g_free_pool[it->second].push_back({ptr, ++g_pool_clock});
@@ -165,15 +187,17 @@ void pool_free(void* ptr) {
 
 // Persistent pinned host ring-buffer arena (8 MiB default; 256B-aligned sub-allocations
 // prevent CPU overwrite races across back-to-back async stream-0 H2D DMAs on WSL2 WDDM)
+static std::mutex g_pinned_mu;
 static char*  g_pinned_ring = nullptr;
 static size_t g_pinned_cap  = 0;
 static size_t g_pinned_off  = 0;
 
 void reset_pinned_scratch() {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned_off = 0;
 }
 
-void* get_pinned_scratch(size_t bytes) {
+static void* get_pinned_scratch_locked(size_t bytes) {
     size_t aligned = (bytes > 0) ? ((bytes + 255ULL) & ~size_t(255ULL)) : 256ULL;
     const size_t min_ring = 32ULL << 20; // 32 MiB pinned DMA ring
     if (aligned > g_pinned_cap) {
@@ -200,6 +224,11 @@ void* get_pinned_scratch(size_t bytes) {
     void* out = g_pinned_ring + g_pinned_off;
     g_pinned_off += aligned;
     return out;
+}
+
+void* get_pinned_scratch(size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_pinned_mu);
+    return get_pinned_scratch_locked(bytes);
 }
 
 // Persistent workspaces
@@ -273,6 +302,7 @@ static constexpr size_t WCACHE_MAX_BYTES       = 1536ULL * 1024ULL * 1024ULL;
 static constexpr size_t WCACHE_VRAM_HIGH_WATER = 12288ULL * 1024ULL * 1024ULL;
 static constexpr size_t WCACHE_MIN_ELEMS       = 1024ULL;
 
+static std::mutex g_wcache_mu;
 static Bf16WCacheEntry g_wcache[WCACHE_MAX_ENTRIES];
 static int g_wcache_len = 0;
 static size_t g_wcache_bytes = 0;
@@ -281,26 +311,7 @@ static __nv_bfloat16* g_bf16_w_tmp[4] = {nullptr, nullptr, nullptr, nullptr};
 static size_t g_bf16_w_tmp_cap[4] = {0, 0, 0, 0};
 static int g_bf16_w_tmp_ring = 0;
 
-void clear_all_w_bf16_allocs() {
-    ++g_wcache_epoch;
-    g_bf16_w_valid = 0;
-    g_bf16_w_src = nullptr;
-    for (int i = 0; i < g_wcache_len; ++i) {
-        if (g_wcache[i].bf16) pool_free(g_wcache[i].bf16);
-    }
-    g_wcache_len = 0;
-    g_wcache_bytes = 0;
-    g_wcache_map.clear();
-    for (int s = 0; s < 4; ++s) {
-        if (g_bf16_w_tmp[s]) {
-            cudaFree(g_bf16_w_tmp[s]);
-            g_bf16_w_tmp[s] = nullptr;
-            g_bf16_w_tmp_cap[s] = 0;
-        }
-    }
-}
-
-void evict_w_bf16(const void* p) {
+static void evict_w_bf16_locked(const void* p) {
     if (p == nullptr) return;
     const float* fp = static_cast<const float*>(p);
     if (fp == g_bf16_w_src) {
@@ -322,7 +333,45 @@ void evict_w_bf16(const void* p) {
     }
 }
 
+static void invalidate_w_bf16_locked(const float* p) {
+    if (p == g_bf16_w_src) {
+        g_bf16_w_valid = 0;
+        ++g_wcache_epoch;
+    }
+    auto it = g_wcache_map.find(p);
+    if (it != g_wcache_map.end()) {
+        ++g_wcache_epoch;
+        g_wcache[it->second].valid = 0;
+    }
+}
+
+void clear_all_w_bf16_allocs() {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
+    ++g_wcache_epoch;
+    g_bf16_w_valid = 0;
+    g_bf16_w_src = nullptr;
+    for (int i = 0; i < g_wcache_len; ++i) {
+        if (g_wcache[i].bf16) pool_free(g_wcache[i].bf16);
+    }
+    g_wcache_len = 0;
+    g_wcache_bytes = 0;
+    g_wcache_map.clear();
+    for (int s = 0; s < 4; ++s) {
+        if (g_bf16_w_tmp[s]) {
+            cudaFree(g_bf16_w_tmp[s]);
+            g_bf16_w_tmp[s] = nullptr;
+            g_bf16_w_tmp_cap[s] = 0;
+        }
+    }
+}
+
+void evict_w_bf16(const void* p) {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
+    evict_w_bf16_locked(p);
+}
+
 __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
     if (n >= WCACHE_MIN_ELEMS) {
         auto it = g_wcache_map.find(w);
         if (it != g_wcache_map.end()) {
@@ -334,12 +383,12 @@ __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
                 }
                 return e.bf16;
             }
-            evict_w_bf16(w);
+            evict_w_bf16_locked(w);
         }
         size_t need_bytes = n * sizeof(__nv_bfloat16);
         if (g_wcache_len < WCACHE_MAX_ENTRIES
             && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES
-            && g_live_pool_bytes + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
+            && pool_live_bytes_snapshot() + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
             __nv_bfloat16* ptr = static_cast<__nv_bfloat16*>(pool_alloc(need_bytes));
             cast_f32_to_bf16(w, ptr, n);
             int idx = g_wcache_len++;
@@ -357,6 +406,7 @@ __nv_bfloat16* get_or_cast_w_bf16(const float* w, size_t n) {
 }
 
 __nv_bfloat16* lookup_cached_w_bf16_buf(const float* w) {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
     ++g_wcache_epoch;
     if (w == g_bf16_w_src) g_bf16_w_valid = 0;
     auto it = g_wcache_map.find(w);
@@ -371,10 +421,11 @@ __nv_bfloat16* lookup_cached_w_bf16_buf(const float* w) {
 }
 
 __nv_bfloat16* peek_valid_or_alloc_w_bf16_slot(const float* w, size_t n) {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
     ++g_wcache_epoch;
     if (w == g_bf16_w_src) g_bf16_w_valid = 0;
     if (!g_use_fast_gemm || n < WCACHE_MIN_ELEMS) {
-        invalidate_w_bf16(w);
+        invalidate_w_bf16_locked(w);
         return nullptr;
     }
     auto it = g_wcache_map.find(w);
@@ -384,12 +435,12 @@ __nv_bfloat16* peek_valid_or_alloc_w_bf16_slot(const float* w, size_t n) {
             e.valid = 1;
             return e.bf16;
         }
-        evict_w_bf16(w);
+        evict_w_bf16_locked(w);
     }
     size_t need_bytes = n * sizeof(__nv_bfloat16);
     if (g_wcache_len < WCACHE_MAX_ENTRIES
         && g_wcache_bytes + need_bytes <= WCACHE_MAX_BYTES
-        && g_live_pool_bytes + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
+        && pool_live_bytes_snapshot() + need_bytes <= WCACHE_VRAM_HIGH_WATER) {
         __nv_bfloat16* ptr = static_cast<__nv_bfloat16*>(pool_alloc(need_bytes));
         int idx = g_wcache_len++;
         g_wcache[idx] = {w, ptr, n, 1};
@@ -401,18 +452,12 @@ __nv_bfloat16* peek_valid_or_alloc_w_bf16_slot(const float* w, size_t n) {
 }
 
 void invalidate_w_bf16(const float* p) {
-    if (p == g_bf16_w_src) {
-        g_bf16_w_valid = 0;
-        ++g_wcache_epoch;
-    }
-    auto it = g_wcache_map.find(p);
-    if (it != g_wcache_map.end()) {
-        ++g_wcache_epoch;
-        g_wcache[it->second].valid = 0;
-    }
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
+    invalidate_w_bf16_locked(p);
 }
 
 void invalidate_all_w_bf16() {
+    std::lock_guard<std::mutex> lk(g_wcache_mu);
     ++g_wcache_epoch;
     g_bf16_w_valid = 0;
     for (int i = 0; i < g_wcache_len; ++i) {
@@ -440,7 +485,8 @@ void  galois_cuda_h2d(void* dst, const void* src, size_t bytes) {
     invalidate_w_bf16((const float*)dst);
     if (bytes == 0) return;
     if (bytes <= (512ULL << 10)) {
-        void* hp = get_pinned_scratch(bytes);
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        void* hp = get_pinned_scratch_locked(bytes);
         memcpy(hp, src, bytes);
         cudaMemcpyAsync(dst, hp, bytes, cudaMemcpyHostToDevice, 0);
     } else {
@@ -467,7 +513,9 @@ void galois_cuda_sync() {
 void galois_cuda_set_tf32(int enabled) {
     g_use_fast_gemm = enabled;
     invalidate_all_w_bf16();
-    cublasSetMathMode(get_cublas(), enabled ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
+    cublasHandle_t h = get_cublas();
+    std::lock_guard<std::mutex> lk(g_cublas_mu);
+    cublasSetMathMode(h, enabled ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH);
 }
 
 } // extern "C"

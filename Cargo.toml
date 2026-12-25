@@ -1,18 +1,24 @@
 [package]
 name = "galois"
-version = "0.2.2"
+version = "0.4.0"
 edition = "2021"
-default-run = "galois"
-description = "Project Galois: zero-dependency Rust + custom CUDA C++ R&D engine for O(1)-memory & dynamic-token language models (MES-KV, MES-MoE, ICENet, RC-Muon, Spin-VO-RoPE, Galois-02, LFM3-MES-KV)"
+description = "Project Galois: zero-dependency Rust + custom CUDA C++ R&D engine for O(1)-memory & dynamic-token language models (MES-KV, MES-MoE, ICENet, RC-Muon, Spin-VO-RoPE, Galois-02..04, LFM3-MES-KV)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/mikan-919/galois"
 
 [features]
 default = []
 cuda = []
+tools = ["dep:ureq", "dep:parquet", "dep:bytes", "dep:serde_json", "dep:flate2"]
 
 [dependencies]
-# Zero external crate dependencies! Pure Rust std + optional custom CUDA kernels via build.rs.
+# Core engine has ZERO external crate dependencies (pure Rust std + optional custom CUDA kernels).
+# Optional `--features tools` enables Rust-native HF Parquet dataset builders & Hub uploads.
+ureq = { version = "2", optional = true }
+parquet = { version = "54", default-features = false, features = ["snap", "zstd", "flate2", "lz4"], optional = true }
+bytes = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
 
 [profile.release]
 opt-level = 3

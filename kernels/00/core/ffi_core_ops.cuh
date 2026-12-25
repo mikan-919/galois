@@ -67,12 +67,18 @@ void galois_cuda_linear_f32(const float* A, const float* B, float* C, int M, int
     }
 }
 
+static inline bool should_use_bf16_linear_bwd(int M, int K, int N) {
+    if (!g_use_fast_gemm) return false;
+    if ((size_t)M * (size_t)K * (size_t)N >= 4000000ULL) return true;
+    return (M >= 16 && K >= 64 && N >= 64 && ((K & 7) == 0) && ((N & 7) == 0) && (size_t)M * (size_t)K * (size_t)N >= 524288ULL);
+}
+
 void galois_cuda_linear_bwd_accum_f32(
     const float* dy, const float* x, const float* w,
     float* dx, float* dw, int M, int K, int N, float dx_beta)
 {
     const float alpha = 1.0f, beta1 = 1.0f;
-    if (g_use_fast_gemm && (size_t)M * (size_t)K * (size_t)N >= 4000000ULL) {
+    if (should_use_bf16_linear_bwd(M, K, N)) {
         __nv_bfloat16* bf_dy = ensure_buf(g_bf16_b, g_bf16_b_cap, (size_t)M * N);
         cast_f32_to_bf16(dy, bf_dy, (size_t)M * N);
 

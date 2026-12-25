@@ -16,16 +16,16 @@ pub(super) use crate::backend::{self, Buf, SpinRopeTape};
 #[allow(unused_imports)]
 pub(super) use crate::model::Rng;
 
-pub mod ops_baselines;
+pub use crate::backend::ops_spin_baselines as ops_baselines;
 pub mod rev2;
 pub mod rev3;
 
-mod transformer_1;
+mod spin_layer;
 #[allow(unused_imports)]
-pub use transformer_1::*;
-mod transformer_2;
+pub use spin_layer::*;
+mod spin_transformer;
 #[allow(unused_imports)]
-pub(crate) use transformer_2::*;
+pub(crate) use spin_transformer::*;
 mod gates;
 #[allow(unused_imports)]
 pub(crate) use gates::*;

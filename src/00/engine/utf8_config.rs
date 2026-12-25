@@ -50,67 +50,16 @@ pub struct Utf8Dfa257 {
 impl Utf8Dfa257 {
     pub const fn new() -> Self {
         let mut t = [[-1i8; 257]; 8];
-        let mut b = 0usize;
-        while b < 128 {
-            t[0][b] = 0;
-            b += 1;
+        let mut s = 0usize;
+        while s < 8 {
+            let mut b = 0usize;
+            while b < 256 {
+                t[s][b] = crate::shared::utf8_dfa::UTF8_TRANSITIONS[s][b];
+                b += 1;
+            }
+            s += 1;
         }
         t[0][EOS_TOKEN] = 0;
-
-        b = 0xC2;
-        while b < 0xE0 {
-            t[0][b] = 1;
-            b += 1;
-        }
-        b = 0xE0;
-        while b < 0xF0 {
-            t[0][b] = 2;
-            b += 1;
-        }
-        b = 0xF0;
-        while b < 0xF5 {
-            t[0][b] = 3;
-            b += 1;
-        }
-
-        let mut rem = 1usize;
-        while rem <= 3 {
-            let mut c = 0x80usize;
-            while c < 0xC0 {
-                t[rem][c] = (rem - 1) as i8;
-                c += 1;
-            }
-            rem += 1;
-        }
-
-        // State 4: after 0xE0 -> 0xA0..=0xBF -> 1 (reject 3-byte overlongs)
-        t[0][0xE0] = 4;
-        b = 0xA0;
-        while b < 0xC0 {
-            t[4][b] = 1;
-            b += 1;
-        }
-        // State 5: after 0xED -> 0x80..=0x9F -> 1 (reject UTF-16 surrogates)
-        t[0][0xED] = 5;
-        b = 0x80;
-        while b < 0xA0 {
-            t[5][b] = 1;
-            b += 1;
-        }
-        // State 6: after 0xF0 -> 0x90..=0xBF -> 2 (reject 4-byte overlongs)
-        t[0][0xF0] = 6;
-        b = 0x90;
-        while b < 0xC0 {
-            t[6][b] = 2;
-            b += 1;
-        }
-        // State 7: after 0xF4 -> 0x80..=0x8F -> 2 (reject > U+10FFFF)
-        t[0][0xF4] = 7;
-        b = 0x80;
-        while b < 0x90 {
-            t[7][b] = 2;
-            b += 1;
-        }
         Self { table: t }
     }
 

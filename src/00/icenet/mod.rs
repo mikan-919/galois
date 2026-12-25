@@ -1,5 +1,5 @@
 //! ICENet: Iso-information Causal Elastic Network
-//! Unified Constant-Memory Architecture & Publication Benchmark Suite (`icenet_runner`):
+//! Unified Constant-Memory Architecture & Publication Benchmark Suite (`galois icenet`):
 //!
 //!   - Subcommands:
 //!     1. `verify`         : Strict Causality (`0.00e0`), IEEE FP32 Central-Difference Gradcheck,
@@ -35,27 +35,27 @@ pub use utf8_local::*;
 mod trunk;
 #[allow(unused_imports)]
 pub use trunk::*;
-mod trainer_1;
+mod trainer_core;
 #[allow(unused_imports)]
-pub use trainer_1::*;
-mod trainer_2;
+pub use trainer_core::*;
+mod trainer_routing;
 #[allow(unused_imports)]
-pub(crate) use trainer_2::*;
-mod trainer_3;
+pub(crate) use trainer_routing::*;
+mod trainer_bwd;
 #[allow(unused_imports)]
-pub(crate) use trainer_3::*;
-mod trainer_4;
+pub(crate) use trainer_bwd::*;
+mod trainer_optim_stream;
 #[allow(unused_imports)]
-pub(crate) use trainer_4::*;
+pub(crate) use trainer_optim_stream::*;
 mod bpe_corpus;
 #[allow(unused_imports)]
 pub(crate) use bpe_corpus::*;
-mod verify_arenas_1;
+mod arenas_chunk_longctx;
 #[allow(unused_imports)]
-pub use verify_arenas_1::*;
-mod verify_arenas_2;
+pub use arenas_chunk_longctx::*;
+mod arenas_converge_decode;
 #[allow(unused_imports)]
-pub use verify_arenas_2::*;
+pub use arenas_converge_decode::*;
 mod scaling_cli;
 #[allow(unused_imports)]
 pub use scaling_cli::*;

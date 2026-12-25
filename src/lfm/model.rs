@@ -1718,6 +1718,7 @@ pub struct Lfm3Engine {
     pub teacher_full_cap: usize,
     session_cache: Mutex<SessionPrefixCache<Lfm3ConstState>>,
     rng_seed: Mutex<u64>,
+    infer_lock: Mutex<()>,
 }
 
 impl Lfm3Engine {
@@ -1915,6 +1916,7 @@ impl Lfm3Engine {
             teacher_full_cap,
             session_cache: Mutex::new(SessionPrefixCache::new(max_sessions)),
             rng_seed: Mutex::new(0x9E37_79B9_7F4A_7C15),
+            infer_lock: Mutex::new(()),
         })
     }
 
@@ -2339,6 +2341,11 @@ impl Lfm3Backend for Lfm3Engine {
                 ..Default::default()
             };
         }
+
+        // Serialize CUDA inference across concurrent HTTP worker threads because
+        // `kernels/02/lfm_kernels.cu` and `kernels/00/common.cu` share global GPU scratch buffers
+        // and the default CUDA stream / cuBLAS handle.
+        let _infer_guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         // Reuse longest cached O(1) state prefix strictly shorter than `prompt_ids`
         // so at least 1 trailing token is evaluated to produce next-token logits.

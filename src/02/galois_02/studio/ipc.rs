@@ -1,15 +1,14 @@
-//! Zero-Dependency Atomic JSON / JSONL IPC Protocol between Web Studio Supervisor (CPU) and GPU Worker.
+//! Zero-Dependency Atomic JSON / JSONL IPC Protocol between `Galois-02` Web Studio Supervisor (CPU) and GPU Worker.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Clone, Debug)]
-pub enum StudioCommand {
-    PauseAndSave,
-    ForkWsdDecay { decay_steps: usize },
-    SaveSnapshot,
-}
+pub use crate::shared::json::{extract_json_bool, extract_json_f64, extract_json_str, json_escape};
+pub use crate::shared::studio::{
+    atomic_write_str, pop_worker_command, push_worker_command, read_recent_telemetry_json_array,
+    write_hot_knobs_raw, StudioCommand,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct HotKnobs {
@@ -58,33 +57,6 @@ pub struct TelemetryPoint {
     pub loop_rel_residuals: Vec<f32>,
     pub vram_used_mb: f32,
     pub sample_text: Option<String>,
-}
-
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, content.as_bytes())?;
-    fs::rename(&tmp, path)
 }
 
 pub fn write_worker_status(studio_dir: &Path, st: &WorkerStatus) -> std::io::Result<()> {
@@ -167,89 +139,6 @@ pub fn append_telemetry(studio_dir: &Path, pt: &TelemetryPoint) -> std::io::Resu
     f.write_all(line.as_bytes())
 }
 
-pub fn read_recent_telemetry_json_array(studio_dir: &Path, max_points: usize) -> String {
-    let Ok(raw) = fs::read_to_string(studio_dir.join("telemetry.jsonl")) else {
-        return "[]".to_string();
-    };
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let n = lines.len();
-    if n <= max_points || max_points < 16 {
-        return format!("[{}]", lines.join(","));
-    }
-    // Preserve full-trajectory Chinchilla curve from Step 1..N + all strided val_bpb points + high-res live tail!
-    let tail_keep = 48usize.min(max_points / 4);
-    let hist_end = n.saturating_sub(tail_keep);
-    let val_indices: Vec<usize> = (0..hist_end)
-        .filter(|&i| !lines[i].contains("\"val_bpb\":null"))
-        .collect();
-    let mut picked: Vec<usize> = Vec::with_capacity(max_points + 16);
-    picked.push(0);
-    let val_budget = (max_points / 2).max(16);
-    if val_indices.len() <= val_budget {
-        picked.extend_from_slice(&val_indices);
-    } else {
-        let v_stride = (val_indices.len() as f64) / (val_budget as f64);
-        for k in 0..val_budget {
-            let vi = ((k as f64 * v_stride) as usize).min(val_indices.len() - 1);
-            picked.push(val_indices[vi]);
-        }
-        if let Some(&last_v) = val_indices.last() {
-            picked.push(last_v);
-        }
-    }
-    let train_budget = max_points
-        .saturating_sub(tail_keep + picked.len().min(val_budget))
-        .max(16);
-    let t_stride = (hist_end.max(1) as f64) / (train_budget as f64);
-    for k in 0..train_budget {
-        let idx = ((k as f64 * t_stride) as usize).min(hist_end.saturating_sub(1));
-        picked.push(idx);
-    }
-    for idx in hist_end..n {
-        picked.push(idx);
-    }
-    picked.sort_unstable();
-    picked.dedup();
-    let joined: Vec<&str> = picked.into_iter().map(|i| lines[i]).collect();
-    format!("[{}]", joined.join(","))
-}
-
-pub fn push_worker_command(studio_dir: &Path, cmd: &StudioCommand) -> std::io::Result<()> {
-    let json = match cmd {
-        StudioCommand::PauseAndSave => "{\"cmd\":\"pause_and_save\"}".to_string(),
-        StudioCommand::ForkWsdDecay { decay_steps } => {
-            format!(
-                "{{\"cmd\":\"fork_wsd_decay\",\"decay_steps\":{}}}",
-                decay_steps
-            )
-        }
-        StudioCommand::SaveSnapshot => "{\"cmd\":\"save_snapshot\"}".to_string(),
-    };
-    atomic_write_str(&studio_dir.join("command.json"), &json)
-}
-
-pub fn pop_worker_command(studio_dir: &Path) -> Option<StudioCommand> {
-    let p = studio_dir.join("command.json");
-    let raw = fs::read_to_string(&p).ok()?;
-    let _ = fs::remove_file(&p);
-    let cmd_name = extract_json_str(&raw, "cmd")?;
-    match cmd_name.as_str() {
-        "pause_and_save" => Some(StudioCommand::PauseAndSave),
-        "fork_wsd_decay" => {
-            let ds = extract_json_f64(&raw, "decay_steps").unwrap_or(200.0) as usize;
-            Some(StudioCommand::ForkWsdDecay {
-                decay_steps: ds.max(10),
-            })
-        }
-        "save_snapshot" => Some(StudioCommand::SaveSnapshot),
-        _ => None,
-    }
-}
-
-pub fn write_hot_knobs_raw(studio_dir: &Path, raw_json: &str) -> std::io::Result<()> {
-    atomic_write_str(&studio_dir.join("hot_knobs.json"), raw_json)
-}
-
 /// Synchronizes `hot_knobs.json` when `ForkWsdDecay` mutates `total_steps` in the GPU worker,
 /// ensuring a stale `"total_steps"` or `"force_wsd_phase": "stable"` entry in `hot_knobs.json`
 /// never reverts the newly forked WSD decay back to `"stable"`.
@@ -289,73 +178,4 @@ pub fn read_hot_knobs(studio_dir: &Path) -> Option<HotKnobs> {
         force_wsd_phase: extract_json_str(&raw, "force_wsd_phase"),
         sample_prompt: extract_json_str(&raw, "sample_prompt"),
     })
-}
-
-/// Minimal zero-dependency JSON string field extractor (`"key": "value"`).
-pub fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let pos = json.find(&needle)?;
-    let after_key = &json[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = rest[1..].chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Some(out);
-        } else if c == '\\' {
-            if let Some(esc) = chars.next() {
-                match esc {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    other => out.push(other),
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
-}
-
-/// Minimal zero-dependency JSON numeric field extractor (`"key": 1.5e-3`).
-pub fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{}\"", key);
-    let pos = json.find(&needle)?;
-    let after_key = &json[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    if rest.starts_with("null") {
-        return None;
-    }
-    let rest = rest.trim_start_matches('"');
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    rest[..end].parse::<f64>().ok()
-}
-
-/// Minimal zero-dependency JSON boolean field extractor (`"key": true`).
-pub fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{}\"", key);
-    let pos = json.find(&needle)?;
-    let after_key = &json[pos + needle.len()..];
-    let colon = after_key.find(':')?;
-    let rest = after_key[colon + 1..].trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
 }

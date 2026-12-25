@@ -1164,7 +1164,7 @@ pub fn run_cli(args: &[String]) {
             run_arena_converge(&args[1..]);
         }
         _ => {
-            println!("Usage: icenet_runner <verify | arena-chunking | arena-longctx | arena-converge | bench-decode | all>");
+            println!("Usage: galois icenet <verify | arena-chunking | arena-longctx | arena-converge | bench-decode | all>");
         }
     }
 }

@@ -27,15 +27,23 @@ const PUBLIC_CUDA_SOURCES: &[&str] = &[
     "kernels/02/rc_muon_fast.cu",
     "kernels/02/lfm_kernels.cu",
     "kernels/02/galois_02.cu",
+    // Galois-03 Public Engine (`src/03/`: GOPA, Bi-UICE, ZBT, ARL, Galois-03, Galois-03a)
+    "kernels/03/gopa.cu",
+    "kernels/03/bi_uice.cu",
+    "kernels/03/zbt.cu",
+    "kernels/03/arl.cu",
+    // Galois-04 Frozen Generation (`src/04/galois_04`: 2-Stage ICENet, Whiteboard/GOPA, MES-MoE/ZBT/ARL, De-ICE)
+    "kernels/04/galois_04.cu",
+    "kernels/04/g04_ice_deice.cu",
+    "kernels/04/g04_whiteboard_gopa.cu",
+    "kernels/04/g04_moe_zbt_arl.cu",
 ];
 
 // Local-only `next/` CUDA sources (excluded from public Git commits; compiled when present locally).
 const NEXT_CUDA_SOURCES: &[&str] = &[
-    "kernels/next/gopa.cu",
-    "kernels/next/bi_uice.cu",
-    "kernels/next/zbt.cu",
-    "kernels/next/arl.cu",
     "kernels/next/mes_retrofit.cu",
+    "kernels/next/galois_05.cu",
+    "src/next/galois_04a/kernels/g04a_rnnt_dp.cu",
 ];
 
 fn mtime(p: &Path) -> Option<SystemTime> {

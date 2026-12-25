@@ -842,7 +842,10 @@ pub(crate) fn load_sft_turns(path: &str) -> Vec<SftTurn> {
         }
     }
     if turns.is_empty() {
-        panic!("SFT dataset file `{}` not found or empty; run `scripts/prepare_flagship_data.py` first.", path);
+        panic!(
+            "SFT dataset file `{}` not found or empty; run `cargo run --release --features tools -- data flagship` first.",
+            path
+        );
     }
     turns
 }

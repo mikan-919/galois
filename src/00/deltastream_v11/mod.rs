@@ -42,27 +42,27 @@ pub(super) use crate::data::TokenShard;
 #[allow(unused_imports)]
 pub(super) use crate::model::Rng;
 
-mod ds_block_1;
+mod ds_block_fwd;
 #[allow(unused_imports)]
-pub use ds_block_1::*;
-mod ds_block_2;
+pub use ds_block_fwd::*;
+mod ds_block_bwd;
 #[allow(unused_imports)]
-pub(crate) use ds_block_2::*;
-mod rtc_core_1;
+pub(crate) use ds_block_bwd::*;
+mod rtc_core_fwd;
 #[allow(unused_imports)]
-pub use rtc_core_1::*;
-mod rtc_core_2;
+pub use rtc_core_fwd::*;
+mod rtc_core_bwd;
 #[allow(unused_imports)]
-pub(crate) use rtc_core_2::*;
+pub(crate) use rtc_core_bwd::*;
 mod model;
 #[allow(unused_imports)]
 pub use model::*;
 mod verify_lm;
 #[allow(unused_imports)]
 pub use verify_lm::*;
-mod arenas_cli_1;
+mod arenas_bench;
 #[allow(unused_imports)]
-pub use arenas_cli_1::*;
-mod arenas_cli_2;
+pub use arenas_bench::*;
+mod cli;
 #[allow(unused_imports)]
-pub use arenas_cli_2::*;
+pub use cli::*;

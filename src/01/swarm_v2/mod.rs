@@ -36,15 +36,15 @@ pub(super) use crate::model::Rng;
 mod chamber;
 #[allow(unused_imports)]
 pub(crate) use chamber::*;
-mod council_model_1;
+mod model_pretrain;
 #[allow(unused_imports)]
-pub use council_model_1::*;
-mod council_model_2;
+pub use model_pretrain::*;
+mod model_optim_ckpt;
 #[allow(unused_imports)]
-pub(crate) use council_model_2::*;
-mod council_model_3;
+pub(crate) use model_optim_ckpt::*;
+mod model_sft_dpo;
 #[allow(unused_imports)]
-pub(crate) use council_model_3::*;
+pub(crate) use model_sft_dpo::*;
 mod gates_cli;
 #[allow(unused_imports)]
 pub use gates_cli::*;

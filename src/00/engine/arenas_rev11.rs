@@ -1791,7 +1791,7 @@ pub fn run_rc_muon_rev11_arena(args: &[String]) {
         }
 
         _ => {
-            println!("Usage: galois_00_runner rc-muon-rev11 <--verify-long-ckpt | --probe-fast | --4t-auto [secs] | --4t-summary | --dyn-auto [secs] | --dyn-summary | --long-auto <tag> [secs] | --long3s-auto <can22|mal30> <seed 0|1|2> [secs] [--fast-nockpt] | --long3s-summary>");
+            println!("Usage: galois 00 rc-muon-rev11 <--verify-long-ckpt | --probe-fast | --4t-auto [secs] | --4t-summary | --dyn-auto [secs] | --dyn-summary | --long-auto <tag> [secs] | --long3s-auto <can22|mal30> <seed 0|1|2> [secs] [--fast-nockpt] | --long3s-summary>");
         }
     }
 }

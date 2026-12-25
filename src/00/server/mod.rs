@@ -4,7 +4,7 @@
 //! RTX GPU telemetry (`nvidia-smi`), and 1-click standalone HTML snapshot export.
 //!
 //! Usage:
-//!   galois serve [--port 8080] [--host 0.0.0.0] [--ckpt-root checkpoints_flagship] [--log /tmp/galois_255m_2s.log]
+//!   galois serve [--port 8080] [--host 127.0.0.1] [--ckpt-root checkpoints_flagship] [--log /tmp/galois_255m_2s.log]
 
 #[allow(unused_imports)]
 pub(super) use std::fs;
@@ -23,12 +23,12 @@ pub(super) use std::thread;
 #[allow(unused_imports)]
 pub(super) use std::time::{Duration, Instant, SystemTime};
 
-mod telemetry_1;
+mod telemetry_parser;
 #[allow(unused_imports)]
-pub(crate) use telemetry_1::*;
-mod telemetry_2;
+pub(crate) use telemetry_parser::*;
+mod client_handler;
 #[allow(unused_imports)]
-pub(crate) use telemetry_2::*;
+pub(crate) use client_handler::*;
 mod http_api;
 #[allow(unused_imports)]
 pub use http_api::*;
